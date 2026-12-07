@@ -1,0 +1,116 @@
+import Foundation
+import Testing
+@testable import DevBarCore
+
+@Test func portTierOrderingPrioritizesWorkspaceThenUnattachedThenNoise() {
+    let shuffled: [PortTier] = [.systemNoise, .workspaceOwned, .unattachedDev]
+    #expect(shuffled.sorted() == [.workspaceOwned, .unattachedDev, .systemNoise])
+    #expect(PortTier.workspaceOwned < PortTier.unattachedDev)
+    #expect(PortTier.unattachedDev < PortTier.systemNoise)
+}
+
+@Test func domainModelsRoundTripThroughJSON() throws {
+    let worktree = WorktreeEntry(
+        path: "/tmp/projects/my-saas/",
+        branch: "feat/billing",
+        isDetachedHead: false,
+        isMainWorktree: true,
+        composeManifestPaths: ["/tmp/projects/my-saas/compose.yaml"]
+    )
+    let repo = WorkspaceRepo(
+        rootPath: "/tmp/projects/my-saas",
+        worktrees: [worktree]
+    )
+    let port = ListeningPort(
+        port: 3000,
+        pid: 4129,
+        ppid: 4112,
+        pgid: 4100,
+        uid: 501,
+        processName: "node",
+        workingDirectory: "/tmp/projects/my-saas",
+        rootCommand: "pnpm run dev",
+        rootWorkingDirectory: "/tmp/projects/my-saas",
+        rootPID: 4100,
+        cpuPercent: 3.4,
+        memoryBytes: 148_897_792,
+        tier: .workspaceOwned,
+        workspaceID: worktree.id,
+        repoID: repo.id
+    )
+    let stack = ComposeStack(
+        projectName: "my-saas",
+        workingDirectory: "/tmp/projects/my-saas",
+        manifestPath: "/tmp/projects/my-saas/compose.yaml",
+        workspaceID: worktree.id,
+        repoID: repo.id,
+        status: .running,
+        services: [
+            ComposeServiceInstance(
+                containerID: "abc123",
+                serviceName: "postgres",
+                state: "running",
+                publishedPorts: [5432]
+            )
+        ]
+    )
+
+    var ring = LogRingBuffer(capacity: 3)
+    ring.appendContents(of: ["line-1", "line-2", "line-3", "line-4"])
+    #expect(ring.lines == ["line-2", "line-3", "line-4"])
+
+    let supervised = SupervisedProcess(
+        port: 3000,
+        workspacePath: "/tmp/projects/my-saas",
+        command: "pnpm run dev",
+        pid: 5500,
+        pgid: 5500,
+        state: .running,
+        startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+        logBuffer: ring
+    )
+
+    let encoder = JSONEncoder()
+    let decoder = JSONDecoder()
+
+    #expect(try decoder.decode(WorkspaceRepo.self, from: encoder.encode(repo)) == repo)
+    #expect(try decoder.decode(ListeningPort.self, from: encoder.encode(port)) == port)
+    #expect(try decoder.decode(ComposeStack.self, from: encoder.encode(stack)) == stack)
+    #expect(try decoder.decode(SupervisedProcess.self, from: encoder.encode(supervised)) == supervised)
+    #expect(port.displayPort == ":3000")
+    #expect(port.formattedMemory == "142 MB")
+}
+
+@Test func preferencesStorePersistsInBothJSONFileAndUserDefaults() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-prefs-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let jsonURL = tempDir.appendingPathComponent("prefs.json")
+    let jsonStore = PreferencesStore(jsonFileURL: jsonURL)
+    #expect(jsonStore.load() == AppPreferences())
+
+    var prefs = AppPreferences(
+        watchedWorkspaceRoots: ["/tmp/code/", "/tmp/code", "/tmp/work"],
+        preferredIDEBundleID: "com.todesktop.230313mzl4w4u92",
+        preferredTerminalBundleID: "com.mitchellh.ghostty",
+        workspaceRestartCommands: ["/tmp/code/api/": "  pnpm dev  "],
+        launchAtLogin: true,
+        showSystemNoisePorts: false
+    )
+    prefs.addWorkspaceRoot("/tmp/extra")
+    try jsonStore.save(prefs)
+
+    let loadedJSON = jsonStore.load()
+    #expect(loadedJSON == prefs)
+    #expect(loadedJSON.watchedWorkspaceRoots == ["/tmp/code", "/tmp/work", "/tmp/extra"])
+    #expect(loadedJSON.restartCommand(forWorkspace: "/tmp/code/api") == "pnpm dev")
+
+    let suiteName = "com.thekeldeo.devbar.tests.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let defaultsStore = PreferencesStore(userDefaults: defaults, key: "prefs")
+    try defaultsStore.save(prefs)
+    #expect(defaultsStore.load() == prefs)
+}

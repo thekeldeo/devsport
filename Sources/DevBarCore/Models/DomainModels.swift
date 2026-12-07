@@ -1,0 +1,380 @@
+import Foundation
+
+public enum PortTier: String, Codable, CaseIterable, Comparable, Sendable {
+    case workspaceOwned
+    case unattachedDev
+    case systemNoise
+
+    public var sortRank: Int {
+        switch self {
+        case .workspaceOwned: return 0
+        case .unattachedDev: return 1
+        case .systemNoise: return 2
+        }
+    }
+
+    public static func < (lhs: PortTier, rhs: PortTier) -> Bool {
+        lhs.sortRank < rhs.sortRank
+    }
+}
+
+public struct WorktreeEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public var path: String
+    public var branch: String
+    public var isDetachedHead: Bool
+    public var isMainWorktree: Bool
+    public var composeManifestPaths: [String]
+
+    public init(
+        path: String,
+        branch: String,
+        isDetachedHead: Bool = false,
+        isMainWorktree: Bool = false,
+        composeManifestPaths: [String] = []
+    ) {
+        let normalized = Self.normalizePath(path)
+        self.id = normalized
+        self.path = normalized
+        self.branch = branch
+        self.isDetachedHead = isDetachedHead
+        self.isMainWorktree = isMainWorktree
+        self.composeManifestPaths = composeManifestPaths.map(Self.normalizePath).sorted()
+    }
+
+    public static func normalizePath(_ rawPath: String) -> String {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+        if standardized.count > 1 && standardized.hasSuffix("/") {
+            return String(standardized.dropLast())
+        }
+        return standardized
+    }
+}
+
+public struct WorkspaceRepo: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public var name: String
+    public var rootPath: String
+    public var worktrees: [WorktreeEntry]
+    public var isDynamicallyDiscovered: Bool
+
+    public init(
+        name: String? = nil,
+        rootPath: String,
+        worktrees: [WorktreeEntry] = [],
+        isDynamicallyDiscovered: Bool = false
+    ) {
+        let normalized = WorktreeEntry.normalizePath(rootPath)
+        self.id = normalized
+        self.rootPath = normalized
+        self.name = name ?? URL(fileURLWithPath: normalized).lastPathComponent
+        self.worktrees = worktrees
+        self.isDynamicallyDiscovered = isDynamicallyDiscovered
+    }
+}
+
+public struct ListeningPort: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public enum SourceKind: String, Codable, Hashable, Sendable {
+        case hostProcess
+        case composeService
+    }
+
+    public let id: String
+    public var port: UInt16
+    public var pid: Int32
+    public var ppid: Int32
+    public var pgid: Int32
+    public var uid: UInt32
+    public var processName: String
+    public var executablePath: String?
+    public var workingDirectory: String?
+    public var rootCommand: String?
+    public var rootWorkingDirectory: String?
+    public var rootPID: Int32?
+    public var cpuPercent: Double
+    public var memoryBytes: UInt64
+    public var tier: PortTier
+    public var source: SourceKind
+    public var workspaceID: String?
+    public var repoID: String?
+    public var composeProjectName: String?
+    public var composeServiceName: String?
+    public var isRestartable: Bool
+
+    public init(
+        id: String? = nil,
+        port: UInt16,
+        pid: Int32,
+        ppid: Int32 = 0,
+        pgid: Int32 = 0,
+        uid: UInt32 = 0,
+        processName: String,
+        executablePath: String? = nil,
+        workingDirectory: String? = nil,
+        rootCommand: String? = nil,
+        rootWorkingDirectory: String? = nil,
+        rootPID: Int32? = nil,
+        cpuPercent: Double = 0,
+        memoryBytes: UInt64 = 0,
+        tier: PortTier,
+        source: SourceKind = .hostProcess,
+        workspaceID: String? = nil,
+        repoID: String? = nil,
+        composeProjectName: String? = nil,
+        composeServiceName: String? = nil,
+        isRestartable: Bool = true
+    ) {
+        self.id = id ?? "\(source.rawValue):\(port):\(pid):\(composeServiceName ?? "")"
+        self.port = port
+        self.pid = pid
+        self.ppid = ppid
+        self.pgid = pgid
+        self.uid = uid
+        self.processName = processName
+        self.executablePath = executablePath
+        self.workingDirectory = workingDirectory
+        self.rootCommand = rootCommand
+        self.rootWorkingDirectory = rootWorkingDirectory
+        self.rootPID = rootPID
+        self.cpuPercent = cpuPercent
+        self.memoryBytes = memoryBytes
+        self.tier = tier
+        self.source = source
+        self.workspaceID = workspaceID
+        self.repoID = repoID
+        self.composeProjectName = composeProjectName
+        self.composeServiceName = composeServiceName
+        self.isRestartable = isRestartable
+    }
+
+    public var displayPort: String {
+        ":\(port)"
+    }
+
+    public var formattedMemory: String {
+        let mb = Double(memoryBytes) / (1024.0 * 1024.0)
+        if mb >= 1024.0 {
+            return String(format: "%.1f GB", mb / 1024.0)
+        }
+        return String(format: "%.0f MB", max(mb, 0))
+    }
+
+    public var formattedCPU: String {
+        String(format: "%.1f%%", max(cpuPercent, 0))
+    }
+}
+
+public struct ComposeServiceInstance: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: String { containerID }
+    public var containerID: String
+    public var serviceName: String
+    public var state: String
+    public var publishedPorts: [UInt16]
+
+    public init(
+        containerID: String,
+        serviceName: String,
+        state: String,
+        publishedPorts: [UInt16] = []
+    ) {
+        self.containerID = containerID
+        self.serviceName = serviceName
+        self.state = state
+        self.publishedPorts = publishedPorts.sorted()
+    }
+}
+
+public struct ComposeStack: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public enum Status: String, Codable, Equatable, Hashable, Sendable {
+        case running
+        case partial
+        case stopped
+        case transitioning
+        case daemonOffline
+    }
+
+    public let id: String
+    public var projectName: String
+    public var workingDirectory: String
+    public var manifestPath: String?
+    public var workspaceID: String?
+    public var repoID: String?
+    public var status: Status
+    public var services: [ComposeServiceInstance]
+
+    public init(
+        id: String? = nil,
+        projectName: String,
+        workingDirectory: String,
+        manifestPath: String? = nil,
+        workspaceID: String? = nil,
+        repoID: String? = nil,
+        status: Status,
+        services: [ComposeServiceInstance] = []
+    ) {
+        let normalizedDir = WorktreeEntry.normalizePath(workingDirectory)
+        self.id = id ?? "\(normalizedDir)#\(projectName)"
+        self.projectName = projectName
+        self.workingDirectory = normalizedDir
+        self.manifestPath = manifestPath.map(WorktreeEntry.normalizePath)
+        self.workspaceID = workspaceID
+        self.repoID = repoID
+        self.status = status
+        self.services = services
+    }
+}
+
+public struct LogRingBuffer: Codable, Equatable, Hashable, Sendable {
+    public let capacity: Int
+    public private(set) var lines: [String]
+
+    public init(capacity: Int = 500, lines: [String] = []) {
+        let safeCapacity = max(1, capacity)
+        self.capacity = safeCapacity
+        if lines.count > safeCapacity {
+            self.lines = Array(lines.suffix(safeCapacity))
+        } else {
+            self.lines = lines
+        }
+    }
+
+    public mutating func append(_ line: String) {
+        lines.append(line)
+        if lines.count > capacity {
+            lines.removeFirst(lines.count - capacity)
+        }
+    }
+
+    public mutating func appendContents<S: Sequence>(of newLines: S) where S.Element == String {
+        lines.append(contentsOf: newLines)
+        if lines.count > capacity {
+            lines.removeFirst(lines.count - capacity)
+        }
+    }
+
+    public mutating func clear() {
+        lines.removeAll(keepingCapacity: false)
+    }
+}
+
+public struct SupervisedProcess: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public enum State: String, Codable, Equatable, Hashable, Sendable {
+        case starting
+        case running
+        case stopping
+        case exited
+        case failed
+    }
+
+    public static let defaultLogCapacity = 500
+
+    public let id: String
+    public var port: UInt16?
+    public var workspacePath: String
+    public var command: String
+    public var pid: Int32?
+    public var pgid: Int32?
+    public var state: State
+    public var exitCode: Int32?
+    public var startedAt: Date
+    public var logBuffer: LogRingBuffer
+
+    public var logLines: [String] {
+        logBuffer.lines
+    }
+
+    public init(
+        id: String? = nil,
+        port: UInt16? = nil,
+        workspacePath: String,
+        command: String,
+        pid: Int32? = nil,
+        pgid: Int32? = nil,
+        state: State = .starting,
+        exitCode: Int32? = nil,
+        startedAt: Date = Date(),
+        logBuffer: LogRingBuffer = LogRingBuffer(capacity: SupervisedProcess.defaultLogCapacity)
+    ) {
+        let normalizedPath = WorktreeEntry.normalizePath(workspacePath)
+        self.id = id ?? "\(normalizedPath):\(port.map(String.init) ?? command)"
+        self.port = port
+        self.workspacePath = normalizedPath
+        self.command = command
+        self.pid = pid
+        self.pgid = pgid
+        self.state = state
+        self.exitCode = exitCode
+        self.startedAt = startedAt
+        self.logBuffer = logBuffer
+    }
+}
+
+public struct AppPreferences: Codable, Equatable, Sendable {
+    public var watchedWorkspaceRoots: [String]
+    public var preferredIDEBundleID: String?
+    public var preferredTerminalBundleID: String?
+    public var workspaceRestartCommands: [String: String]
+    public var launchAtLogin: Bool
+    public var showSystemNoisePorts: Bool
+
+    public init(
+        watchedWorkspaceRoots: [String] = [],
+        preferredIDEBundleID: String? = nil,
+        preferredTerminalBundleID: String? = nil,
+        workspaceRestartCommands: [String: String] = [:],
+        launchAtLogin: Bool = false,
+        showSystemNoisePorts: Bool = false
+    ) {
+        self.watchedWorkspaceRoots = Self.normalizeUniquePaths(watchedWorkspaceRoots)
+        self.preferredIDEBundleID = preferredIDEBundleID
+        self.preferredTerminalBundleID = preferredTerminalBundleID
+        var normalizedOverrides: [String: String] = [:]
+        for (rawKey, cmd) in workspaceRestartCommands {
+            let trimmed = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                normalizedOverrides[WorktreeEntry.normalizePath(rawKey)] = trimmed
+            }
+        }
+        self.workspaceRestartCommands = normalizedOverrides
+        self.launchAtLogin = launchAtLogin
+        self.showSystemNoisePorts = showSystemNoisePorts
+    }
+
+    public mutating func addWorkspaceRoot(_ path: String) {
+        watchedWorkspaceRoots = Self.normalizeUniquePaths(watchedWorkspaceRoots + [path])
+    }
+
+    public mutating func removeWorkspaceRoot(_ path: String) {
+        let target = WorktreeEntry.normalizePath(path)
+        watchedWorkspaceRoots.removeAll { $0 == target }
+    }
+
+    public mutating func setRestartCommand(_ command: String?, forWorkspace path: String) {
+        let key = WorktreeEntry.normalizePath(path)
+        let trimmed = command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            workspaceRestartCommands.removeValue(forKey: key)
+        } else {
+            workspaceRestartCommands[key] = trimmed
+        }
+    }
+
+    public func restartCommand(forWorkspace path: String) -> String? {
+        workspaceRestartCommands[WorktreeEntry.normalizePath(path)]
+    }
+
+    private static func normalizeUniquePaths(_ paths: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in paths {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let normalized = WorktreeEntry.normalizePath(trimmed)
+            if seen.insert(normalized).inserted {
+                result.append(normalized)
+            }
+        }
+        return result
+    }
+}

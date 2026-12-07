@@ -1,0 +1,357 @@
+#include "CProcSupport.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <libproc.h>
+#include <mach/mach_time.h>
+#include <netinet/tcp_fsm.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/proc.h>
+#include <sys/proc_info.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+extern char **environ;
+
+int devbar_list_pids(int32_t *buffer, int max_count) {
+    if (buffer == NULL || max_count <= 0) {
+        int bytes = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+        return bytes > 0 ? (bytes / (int)sizeof(int32_t)) : 0;
+    }
+    int bytes = proc_listpids(PROC_ALL_PIDS, 0, buffer, max_count * (int)sizeof(int32_t));
+    if (bytes <= 0) {
+        return 0;
+    }
+    int count = bytes / (int)sizeof(int32_t);
+    int out = 0;
+    for (int i = 0; i < count; i++) {
+        if (buffer[i] > 0) {
+            buffer[out++] = buffer[i];
+        }
+    }
+    return out;
+}
+
+int devbar_pid_tcp_listeners(int32_t pid, devbar_tcp_listener_t *out_listeners, int max_listeners) {
+    if (pid <= 0 || out_listeners == NULL || max_listeners <= 0) {
+        return 0;
+    }
+    int buf_size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (buf_size <= 0) {
+        return 0;
+    }
+    struct proc_fdinfo *fds = (struct proc_fdinfo *)malloc((size_t)buf_size);
+    if (fds == NULL) {
+        return 0;
+    }
+    int actual_bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, buf_size);
+    if (actual_bytes <= 0) {
+        free(fds);
+        return 0;
+    }
+    int fd_count = actual_bytes / (int)sizeof(struct proc_fdinfo);
+    int found = 0;
+    for (int i = 0; i < fd_count && found < max_listeners; i++) {
+        if (fds[i].proc_fdtype != PROX_FDTYPE_SOCKET) {
+            continue;
+        }
+        struct socket_fdinfo sock_info;
+        memset(&sock_info, 0, sizeof(sock_info));
+        int rc = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &sock_info, sizeof(sock_info));
+        if (rc != (int)sizeof(sock_info)) {
+            continue;
+        }
+        int family = sock_info.psi.soi_family;
+        if ((family != AF_INET && family != AF_INET6) || sock_info.psi.soi_kind != SOCKINFO_TCP) {
+            continue;
+        }
+        if (sock_info.psi.soi_proto.pri_tcp.tcpsi_state != TSI_S_LISTEN) {
+            continue;
+        }
+        int raw_port = sock_info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport;
+        uint16_t port = ntohs((uint16_t)raw_port);
+        if (port == 0) {
+            continue;
+        }
+        int duplicate = 0;
+        for (int j = 0; j < found; j++) {
+            if (out_listeners[j].port == port) {
+                duplicate = 1;
+                break;
+            }
+        }
+        if (!duplicate) {
+            out_listeners[found].pid = pid;
+            out_listeners[found].port = port;
+            out_listeners[found].is_ipv6 = (family == AF_INET6) ? 1 : 0;
+            found++;
+        }
+    }
+    free(fds);
+    return found;
+}
+
+int devbar_pid_snapshot(int32_t pid, devbar_proc_snapshot_t *out_snapshot) {
+    if (pid <= 0 || out_snapshot == NULL) {
+        return -1;
+    }
+    memset(out_snapshot, 0, sizeof(*out_snapshot));
+    out_snapshot->pid = pid;
+
+    struct proc_bsdinfo bsd;
+    int rc = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd));
+    if (rc != (int)sizeof(bsd) || bsd.pbi_status == SZOMB) {
+        return -1;
+    }
+    out_snapshot->ppid = (int32_t)bsd.pbi_ppid;
+    out_snapshot->pgid = (int32_t)bsd.pbi_pgid;
+    out_snapshot->uid = (uint32_t)bsd.pbi_uid;
+
+    if (proc_name(pid, out_snapshot->name, sizeof(out_snapshot->name)) <= 0) {
+        strncpy(out_snapshot->name, bsd.pbi_name[0] ? bsd.pbi_name : bsd.pbi_comm, sizeof(out_snapshot->name) - 1);
+    }
+    proc_pidpath(pid, out_snapshot->path, sizeof(out_snapshot->path));
+
+    struct proc_vnodepathinfo vpi;
+    if (proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vpi, sizeof(vpi)) == (int)sizeof(vpi)) {
+        strncpy(out_snapshot->cwd, vpi.pvi_cdir.vip_path, sizeof(out_snapshot->cwd) - 1);
+    }
+
+    struct rusage_info_v4 ru;
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ru) == 0) {
+        out_snapshot->resident_bytes = ru.ri_phys_footprint > 0 ? ru.ri_phys_footprint : ru.ri_resident_size;
+        static mach_timebase_info_data_t timebase = {0, 0};
+        if (timebase.denom == 0) {
+            mach_timebase_info(&timebase);
+        }
+        uint64_t ticks = ru.ri_user_time + ru.ri_system_time;
+        if (timebase.denom > 0) {
+            out_snapshot->total_cpu_ns = (ticks / timebase.denom) * timebase.numer
+                + ((ticks % timebase.denom) * timebase.numer) / timebase.denom;
+        } else {
+            out_snapshot->total_cpu_ns = ticks;
+        }
+    }
+    return 0;
+}
+
+int devbar_pid_cmdline(int32_t pid, char *out_buf, int buf_size) {
+    if (pid <= 0 || out_buf == NULL || buf_size <= 1) {
+        return -1;
+    }
+    out_buf[0] = '\0';
+
+    int mib[3] = {CTL_KERN, KERN_ARGMAX, 0};
+    int argmax = 0;
+    size_t size = sizeof(argmax);
+    if (sysctl(mib, 2, &argmax, &size, NULL, 0) != 0 || argmax <= 0) {
+        argmax = 262144;
+    }
+
+    char *procargs = (char *)malloc((size_t)argmax);
+    if (procargs == NULL) {
+        return -1;
+    }
+
+    mib[0] = CTL_KERN;
+    mib[1] = KERN_PROCARGS2;
+    mib[2] = pid;
+    size = (size_t)argmax;
+    if (sysctl(mib, 3, procargs, &size, NULL, 0) != 0 || size < sizeof(int)) {
+        free(procargs);
+        return -1;
+    }
+
+    int argc = 0;
+    memcpy(&argc, procargs, sizeof(int));
+    if (argc <= 0) {
+        free(procargs);
+        return -1;
+    }
+
+    size_t pos = sizeof(int);
+    /* Skip exec_path */
+    while (pos < size && procargs[pos] != '\0') {
+        pos++;
+    }
+    /* Skip trailing NUL padding after exec_path */
+    while (pos < size && procargs[pos] == '\0') {
+        pos++;
+    }
+
+    int written = 0;
+    int args_read = 0;
+    while (pos < size && args_read < argc) {
+        const char *arg = &procargs[pos];
+        size_t arg_len = strnlen(arg, size - pos);
+        if (args_read > 0 && written + 1 < buf_size) {
+            out_buf[written++] = ' ';
+        }
+        int needs_quotes = (strchr(arg, ' ') != NULL || strchr(arg, '\t') != NULL);
+        if (needs_quotes && written + 1 < buf_size) {
+            out_buf[written++] = '"';
+        }
+        for (size_t k = 0; k < arg_len && written + 1 < buf_size; k++) {
+            if (needs_quotes && arg[k] == '"' && written + 2 < buf_size) {
+                out_buf[written++] = '\\';
+            }
+            out_buf[written++] = arg[k];
+        }
+        if (needs_quotes && written + 1 < buf_size) {
+            out_buf[written++] = '"';
+        }
+        pos += arg_len + 1;
+        args_read++;
+    }
+    out_buf[written] = '\0';
+    free(procargs);
+    return written > 0 ? 0 : -1;
+}
+
+int devbar_pid_is_alive(int32_t pid) {
+    if (pid <= 0) {
+        return 0;
+    }
+    struct proc_bsdinfo bsd;
+    errno = 0;
+    int rc = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd));
+    if (rc == (int)sizeof(bsd)) {
+        return bsd.pbi_status != SZOMB ? 1 : 0;
+    }
+    /* In XNU, PROC_PIDTBSDINFO returns 0 with ESRCH for both exited and SZOMB
+       processes, whereas EPERM indicates a live process owned by another UID. */
+    if (errno == EPERM && kill(pid, 0) != 0 && errno == EPERM) {
+        return 1;
+    }
+    return 0;
+}
+
+void devbar_signal_pgrp(int32_t pgid, int sig, int32_t exclude_pid) {
+    if (pgid <= 1) {
+        return;
+    }
+    (void)kill(-pgid, sig);
+    int bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, NULL, 0);
+    if (bytes <= 0) {
+        return;
+    }
+    int max_count = (bytes / (int)sizeof(int32_t)) + 16;
+    int32_t *pids = (int32_t *)calloc((size_t)max_count, sizeof(int32_t));
+    if (pids == NULL) {
+        return;
+    }
+    int actual = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, pids, max_count * (int)sizeof(int32_t));
+    int count = actual > 0 ? (actual / (int)sizeof(int32_t)) : 0;
+    if (count > max_count) {
+        count = max_count;
+    }
+    for (int i = 0; i < count; i++) {
+        if (pids[i] > 1 && pids[i] != exclude_pid) {
+            (void)kill(pids[i], sig);
+        }
+    }
+    free(pids);
+}
+
+int devbar_pgrp_has_alive(int32_t pgid) {
+    if (pgid <= 1) {
+        return 0;
+    }
+    int bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, NULL, 0);
+    if (bytes <= 0) {
+        return 0;
+    }
+    int max_count = (bytes / (int)sizeof(int32_t)) + 16;
+    int32_t *pids = (int32_t *)calloc((size_t)max_count, sizeof(int32_t));
+    if (pids == NULL) {
+        return 0;
+    }
+    int actual = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, pids, max_count * (int)sizeof(int32_t));
+    int count = actual > 0 ? (actual / (int)sizeof(int32_t)) : 0;
+    if (count > max_count) {
+        count = max_count;
+    }
+    int alive = 0;
+    for (int i = 0; i < count; i++) {
+        if (pids[i] > 0 && devbar_pid_is_alive(pids[i])) {
+            alive = 1;
+            break;
+        }
+    }
+    free(pids);
+    return alive;
+}
+
+int devbar_spawn_session_command(
+    const char *shell_path,
+    const char *shell_flag,
+    const char *command,
+    const char *cwd,
+    int output_write_fd,
+    int32_t *out_pid
+) {
+    if (shell_path == NULL || shell_flag == NULL || command == NULL || out_pid == NULL) {
+        return -1;
+    }
+
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        return -1;
+    }
+
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        return -1;
+    }
+
+    /* Detach into a dedicated session & process group (pgid == child pid)
+       and reset inherited signal masks/dispositions to SIG_DFL so GUI/daemon
+       launchers never cause spawned dev servers to ignore SIGTERM/SIGINT. */
+    sigset_t empty_mask;
+    sigemptyset(&empty_mask);
+    sigset_t default_sigs;
+    sigfillset(&default_sigs);
+    posix_spawnattr_setsigmask(&attr, &empty_mask);
+    posix_spawnattr_setsigdefault(&attr, &default_sigs);
+
+    short flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
+    posix_spawnattr_setflags(&attr, flags);
+
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (output_write_fd >= 0) {
+        posix_spawn_file_actions_adddup2(&actions, output_write_fd, STDOUT_FILENO);
+        posix_spawn_file_actions_adddup2(&actions, output_write_fd, STDERR_FILENO);
+        if (output_write_fd > STDERR_FILENO) {
+            posix_spawn_file_actions_addclose(&actions, output_write_fd);
+        }
+    }
+    if (cwd != NULL && cwd[0] != '\0') {
+        posix_spawn_file_actions_addchdir_np(&actions, cwd);
+    }
+
+    char *const argv[] = {
+        (char *)shell_path,
+        (char *)shell_flag,
+        (char *)command,
+        NULL
+    };
+
+    pid_t spawned_pid = 0;
+    int rc = posix_spawn(&spawned_pid, shell_path, &actions, &attr, argv, environ);
+
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+
+    if (rc != 0 || spawned_pid <= 0) {
+        return -1;
+    }
+    *out_pid = (int32_t)spawned_pid;
+    return 0;
+}
