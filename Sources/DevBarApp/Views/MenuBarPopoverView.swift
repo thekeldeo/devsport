@@ -76,7 +76,7 @@ struct MenuBarPopoverView: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
                 .font(.caption)
-            TextField("Filter port, repo, branch, or process...", text: $store.searchQuery)
+            TextField("Filter port, folder, path, branch, or process...", text: $store.searchQuery)
                 .textFieldStyle(.plain)
                 .font(.caption)
             if !store.searchQuery.isEmpty {
@@ -122,28 +122,28 @@ struct MenuBarPopoverView: View {
     private var runtimeContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                let groups = filteredWorkspaceGroups
-                let tier2 = filteredUnattachedPorts
+                let groups = filteredFolderGroups
+                let backgroundPorts = filteredBackgroundPorts
                 let tier3 = filteredSystemNoisePorts
 
-                if groups.isEmpty && tier2.isEmpty {
+                if groups.isEmpty && backgroundPorts.isEmpty {
                     emptyDevState
                 }
 
-                // Tier 1: Workspace-owned groups
+                // Project Folder Groups (Git worktrees & non-Git project folders)
                 ForEach(groups) { group in
-                    workspaceCard(group)
+                    folderCard(group)
                 }
 
-                // Tier 2: Unattached dev ports
-                if !tier2.isEmpty {
+                // Background Services (root / system-daemon / no working directory)
+                if !backgroundPorts.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Unattached Dev Ports")
+                        Text("Background Services")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
 
-                        ForEach(tier2) { port in
-                            portRow(port, workspacePath: port.workingDirectory)
+                        ForEach(backgroundPorts) { port in
+                            portRow(port, workspacePath: nil)
                         }
                     }
                     .padding(10)
@@ -186,45 +186,86 @@ struct MenuBarPopoverView: View {
         .padding(.vertical, 20)
     }
 
-    // MARK: - Tier 1 Workspace Group Card
+    // MARK: - Project Folder Group Card
 
-    private func workspaceCard(_ group: WorkspaceRuntimeGroup) -> some View {
+    private func folderCard(_ group: FolderRuntimeGroup) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text(group.repo.name)
-                    .font(.subheadline.weight(.semibold))
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .center, spacing: 6) {
+                    Image(systemName: "folder.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
 
-                HStack(spacing: 3) {
-                    Image(systemName: group.worktree.isDetachedHead ? "number" : "arrow.triangle.branch")
-                        .font(.system(size: 9))
-                    Text(group.worktree.branch)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    Text(group.folderName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if let worktree = group.worktree {
+                        HStack(spacing: 3) {
+                            Image(systemName: worktree.isDetachedHead ? "number" : "arrow.triangle.branch")
+                                .font(.system(size: 9))
+                            Text(worktree.branch)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12))
+                        .clipShape(Capsule())
+                    }
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 4) {
+                        Button {
+                            store.openInFinder(folderPath: group.folderPath)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 9))
+                                Text("Finder")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .fixedSize()
+                        .help("Open \(group.displayPath) in Finder")
+
+                        Button {
+                            store.openInIDE(workspacePath: group.folderPath)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                                    .font(.system(size: 9))
+                                Text("Editor")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .fixedSize()
+                        .help("Open \(group.displayPath) in preferred Code Editor")
+
+                        Button(">_") {
+                            store.openInTerminal(workspacePath: group.folderPath, command: nil)
+                        }
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .fixedSize()
+                        .help("Open \(group.displayPath) in preferred Terminal")
+                    }
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.accentColor.opacity(0.12))
-                .clipShape(Capsule())
 
-                Spacer()
-
-                Button("IDE") {
-                    store.openInIDE(workspacePath: group.worktree.path)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .help("Open \(group.worktree.path) in preferred IDE")
-
-                Button(">_") {
-                    store.openInTerminal(workspacePath: group.worktree.path, command: nil)
-                }
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .help("Open \(group.worktree.path) in preferred Terminal")
+                Text(group.displayPath)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
 
             ForEach(group.ports) { port in
-                portRow(port, workspacePath: group.worktree.path)
+                portRow(port, workspacePath: group.folderPath)
             }
 
             ForEach(group.composeStacks) { stack in
@@ -450,11 +491,14 @@ struct MenuBarPopoverView: View {
         store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    private var filteredWorkspaceGroups: [WorkspaceRuntimeGroup] {
-        guard !trimmedQuery.isEmpty else { return store.workspaceGroups }
-        return store.workspaceGroups.compactMap { group in
-            let headerMatches = group.repo.name.lowercased().contains(trimmedQuery)
-                || group.worktree.branch.lowercased().contains(trimmedQuery)
+    private var filteredFolderGroups: [FolderRuntimeGroup] {
+        guard !trimmedQuery.isEmpty else { return store.folderGroups }
+        return store.folderGroups.compactMap { group in
+            let headerMatches = group.folderName.lowercased().contains(trimmedQuery)
+                || group.folderPath.lowercased().contains(trimmedQuery)
+                || group.displayPath.lowercased().contains(trimmedQuery)
+                || (group.repo?.name.lowercased().contains(trimmedQuery) ?? false)
+                || (group.worktree?.branch.lowercased().contains(trimmedQuery) ?? false)
             if headerMatches {
                 return group
             }
@@ -465,7 +509,10 @@ struct MenuBarPopoverView: View {
             if matchingPorts.isEmpty && matchingStacks.isEmpty {
                 return nil
             }
-            return WorkspaceRuntimeGroup(
+            return FolderRuntimeGroup(
+                folderName: group.folderName,
+                folderPath: group.folderPath,
+                displayPath: group.displayPath,
                 repo: group.repo,
                 worktree: group.worktree,
                 ports: matchingPorts,
@@ -474,9 +521,9 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private var filteredUnattachedPorts: [ListeningPort] {
-        guard !trimmedQuery.isEmpty else { return store.unattachedDevPorts }
-        return store.unattachedDevPorts.filter(portMatchesQuery)
+    private var filteredBackgroundPorts: [ListeningPort] {
+        guard !trimmedQuery.isEmpty else { return store.backgroundServicePorts }
+        return store.backgroundServicePorts.filter(portMatchesQuery)
     }
 
     private var filteredSystemNoisePorts: [ListeningPort] {

@@ -55,4 +55,57 @@ import Testing
     )
     #expect(appleTerminalSpec.executable == "/usr/bin/osascript")
     #expect(appleTerminalSpec.arguments.last?.contains("pnpm run dev") == true)
+
+    // Finder open spec normalizes paths cleanly
+    let finderSpec = ExternalToolService.buildFinderOpenSpec(directoryPath: "/Users/dev/code/my-saas/")
+    #expect(finderSpec == LaunchCommandSpec(
+        executable: "/usr/bin/open",
+        arguments: ["/Users/dev/code/my-saas"]
+    ))
+}
+
+private final class SpyToolLauncher: ExternalToolLaunching, @unchecked Sendable {
+    private let lock = NSLock()
+    var revealedPaths: [String] = []
+    var openedWorkspaces: [(path: String, bundleID: String)] = []
+
+    func discoverInstalledTools() -> [ExternalToolApp] {
+        [
+            ExternalToolApp(name: "Cursor", bundleIdentifier: "com.todesktop.230313mzl4w4u92", appBundlePath: "/Applications/Cursor.app", kind: .ide)
+        ]
+    }
+
+    func openWorkspace(directoryPath: String, with tool: ExternalToolApp, command: String?) throws {
+        lock.withLock {
+            openedWorkspaces.append((directoryPath, tool.bundleIdentifier))
+        }
+    }
+
+    func revealInFinder(directoryPath: String) throws {
+        lock.withLock {
+            revealedPaths.append(directoryPath)
+        }
+    }
+}
+
+private struct InMemoryPreferencesStore: PreferencesPersisting {
+    func load() -> AppPreferences { AppPreferences() }
+    func save(_ preferences: AppPreferences) throws {}
+}
+
+@MainActor
+@Test func runtimeStoreOpenInFinderAndOpenInIDEDelegateToExternalToolLauncher() {
+    let spy = SpyToolLauncher()
+    let store = RuntimeStore(
+        preferencesStore: InMemoryPreferencesStore(),
+        toolLauncher: spy
+    )
+
+    store.openInFinder(folderPath: "/Users/dev/docker/local-infra")
+    store.openInIDE(workspacePath: "/Users/dev/docker/local-infra")
+
+    #expect(spy.revealedPaths == ["/Users/dev/docker/local-infra"])
+    #expect(spy.openedWorkspaces.count == 1)
+    #expect(spy.openedWorkspaces.first?.path == "/Users/dev/docker/local-infra")
+    #expect(spy.openedWorkspaces.first?.bundleID == "com.todesktop.230313mzl4w4u92")
 }

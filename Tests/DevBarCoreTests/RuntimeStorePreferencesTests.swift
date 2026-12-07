@@ -23,6 +23,7 @@ private struct FakeToolLauncher: ExternalToolLaunching {
     let tools: [ExternalToolApp]
     func discoverInstalledTools() -> [ExternalToolApp] { tools }
     func openWorkspace(directoryPath: String, with tool: ExternalToolApp, command: String?) throws {}
+    func revealInFinder(directoryPath: String) throws {}
 }
 
 @MainActor

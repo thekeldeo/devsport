@@ -21,6 +21,54 @@ public struct WorkspaceRuntimeGroup: Equatable, Identifiable, Sendable {
     }
 }
 
+public struct FolderRuntimeGroup: Equatable, Identifiable, Sendable {
+    public var id: String { folderPath }
+    public var folderName: String
+    public var folderPath: String
+    public var displayPath: String
+    public var repo: WorkspaceRepo?
+    public var worktree: WorktreeEntry?
+    public var ports: [ListeningPort]
+    public var composeStacks: [ComposeStack]
+
+    public init(
+        folderName: String? = nil,
+        folderPath: String,
+        displayPath: String? = nil,
+        repo: WorkspaceRepo? = nil,
+        worktree: WorktreeEntry? = nil,
+        ports: [ListeningPort] = [],
+        composeStacks: [ComposeStack] = []
+    ) {
+        let canonical = CanonicalPath.resolve(folderPath)
+        self.folderPath = canonical
+        self.folderName = folderName ?? URL(fileURLWithPath: canonical).lastPathComponent
+        self.displayPath = displayPath ?? Self.abbreviateHomePath(canonical)
+        self.repo = repo
+        self.worktree = worktree
+        self.ports = ports
+        self.composeStacks = composeStacks
+    }
+
+    public static func abbreviateHomePath(
+        _ path: String,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> String {
+        let canonicalPath = CanonicalPath.resolve(path)
+        let canonicalHome = CanonicalPath.resolve(homeDirectory)
+        guard !canonicalHome.isEmpty, canonicalHome != "/" else {
+            return canonicalPath
+        }
+        if canonicalPath == canonicalHome {
+            return "~"
+        }
+        if canonicalPath.hasPrefix(canonicalHome + "/") {
+            return "~/" + String(canonicalPath.dropFirst(canonicalHome.count + 1))
+        }
+        return canonicalPath
+    }
+}
+
 @Observable
 @MainActor
 public final class RuntimeStore {
@@ -260,6 +308,14 @@ public final class RuntimeStore {
         installedTools = toolLauncher.discoverInstalledTools()
     }
 
+    public func openInFinder(folderPath: String) {
+        do {
+            try toolLauncher.revealInFinder(directoryPath: folderPath)
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
     public func openInIDE(workspacePath: String) {
         guard let ide = selectedIDE else {
             lastErrorMessage = "No supported IDE found in /Applications."
@@ -384,8 +440,151 @@ public final class RuntimeStore {
         return groups
     }
 
+    public var folderGroups: [FolderRuntimeGroup] {
+        buildFolderGrouping().groups
+    }
+
+    public var backgroundServicePorts: [ListeningPort] {
+        buildFolderGrouping().backgroundPorts
+    }
+
     public var unattachedDevPorts: [ListeningPort] {
         allCombinedPorts.filter { $0.tier == .unattachedDev }
+    }
+
+    private nonisolated static let excludedSystemFolderPrefixes: [String] = [
+        "/System",
+        "/Library",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/var",
+        "/private/var",
+        "/opt/homebrew/var",
+        "/usr/local/var",
+        "/etc",
+        "/private/etc"
+    ]
+
+    public nonisolated static func isProjectFolderPath(
+        _ rawPath: String?,
+        temporaryDirectory: String = FileManager.default.temporaryDirectory.path
+    ) -> Bool {
+        guard let rawPath else { return false }
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        let resolved = CanonicalPath.resolve(trimmed)
+        if resolved == "/" {
+            return false
+        }
+
+        let resolvedTemp = CanonicalPath.resolve(temporaryDirectory)
+        if !resolvedTemp.isEmpty,
+           resolvedTemp != "/",
+           resolved.hasPrefix(resolvedTemp + "/") {
+            return true
+        }
+
+        for prefix in excludedSystemFolderPrefixes {
+            if resolved == prefix || resolved.hasPrefix(prefix + "/") {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    private struct FolderBucket {
+        let folderPath: String
+        var repo: WorkspaceRepo?
+        var worktree: WorktreeEntry?
+        var ports: [ListeningPort] = []
+        var composeStacks: [ComposeStack] = []
+    }
+
+    private func buildFolderGrouping() -> (groups: [FolderRuntimeGroup], backgroundPorts: [ListeningPort]) {
+        var worktreeLookup: [String: (repo: WorkspaceRepo, worktree: WorktreeEntry)] = [:]
+        for repo in repositories {
+            for worktree in repo.worktrees {
+                worktreeLookup[worktree.id] = (repo, worktree)
+                worktreeLookup[CanonicalPath.resolve(worktree.path)] = (repo, worktree)
+            }
+        }
+
+        var buckets: [String: FolderBucket] = [:]
+
+        func ensureWorktreeBucket(repo: WorkspaceRepo, worktree: WorktreeEntry) -> String {
+            let key = CanonicalPath.resolve(worktree.path)
+            if buckets[key] == nil {
+                buckets[key] = FolderBucket(folderPath: key, repo: repo, worktree: worktree)
+            } else if buckets[key]?.worktree == nil {
+                buckets[key]?.repo = repo
+                buckets[key]?.worktree = worktree
+            }
+            return key
+        }
+
+        func ensureFolderBucket(path: String) -> String {
+            let key = CanonicalPath.resolve(path)
+            if buckets[key] == nil {
+                buckets[key] = FolderBucket(folderPath: key)
+            }
+            return key
+        }
+
+        for stack in mergedComposeStacks() {
+            if let wsID = stack.workspaceID, let match = worktreeLookup[wsID] {
+                let key = ensureWorktreeBucket(repo: match.repo, worktree: match.worktree)
+                buckets[key]?.composeStacks.append(stack)
+            } else if let match = worktreeLookup[CanonicalPath.resolve(stack.workingDirectory)] {
+                let key = ensureWorktreeBucket(repo: match.repo, worktree: match.worktree)
+                buckets[key]?.composeStacks.append(stack)
+            } else if Self.isProjectFolderPath(stack.workingDirectory) {
+                let key = ensureFolderBucket(path: stack.workingDirectory)
+                buckets[key]?.composeStacks.append(stack)
+            }
+        }
+
+        var backgroundPorts: [ListeningPort] = []
+        let devPorts = allCombinedPorts.filter { $0.tier != .systemNoise }
+
+        for port in devPorts {
+            if let wsID = port.workspaceID, let match = worktreeLookup[wsID] {
+                let key = ensureWorktreeBucket(repo: match.repo, worktree: match.worktree)
+                buckets[key]?.ports.append(port)
+                continue
+            }
+
+            let candidateDir = port.rootWorkingDirectory ?? port.workingDirectory
+            if Self.isProjectFolderPath(candidateDir), let candidateDir {
+                let key = ensureFolderBucket(path: candidateDir)
+                buckets[key]?.ports.append(port)
+            } else {
+                backgroundPorts.append(port)
+            }
+        }
+
+        let groups = buckets.values
+            .filter { !$0.ports.isEmpty || !$0.composeStacks.isEmpty }
+            .map { bucket in
+                FolderRuntimeGroup(
+                    folderPath: bucket.folderPath,
+                    repo: bucket.repo,
+                    worktree: bucket.worktree,
+                    ports: bucket.ports,
+                    composeStacks: bucket.composeStacks
+                )
+            }
+            .sorted {
+                let nameOrder = $0.folderName.localizedCaseInsensitiveCompare($1.folderName)
+                if nameOrder != .orderedSame {
+                    return nameOrder == .orderedAscending
+                }
+                return $0.folderPath.localizedCaseInsensitiveCompare($1.folderPath) == .orderedAscending
+            }
+
+        return (groups, backgroundPorts)
     }
 
     public var systemNoisePorts: [ListeningPort] {

@@ -40,6 +40,7 @@ public struct LaunchCommandSpec: Equatable, Sendable {
 public protocol ExternalToolLaunching: Sendable {
     func discoverInstalledTools() -> [ExternalToolApp]
     func openWorkspace(directoryPath: String, with tool: ExternalToolApp, command: String?) throws
+    func revealInFinder(directoryPath: String) throws
 }
 
 public struct ExternalToolService: ExternalToolLaunching {
@@ -199,6 +200,14 @@ public struct ExternalToolService: ExternalToolLaunching {
         )
     }
 
+    public static func buildFinderOpenSpec(directoryPath: String) -> LaunchCommandSpec {
+        let normalizedDir = WorktreeEntry.normalizePath(directoryPath)
+        return LaunchCommandSpec(
+            executable: "/usr/bin/open",
+            arguments: [normalizedDir]
+        )
+    }
+
     public func openWorkspace(directoryPath: String, with tool: ExternalToolApp, command: String? = nil) throws {
         let spec = Self.buildLaunchSpec(directoryPath: directoryPath, tool: tool, command: command)
 
@@ -214,6 +223,20 @@ public struct ExternalToolService: ExternalToolLaunching {
             }
         }
 
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: spec.executable)
+        proc.arguments = spec.arguments
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        try proc.run()
+    }
+
+    public func revealInFinder(directoryPath: String) throws {
+        let resolvedPath = CanonicalPath.resolve(directoryPath)
+        if NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: resolvedPath) {
+            return
+        }
+        let spec = Self.buildFinderOpenSpec(directoryPath: resolvedPath)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: spec.executable)
         proc.arguments = spec.arguments
