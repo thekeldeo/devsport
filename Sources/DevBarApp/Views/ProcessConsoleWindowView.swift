@@ -557,7 +557,7 @@ struct ProcessConsoleWindowView: View {
     private var logStreamViewer: some View {
         let entries = store.filteredConsoleLogEntries
         return ScrollViewReader { proxy in
-            ScrollView([.vertical, .horizontal]) {
+            ScrollView(.vertical) {
                 if entries.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(store.logSession.entries.isEmpty
@@ -575,6 +575,7 @@ struct ProcessConsoleWindowView: View {
                                 .id(entry.sequence)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
                 }
             }
@@ -591,6 +592,7 @@ struct ProcessConsoleWindowView: View {
             Text(Self.timestampFormatter.string(from: entry.timestamp))
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: true, vertical: false)
 
             Text(entry.source.shortBadgeLabel)
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
@@ -599,6 +601,7 @@ struct ProcessConsoleWindowView: View {
                 .background(sourceTint(entry.source).opacity(0.14))
                 .foregroundStyle(sourceTint(entry.source))
                 .clipShape(RoundedRectangle(cornerRadius: 4))
+                .fixedSize(horizontal: true, vertical: false)
 
             Text(entry.severity.displayName)
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -610,12 +613,15 @@ struct ProcessConsoleWindowView: View {
                 Text("[\(meta)]")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             Text(entry.message.isEmpty ? " " : entry.message)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(entry.severity >= .error ? severityColor(entry.severity) : .primary)
                 .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

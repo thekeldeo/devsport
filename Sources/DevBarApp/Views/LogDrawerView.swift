@@ -61,7 +61,7 @@ struct LogDrawerView: View {
             Divider()
 
             ScrollViewReader { proxy in
-                ScrollView([.vertical, .horizontal]) {
+                ScrollView(.vertical) {
                     let lines = process?.logLines ?? []
                     if lines.isEmpty {
                         Text("Waiting for process output...")
@@ -76,9 +76,11 @@ struct LogDrawerView: View {
                                     .font(.system(size: 11, weight: .regular, design: .monospaced))
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
                                     .id(index)
                             }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(8)
                     }
                 }

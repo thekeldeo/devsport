@@ -126,3 +126,53 @@ import Testing
     #expect(built.rootCommand == "pnpm --filter web dev")
     #expect(built.isRestartable)
 }
+
+@Test func portClassifierDetectsDockerComposeAndContainerRuntimeProxyPorts() {
+    let composePort = ListeningPort(
+        port: 5432,
+        pid: 0,
+        processName: "postgres",
+        tier: .workspaceOwned,
+        source: .composeService,
+        composeProjectName: "my-saas",
+        composeServiceName: "db"
+    )
+    #expect(PortClassifier.isDockerPort(composePort) == true)
+
+    let dockerDesktopProxy = ListeningPort(
+        port: 6379,
+        pid: 901,
+        processName: "com.docker.backend",
+        executablePath: "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
+        tier: .systemNoise
+    )
+    #expect(PortClassifier.isDockerPort(dockerDesktopProxy) == true)
+
+    let orbstackProxy = ListeningPort(
+        port: 8080,
+        pid: 902,
+        processName: "OrbStack Helper",
+        executablePath: "/Applications/OrbStack.app/Contents/Frameworks/OrbStack Helper.app/Contents/MacOS/OrbStack Helper",
+        tier: .systemNoise
+    )
+    #expect(PortClassifier.isDockerPort(orbstackProxy) == true)
+
+    let limaSSH = ListeningPort(
+        port: 5433,
+        pid: 903,
+        processName: "ssh",
+        rootCommand: "ssh -F /Users/dev/.lima/default/ssh.config -L 5433:127.0.0.1:5433 lima-default",
+        tier: .systemNoise
+    )
+    #expect(PortClassifier.isDockerPort(limaSSH) == true)
+
+    let hostNode = ListeningPort(
+        port: 3000,
+        pid: 1001,
+        processName: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        rootCommand: "pnpm dev",
+        tier: .workspaceOwned
+    )
+    #expect(PortClassifier.isDockerPort(hostNode) == false)
+}

@@ -131,3 +131,56 @@ import Testing
     #expect(finished.logLines.contains("LOG_LINE_121"))
     #expect(!finished.logLines.contains("LOG_LINE_120"))
 }
+
+@Test func processSupervisorTargetedTerminateAndBatchStopWorkCleanly() async throws {
+    let tempDirA = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-sup-batch-a-\(UUID().uuidString)", isDirectory: true)
+    let tempDirB = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-sup-batch-b-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDirA, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: tempDirB, withIntermediateDirectories: true)
+    defer {
+        try? FileManager.default.removeItem(at: tempDirA)
+        try? FileManager.default.removeItem(at: tempDirB)
+    }
+
+    let supervisor = ProcessSupervisor(portProbe: PortProbe(), shellPathOverride: "/bin/zsh", shellFlag: "-lc")
+
+    let procA = try await supervisor.launchSupervised(
+        command: "/usr/bin/python3 -c \"import time; time.sleep(30)\"",
+        workingDirectory: tempDirA.path
+    )
+    let procB = try await supervisor.launchSupervised(
+        command: "/usr/bin/python3 -c \"import time; time.sleep(30)\"",
+        workingDirectory: tempDirB.path
+    )
+    let procC = try await supervisor.launchSupervised(
+        command: "/usr/bin/python3 -c \"import time; time.sleep(30)\"",
+        workingDirectory: tempDirB.path
+    )
+
+    let foundB = await supervisor.supervisedProcess(
+        workspacePath: tempDirB.path,
+        command: "/usr/bin/python3 -c \"import time; time.sleep(30)\"",
+        port: nil
+    )
+    #expect(foundB != nil)
+    #expect(await supervisor.activeSupervisedProcesses().count == 3)
+
+    // Single-process targeted stop leaves the other two running
+    let singleOutcome = await supervisor.terminateSupervised(id: procA.id, gracePeriod: 1.0)
+    #expect(singleOutcome?.portReleased == true)
+    let afterSingle = await supervisor.activeSupervisedProcesses()
+    #expect(Set(afterSingle.map(\.id)) == Set([procB.id, procC.id]))
+
+    // Batch stop terminates remaining processes in the project
+    let batchOutcomes = await supervisor.terminateSupervised(ids: [procB.id, procC.id], gracePeriod: 1.0)
+    #expect(batchOutcomes.count == 2)
+    #expect(batchOutcomes[procB.id]?.portReleased == true)
+    #expect(batchOutcomes[procC.id]?.portReleased == true)
+    #expect(await supervisor.activeSupervisedProcesses().isEmpty)
+
+    // Terminating an unknown ID returns nil
+    let missingOutcome = await supervisor.terminateSupervised(id: "missing-id", gracePeriod: 0.2)
+    #expect(missingOutcome == nil)
+}

@@ -324,6 +324,10 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var launchAtLogin: Bool
     public var showSystemNoisePorts: Bool
     public var groupExpansionOverrides: [String: Bool]
+    public var savedProjects: [SavedProject]
+    public var portHistory: [PortHistoryItem]
+    public var showDockerItems: Bool
+    public var showRunningOnly: Bool
 
     enum CodingKeys: String, CodingKey {
         case watchedWorkspaceRoots
@@ -333,6 +337,10 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case launchAtLogin
         case showSystemNoisePorts
         case groupExpansionOverrides
+        case savedProjects
+        case portHistory
+        case showDockerItems
+        case showRunningOnly
     }
 
     public init(
@@ -342,7 +350,11 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         workspaceRestartCommands: [String: String] = [:],
         launchAtLogin: Bool = false,
         showSystemNoisePorts: Bool = false,
-        groupExpansionOverrides: [String: Bool] = [:]
+        groupExpansionOverrides: [String: Bool] = [:],
+        savedProjects: [SavedProject] = [],
+        portHistory: [PortHistoryItem] = [],
+        showDockerItems: Bool = false,
+        showRunningOnly: Bool = false
     ) {
         self.watchedWorkspaceRoots = Self.normalizeUniquePaths(watchedWorkspaceRoots)
         self.preferredIDEBundleID = preferredIDEBundleID
@@ -358,6 +370,10 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.launchAtLogin = launchAtLogin
         self.showSystemNoisePorts = showSystemNoisePorts
         self.groupExpansionOverrides = groupExpansionOverrides
+        self.savedProjects = savedProjects
+        self.portHistory = portHistory
+        self.showDockerItems = showDockerItems
+        self.showRunningOnly = showRunningOnly
     }
 
     public init(from decoder: Decoder) throws {
@@ -369,6 +385,10 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         let launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
         let showSystemNoisePorts = try container.decodeIfPresent(Bool.self, forKey: .showSystemNoisePorts) ?? false
         let groupExpansionOverrides = try container.decodeIfPresent([String: Bool].self, forKey: .groupExpansionOverrides) ?? [:]
+        let savedProjects = try container.decodeIfPresent([SavedProject].self, forKey: .savedProjects) ?? []
+        let portHistory = try container.decodeIfPresent([PortHistoryItem].self, forKey: .portHistory) ?? []
+        let showDockerItems = try container.decodeIfPresent(Bool.self, forKey: .showDockerItems) ?? false
+        let showRunningOnly = try container.decodeIfPresent(Bool.self, forKey: .showRunningOnly) ?? false
         self.init(
             watchedWorkspaceRoots: watchedWorkspaceRoots,
             preferredIDEBundleID: preferredIDEBundleID,
@@ -376,7 +396,11 @@ public struct AppPreferences: Codable, Equatable, Sendable {
             workspaceRestartCommands: workspaceRestartCommands,
             launchAtLogin: launchAtLogin,
             showSystemNoisePorts: showSystemNoisePorts,
-            groupExpansionOverrides: groupExpansionOverrides
+            groupExpansionOverrides: groupExpansionOverrides,
+            savedProjects: savedProjects,
+            portHistory: portHistory,
+            showDockerItems: showDockerItems,
+            showRunningOnly: showRunningOnly
         )
     }
 

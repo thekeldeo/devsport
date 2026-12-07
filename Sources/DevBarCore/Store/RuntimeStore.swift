@@ -185,10 +185,32 @@ public final class RuntimeStore {
     public private(set) var isDockerDaemonOnline: Bool = true
     public private(set) var busyStackIDs: Set<String> = []
     public private(set) var busyPortIDs: Set<String> = []
+    public private(set) var busySavedProjectIDs: Set<UUID> = []
+    public private(set) var busySavedProcessIDs: Set<UUID> = []
+    public private(set) var busyHistoryIDs: Set<String> = []
     public var lastErrorMessage: String?
     public var searchQuery: String = ""
     public var activeLogProcessID: String?
+    public var activeSavedProjectDraft: SavedProjectEditorDraft?
     public var popoverContentHeight: Double = 0
+
+    public var showDockerItems: Bool {
+        get { preferences.showDockerItems }
+        set { setShowDockerItems(newValue) }
+    }
+
+    public var showRunningOnly: Bool {
+        get { preferences.showRunningOnly }
+        set { setShowRunningOnly(newValue) }
+    }
+
+    public var filterState: RuntimeFilterState {
+        RuntimeFilterState(
+            showDockerItems: preferences.showDockerItems,
+            showRunningOnly: preferences.showRunningOnly,
+            searchQuery: searchQuery
+        )
+    }
 
     // MARK: - Console State
 
@@ -199,7 +221,7 @@ public final class RuntimeStore {
             }
         }
     }
-    public var consoleScope: ConsoleProcessScope = .all
+    public var consoleScope: ConsoleProcessScope = .portsAndContainers
     public var consoleSearchQuery: String = ""
     public var consoleSortOrder: ConsoleSortOrder = .cpu
 
@@ -223,11 +245,14 @@ public final class RuntimeStore {
     public let toolLauncher: any ExternalToolLaunching
     public let loginItemManager: any LoginItemManaging
     private let currentUIDProvider: @Sendable () -> UInt32
+    private let dateProvider: @Sendable () -> Date
 
     private var pollLoopTask: Task<Void, Never>?
     private var logTargetTask: Task<Void, Never>?
     private var logServiceCallbackConfigured = false
     private var supervisorCallbackConfigured = false
+    private var lastPersistedHistoryDates: [String: Date] = [:]
+    private var hasPendingHistoryPersistence = false
 
     public init(
         preferencesStore: any PreferencesPersisting = PreferencesStore(),
@@ -240,7 +265,8 @@ public final class RuntimeStore {
         loginItemManager: any LoginItemManaging = SystemLoginItemManager(),
         currentUIDProvider: @escaping @Sendable () -> UInt32 = { getuid() },
         openPollInterval: TimeInterval = RuntimeStore.defaultOpenPollInterval,
-        closedPollInterval: TimeInterval = RuntimeStore.defaultClosedPollInterval
+        closedPollInterval: TimeInterval = RuntimeStore.defaultClosedPollInterval,
+        dateProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.preferencesStore = preferencesStore
         self.repoIndex = repoIndex
@@ -259,10 +285,15 @@ public final class RuntimeStore {
         self.toolLauncher = toolLauncher
         self.loginItemManager = loginItemManager
         self.currentUIDProvider = currentUIDProvider
+        self.dateProvider = dateProvider
         self.openPollInterval = max(0.05, openPollInterval)
         self.closedPollInterval = max(0.10, closedPollInterval)
         self.currentPollInterval = max(0.10, closedPollInterval)
-        self.preferences = preferencesStore.load()
+        let loadedPreferences = preferencesStore.load()
+        self.preferences = loadedPreferences
+        self.lastPersistedHistoryDates = Dictionary(
+            uniqueKeysWithValues: loadedPreferences.portHistory.map { ($0.id, $0.lastSeenAt) }
+        )
         self.installedTools = toolLauncher.discoverInstalledTools()
     }
 
@@ -313,6 +344,9 @@ public final class RuntimeStore {
         pollLoopTask = nil
         logTargetTask?.cancel()
         logTargetTask = nil
+        if hasPendingHistoryPersistence {
+            persistPreferencesSilently()
+        }
         Task { [repoIndex, composeService, processLogService] in
             await repoIndex.stopWatching()
             await composeService.stopMonitoring()
@@ -440,6 +474,7 @@ public final class RuntimeStore {
         await repoIndex.pruneDynamicWorkspaces(activePaths: activeWorktreeCandidatePaths)
         self.repositories = await repoIndex.allRepositories()
         self.hostPorts = resolvedPorts
+        recordPortHistory(for: allCombinedPorts, at: dateProvider())
         self.refreshCount += 1
     }
 
@@ -559,6 +594,671 @@ public final class RuntimeStore {
         }
     }
 
+    // MARK: - Port History
+
+    public nonisolated static func historyKey(for port: ListeningPort) -> String {
+        let workingDirectory = PortHistoryItem.normalizeWorkingDirectory(
+            port.workspaceID ?? port.rootWorkingDirectory ?? port.workingDirectory
+        )
+        let command = PortHistoryItem.normalizeCommand(port.rootCommand)
+        return PortHistoryItem.deduplicationKey(
+            workingDirectory: workingDirectory,
+            command: command,
+            port: port.port
+        )
+    }
+
+    public func recordPortHistory(for ports: [ListeningPort], at timestamp: Date = Date()) {
+        var byID = Dictionary(uniqueKeysWithValues: preferences.portHistory.map { ($0.id, $0) })
+        var didMutateInMemory = false
+        var needsDiskPersist = false
+
+        for port in ports where port.tier != .systemNoise {
+            let workingDirectory = PortHistoryItem.normalizeWorkingDirectory(
+                port.workspaceID ?? port.rootWorkingDirectory ?? port.workingDirectory
+            )
+            let command = PortHistoryItem.normalizeCommand(port.rootCommand)
+            let isDocker = PortClassifier.isDockerPort(port)
+            let key = PortHistoryItem.deduplicationKey(
+                workingDirectory: workingDirectory,
+                command: command,
+                port: port.port
+            )
+
+            if var existing = byID[key] {
+                if existing.processName != port.processName || existing.isDocker != isDocker {
+                    existing.processName = port.processName
+                    existing.isDocker = isDocker
+                    needsDiskPersist = true
+                }
+                if existing.lastSeenAt != timestamp {
+                    existing.lastSeenAt = timestamp
+                    didMutateInMemory = true
+                }
+                byID[key] = existing
+
+                let lastPersisted = lastPersistedHistoryDates[key] ?? existing.firstSeenAt
+                if timestamp.timeIntervalSince(lastPersisted) >= 60 {
+                    needsDiskPersist = true
+                }
+            } else {
+                byID[key] = PortHistoryItem(
+                    id: key,
+                    port: port.port,
+                    processName: port.processName,
+                    command: command,
+                    workingDirectory: workingDirectory,
+                    isDocker: isDocker,
+                    firstSeenAt: timestamp,
+                    lastSeenAt: timestamp
+                )
+                didMutateInMemory = true
+                needsDiskPersist = true
+            }
+        }
+
+        guard didMutateInMemory || needsDiskPersist else { return }
+
+        var sorted = byID.values.sorted { lhs, rhs in
+            if lhs.lastSeenAt != rhs.lastSeenAt {
+                return lhs.lastSeenAt > rhs.lastSeenAt
+            }
+            if lhs.port != rhs.port {
+                return lhs.port < rhs.port
+            }
+            return lhs.id < rhs.id
+        }
+        if sorted.count > PortHistoryItem.maxEntries {
+            sorted = Array(sorted.prefix(PortHistoryItem.maxEntries))
+            needsDiskPersist = true
+        }
+
+        preferences.portHistory = sorted
+        if needsDiskPersist {
+            persistPreferencesSilently()
+        } else {
+            hasPendingHistoryPersistence = true
+        }
+    }
+
+    public func removeHistoryItem(id: String) {
+        var next = preferences
+        let before = next.portHistory.count
+        next.portHistory.removeAll { $0.id == id }
+        guard next.portHistory.count != before else { return }
+        lastPersistedHistoryDates.removeValue(forKey: id)
+        preferences = next
+        persistPreferencesSilently()
+    }
+
+    public func clearStoppedHistory() {
+        let liveKeys = Set(allCombinedPorts.map { Self.historyKey(for: $0) })
+        let activeSupervised = supervisedProcesses.filter { $0.state == .running || $0.state == .starting }
+
+        var next = preferences
+        next.portHistory.removeAll { item in
+            if liveKeys.contains(item.id) {
+                return false
+            }
+            let matchesSupervised = activeSupervised.contains { proc in
+                matchesSupervisedProcess(proc, historyItem: item)
+            }
+            return !matchesSupervised
+        }
+        preferences = next
+        persistPreferencesSilently()
+    }
+
+    private func matchesSupervisedProcess(_ proc: SupervisedProcess, historyItem: PortHistoryItem) -> Bool {
+        guard let itemPort = proc.port, itemPort == historyItem.port else {
+            return false
+        }
+        let procDir = PortHistoryItem.normalizeWorkingDirectory(proc.workspacePath)
+        let procCmd = PortHistoryItem.normalizeCommand(proc.command)
+        return procDir == historyItem.workingDirectory && procCmd == historyItem.command
+    }
+
+    private func persistPreferencesSilently() {
+        do {
+            try preferencesStore.save(preferences)
+            lastPersistedHistoryDates = Dictionary(
+                uniqueKeysWithValues: preferences.portHistory.map { ($0.id, $0.lastSeenAt) }
+            )
+            hasPendingHistoryPersistence = false
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Popover Filters
+
+    public func setShowDockerItems(_ enabled: Bool) {
+        guard preferences.showDockerItems != enabled else { return }
+        preferences.showDockerItems = enabled
+        persistPreferencesSilently()
+    }
+
+    public func setShowRunningOnly(_ enabled: Bool) {
+        guard preferences.showRunningOnly != enabled else { return }
+        preferences.showRunningOnly = enabled
+        persistPreferencesSilently()
+    }
+
+    // MARK: - Saved Projects CRUD & mprocs Import/Export
+
+    public var savedProjects: [SavedProject] {
+        preferences.savedProjects
+    }
+
+    @discardableResult
+    public func createSavedProject(name: String, processes: [SavedProjectProcess]) -> SavedProject {
+        let now = dateProvider()
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let project = SavedProject(
+            name: trimmedName.isEmpty ? "Untitled Project" : trimmedName,
+            processes: processes,
+            createdAt: now,
+            updatedAt: now
+        )
+        preferences.savedProjects.append(project)
+        persistPreferencesSilently()
+        return project
+    }
+
+    public func updateSavedProject(_ project: SavedProject) {
+        guard let index = preferences.savedProjects.firstIndex(where: { $0.id == project.id }) else {
+            return
+        }
+        var updated = project
+        let trimmedName = updated.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.name = trimmedName.isEmpty ? "Untitled Project" : trimmedName
+        updated.updatedAt = dateProvider()
+        preferences.savedProjects[index] = updated
+        persistPreferencesSilently()
+    }
+
+    public func deleteSavedProject(id: UUID) {
+        let before = preferences.savedProjects.count
+        preferences.savedProjects.removeAll { $0.id == id }
+        guard preferences.savedProjects.count != before else { return }
+        preferences.groupExpansionOverrides.removeValue(forKey: RuntimeGroupID.savedProject(id: id).rawValue)
+        persistPreferencesSilently()
+    }
+
+    public func addProcess(_ process: SavedProjectProcess, toProjectID projectID: UUID) {
+        guard let index = preferences.savedProjects.firstIndex(where: { $0.id == projectID }) else {
+            return
+        }
+        var project = preferences.savedProjects[index]
+        let alreadyExists = project.processes.contains { existing in
+            CanonicalPath.resolve(existing.workingDirectory) == CanonicalPath.resolve(process.workingDirectory)
+                && PortHistoryItem.normalizeCommand(existing.command) == PortHistoryItem.normalizeCommand(process.command)
+                && existing.port == process.port
+        }
+        if !alreadyExists {
+            project.processes.append(process)
+            project.updatedAt = dateProvider()
+            preferences.savedProjects[index] = project
+            persistPreferencesSilently()
+        }
+    }
+
+    public nonisolated static func processDefinition(from port: ListeningPort) -> SavedProjectProcess {
+        let cwd = PortHistoryItem.normalizeWorkingDirectory(
+            port.workspaceID ?? port.rootWorkingDirectory ?? port.workingDirectory
+        ) ?? ""
+        let cmd = PortHistoryItem.normalizeCommand(port.rootCommand) ?? ""
+        let name = port.processName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return SavedProjectProcess(
+            name: name.isEmpty ? "port-\(port.port)" : name,
+            command: cmd,
+            workingDirectory: cwd,
+            port: port.port
+        )
+    }
+
+    public nonisolated static func processDefinition(from item: PortHistoryItem) -> SavedProjectProcess {
+        let name = item.processName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return SavedProjectProcess(
+            name: name.isEmpty ? "port-\(item.port)" : name,
+            command: item.command ?? "",
+            workingDirectory: item.workingDirectory ?? "",
+            port: item.port
+        )
+    }
+
+    @discardableResult
+    public func savePortAsProject(_ port: ListeningPort, name: String? = nil) -> SavedProject {
+        let def = Self.processDefinition(from: port)
+        let defaultName: String
+        if let dir = def.workingDirectory.isEmpty ? nil : def.workingDirectory {
+            let folderName = URL(fileURLWithPath: dir).lastPathComponent
+            defaultName = folderName.isEmpty || folderName == "/" ? def.name : folderName
+        } else {
+            defaultName = def.name
+        }
+        let resolvedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return createSavedProject(
+            name: (resolvedName?.isEmpty == false ? resolvedName! : defaultName),
+            processes: [def]
+        )
+    }
+
+    @discardableResult
+    public func saveHistoryItemAsProject(_ item: PortHistoryItem, name: String? = nil) -> SavedProject {
+        let def = Self.processDefinition(from: item)
+        let defaultName: String
+        if let dir = item.workingDirectory, !dir.isEmpty {
+            let folderName = URL(fileURLWithPath: dir).lastPathComponent
+            defaultName = folderName.isEmpty || folderName == "/" ? def.name : folderName
+        } else {
+            defaultName = def.name
+        }
+        let resolvedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return createSavedProject(
+            name: (resolvedName?.isEmpty == false ? resolvedName! : defaultName),
+            processes: [def]
+        )
+    }
+
+    @discardableResult
+    public func saveHistoryRowAsProject(_ row: HistoryRowProjection, name: String? = nil) -> SavedProject {
+        if let item = row.historyItem {
+            return saveHistoryItemAsProject(item, name: name)
+        }
+        if let port = row.livePort {
+            return savePortAsProject(port, name: name)
+        }
+        let def = SavedProjectProcess(
+            name: row.processName,
+            command: row.command ?? "",
+            workingDirectory: row.workingDirectory ?? "",
+            port: row.port
+        )
+        return createSavedProject(name: name ?? row.processName, processes: [def])
+    }
+
+    public func addHistoryRow(_ row: HistoryRowProjection, toProjectID projectID: UUID) {
+        if let item = row.historyItem {
+            addProcess(Self.processDefinition(from: item), toProjectID: projectID)
+        } else if let port = row.livePort {
+            addProcess(Self.processDefinition(from: port), toProjectID: projectID)
+        } else {
+            let def = SavedProjectProcess(
+                name: row.processName,
+                command: row.command ?? "",
+                workingDirectory: row.workingDirectory ?? "",
+                port: row.port
+            )
+            addProcess(def, toProjectID: projectID)
+        }
+    }
+
+    @discardableResult
+    public func importSavedProject(fromMprocsURL url: URL, projectName: String? = nil) throws -> SavedProject {
+        let imported = try MprocsConfigCodec.importProject(from: url, projectName: projectName)
+        let now = dateProvider()
+        let saved = SavedProject(
+            id: imported.id,
+            name: imported.name,
+            processes: imported.processes,
+            createdAt: now,
+            updatedAt: now
+        )
+        preferences.savedProjects.append(saved)
+        persistPreferencesSilently()
+        return saved
+    }
+
+    public func exportSavedProject(id: UUID, toMprocsURL url: URL) throws {
+        guard let project = preferences.savedProjects.first(where: { $0.id == id }) else {
+            return
+        }
+        try MprocsConfigCodec.exportProject(project, to: url)
+    }
+
+    // MARK: - Saved Project & History Matching + Supervision
+
+    public nonisolated static func savedProcess(
+        _ process: SavedProjectProcess,
+        matchesPort port: ListeningPort
+    ) -> Bool {
+        let procDir = PortHistoryItem.normalizeWorkingDirectory(process.workingDirectory)
+        let portDir = PortHistoryItem.normalizeWorkingDirectory(
+            port.workspaceID ?? port.rootWorkingDirectory ?? port.workingDirectory
+        )
+        guard let procDir, let portDir, procDir == portDir else {
+            return false
+        }
+        if let expectedPort = process.port, expectedPort == port.port {
+            return true
+        }
+        if let procCmd = PortHistoryItem.normalizeCommand(process.command),
+           let portCmd = PortHistoryItem.normalizeCommand(port.rootCommand),
+           procCmd == portCmd {
+            return true
+        }
+        return false
+    }
+
+    public nonisolated static func savedProcess(
+        _ process: SavedProjectProcess,
+        matchesHistoryItem item: PortHistoryItem
+    ) -> Bool {
+        let procDir = PortHistoryItem.normalizeWorkingDirectory(process.workingDirectory)
+        let itemDir = PortHistoryItem.normalizeWorkingDirectory(item.workingDirectory)
+        guard let procDir, let itemDir, procDir == itemDir else {
+            return false
+        }
+        if let expectedPort = process.port, expectedPort == item.port {
+            return true
+        }
+        if let procCmd = PortHistoryItem.normalizeCommand(process.command),
+           let itemCmd = PortHistoryItem.normalizeCommand(item.command),
+           procCmd == itemCmd {
+            return true
+        }
+        return false
+    }
+
+    public nonisolated static func savedProcess(
+        _ process: SavedProjectProcess,
+        matchesSupervised supervised: SupervisedProcess
+    ) -> Bool {
+        let procDir = PortHistoryItem.normalizeWorkingDirectory(process.workingDirectory)
+        let supDir = PortHistoryItem.normalizeWorkingDirectory(supervised.workspacePath)
+        guard let procDir, let supDir, procDir == supDir else {
+            return false
+        }
+        if let expectedPort = process.port, let supPort = supervised.port, expectedPort == supPort {
+            return true
+        }
+        if let procCmd = PortHistoryItem.normalizeCommand(process.command),
+           let supCmd = PortHistoryItem.normalizeCommand(supervised.command),
+           procCmd == supCmd {
+            return true
+        }
+        return false
+    }
+
+    public func matchingLivePort(for process: SavedProjectProcess) -> ListeningPort? {
+        let candidates = allCombinedPorts.filter { Self.savedProcess(process, matchesPort: $0) }
+        guard !candidates.isEmpty else { return nil }
+        let procCmd = PortHistoryItem.normalizeCommand(process.command)
+        if let exactBoth = candidates.first(where: {
+            $0.port == process.port && PortHistoryItem.normalizeCommand($0.rootCommand) == procCmd
+        }) {
+            return exactBoth
+        }
+        if let portMatch = candidates.first(where: { process.port != nil && $0.port == process.port }) {
+            return portMatch
+        }
+        return candidates.first
+    }
+
+    public func matchingSupervisedProcess(for process: SavedProjectProcess) -> SupervisedProcess? {
+        let candidates = supervisedProcesses.filter { Self.savedProcess(process, matchesSupervised: $0) }
+        guard !candidates.isEmpty else { return nil }
+        let active = candidates.filter { $0.state == .running || $0.state == .starting }
+        let pool = active.isEmpty ? candidates : active
+        let procCmd = PortHistoryItem.normalizeCommand(process.command)
+        if let exactBoth = pool.first(where: {
+            $0.port == process.port && PortHistoryItem.normalizeCommand($0.command) == procCmd
+        }) {
+            return exactBoth
+        }
+        if let cmdMatch = pool.first(where: {
+            procCmd != nil && PortHistoryItem.normalizeCommand($0.command) == procCmd
+        }) {
+            return cmdMatch
+        }
+        return pool.first
+    }
+
+    public func startProject(id: UUID) async {
+        guard let project = preferences.savedProjects.first(where: { $0.id == id }) else {
+            return
+        }
+        busySavedProjectIDs.insert(id)
+        defer { busySavedProjectIDs.remove(id) }
+
+        await ensureLogServiceCallbackConfigured()
+        await ensureSupervisorCallbackConfigured()
+
+        for process in project.processes {
+            let livePort = matchingLivePort(for: process)
+            let supervised = matchingSupervisedProcess(for: process)
+            let isAlreadyRunning = livePort != nil
+                || supervised?.state == .running
+                || supervised?.state == .starting
+            guard !isAlreadyRunning else { continue }
+
+            let trimmedCmd = process.command.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedCmd.isEmpty, !process.workingDirectory.isEmpty else { continue }
+            do {
+                _ = try await supervisor.launchSupervised(
+                    command: trimmedCmd,
+                    workingDirectory: process.workingDirectory,
+                    port: process.port
+                )
+            } catch {
+                lastErrorMessage = error.localizedDescription
+            }
+        }
+
+        self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        await refreshNow()
+    }
+
+    public func stopProject(id: UUID) async {
+        guard let project = preferences.savedProjects.first(where: { $0.id == id }) else {
+            return
+        }
+        busySavedProjectIDs.insert(id)
+        defer { busySavedProjectIDs.remove(id) }
+
+        var supervisedIDs: [String] = []
+        var externalPorts: [ListeningPort] = []
+
+        for process in project.processes {
+            if let sup = matchingSupervisedProcess(for: process),
+               sup.state == .running || sup.state == .starting {
+                supervisedIDs.append(sup.id)
+            } else if let livePort = matchingLivePort(for: process) {
+                externalPorts.append(livePort)
+            }
+        }
+
+        if !supervisedIDs.isEmpty {
+            _ = await supervisor.terminateSupervised(ids: supervisedIDs)
+        }
+        if !externalPorts.isEmpty {
+            await withTaskGroup(of: Void.self) { group in
+                for port in externalPorts {
+                    group.addTask {
+                        _ = await self.supervisor.terminate(port: port)
+                    }
+                }
+            }
+        }
+
+        self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+        await refreshNow()
+    }
+
+    public func startSavedProcess(_ process: SavedProjectProcess) async {
+        busySavedProcessIDs.insert(process.id)
+        defer { busySavedProcessIDs.remove(process.id) }
+
+        await ensureLogServiceCallbackConfigured()
+        await ensureSupervisorCallbackConfigured()
+
+        let livePort = matchingLivePort(for: process)
+        let supervised = matchingSupervisedProcess(for: process)
+        guard livePort == nil, supervised?.state != .running, supervised?.state != .starting else {
+            return
+        }
+
+        do {
+            _ = try await supervisor.launchSupervised(
+                command: process.command,
+                workingDirectory: process.workingDirectory,
+                port: process.port
+            )
+            self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            await refreshNow()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func stopSavedProcess(_ process: SavedProjectProcess) async {
+        busySavedProcessIDs.insert(process.id)
+        defer { busySavedProcessIDs.remove(process.id) }
+
+        if let livePort = matchingLivePort(for: process) {
+            _ = await supervisor.terminate(port: livePort)
+        } else if let sup = matchingSupervisedProcess(for: process),
+                  sup.state == .running || sup.state == .starting {
+            _ = await supervisor.terminateSupervised(id: sup.id)
+        }
+        self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+        await refreshNow()
+    }
+
+    public func restartSavedProcess(_ process: SavedProjectProcess) async {
+        busySavedProcessIDs.insert(process.id)
+        defer { busySavedProcessIDs.remove(process.id) }
+
+        await ensureLogServiceCallbackConfigured()
+        await ensureSupervisorCallbackConfigured()
+
+        if let livePort = matchingLivePort(for: process) {
+            _ = await supervisor.terminate(port: livePort)
+        } else if let sup = matchingSupervisedProcess(for: process),
+                  sup.state == .running || sup.state == .starting {
+            _ = await supervisor.terminateSupervised(id: sup.id)
+        }
+
+        do {
+            _ = try await supervisor.launchSupervised(
+                command: process.command,
+                workingDirectory: process.workingDirectory,
+                port: process.port
+            )
+            self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            await refreshNow()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func openConsole(forSavedProcess process: SavedProjectProcess) {
+        if let livePort = matchingLivePort(for: process) {
+            openConsole(for: livePort)
+        } else if let sup = matchingSupervisedProcess(for: process), let pid = sup.pid, pid > 0 {
+            openConsole(for: .hostProcess(pid: pid))
+        } else {
+            openConsoleWindow()
+        }
+    }
+
+    public func runHistoryRow(_ row: HistoryRowProjection) async {
+        guard !row.isRunning,
+              let command = row.command?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !command.isEmpty,
+              let cwd = row.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !cwd.isEmpty else {
+            return
+        }
+        busyHistoryIDs.insert(row.id)
+        defer { busyHistoryIDs.remove(row.id) }
+
+        await ensureLogServiceCallbackConfigured()
+        await ensureSupervisorCallbackConfigured()
+
+        do {
+            _ = try await supervisor.launchSupervised(
+                command: command,
+                workingDirectory: cwd,
+                port: row.port
+            )
+            self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            await refreshNow()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func stopHistoryRow(_ row: HistoryRowProjection) async {
+        busyHistoryIDs.insert(row.id)
+        defer { busyHistoryIDs.remove(row.id) }
+
+        if let port = row.livePort {
+            _ = await supervisor.terminate(port: port)
+        } else if let sup = row.supervisedProcess,
+                  sup.state == .running || sup.state == .starting {
+            _ = await supervisor.terminateSupervised(id: sup.id)
+        }
+        self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+        await refreshNow()
+    }
+
+    public func restartHistoryRow(_ row: HistoryRowProjection) async {
+        busyHistoryIDs.insert(row.id)
+        defer { busyHistoryIDs.remove(row.id) }
+
+        await ensureLogServiceCallbackConfigured()
+        await ensureSupervisorCallbackConfigured()
+
+        if let port = row.livePort {
+            let overrideCmd = port.workspaceID.flatMap { preferences.restartCommand(forWorkspace: $0) }
+            do {
+                _ = try await supervisor.restart(port: port, commandOverride: overrideCmd)
+                self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                await refreshNow()
+            } catch {
+                lastErrorMessage = error.localizedDescription
+            }
+            return
+        }
+
+        if let sup = row.supervisedProcess,
+           sup.state == .running || sup.state == .starting {
+            _ = await supervisor.terminateSupervised(id: sup.id)
+        }
+        if let command = row.command, !command.isEmpty,
+           let cwd = row.workingDirectory, !cwd.isEmpty {
+            do {
+                _ = try await supervisor.launchSupervised(
+                    command: command,
+                    workingDirectory: cwd,
+                    port: row.port
+                )
+                self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                await refreshNow()
+            } catch {
+                lastErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func openConsole(forHistoryRow row: HistoryRowProjection) {
+        if let port = row.livePort {
+            openConsole(for: port)
+        } else if let sup = row.supervisedProcess, let pid = sup.pid, pid > 0 {
+            openConsole(for: .hostProcess(pid: pid))
+        } else {
+            openConsoleWindow()
+        }
+    }
+
     // MARK: - Host Port Actions
 
     public func killPort(_ port: ListeningPort) async {
@@ -647,9 +1347,14 @@ public final class RuntimeStore {
     public var menuBarRuntimeLayout: (projects: [RuntimeGroup], other: [RuntimeGroup]) {
         let base = runtimeLayout
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let showDocker = preferences.showDockerItems
 
         let projects: [RuntimeGroup] = base.projects.compactMap { group in
             var filtered = group
+            if !showDocker {
+                filtered.ports = filtered.ports.filter { !PortClassifier.isDockerPort($0) }
+                filtered.composeStacks = []
+            }
             if !trimmed.isEmpty {
                 let headerMatches = group.title.lowercased().contains(trimmed)
                     || (group.folder?.folderPath.lowercased().contains(trimmed) ?? false)
@@ -657,8 +1362,8 @@ public final class RuntimeStore {
                     || (group.folder?.repo?.name.lowercased().contains(trimmed) ?? false)
                     || (group.folder?.worktree?.branch.lowercased().contains(trimmed) ?? false)
                 if !headerMatches {
-                    filtered.ports = group.ports.filter { Self.port($0, matchesQuery: trimmed) }
-                    filtered.composeStacks = group.composeStacks.filter {
+                    filtered.ports = filtered.ports.filter { Self.port($0, matchesQuery: trimmed) }
+                    filtered.composeStacks = filtered.composeStacks.filter {
                         $0.projectName.lowercased().contains(trimmed)
                     }
                 }
@@ -670,11 +1375,17 @@ public final class RuntimeStore {
         }
 
         let other: [RuntimeGroup] = base.other.compactMap { group in
+            if !showDocker && group.kind == .compose {
+                return nil
+            }
             var filtered = group
+            if !showDocker {
+                filtered.ports = filtered.ports.filter { !PortClassifier.isDockerPort($0) }
+            }
             if !trimmed.isEmpty {
                 let headerMatches = group.title.lowercased().contains(trimmed)
                 if !headerMatches {
-                    filtered.ports = group.ports.filter { Self.port($0, matchesQuery: trimmed) }
+                    filtered.ports = filtered.ports.filter { Self.port($0, matchesQuery: trimmed) }
                 }
             }
             guard !filtered.ports.isEmpty else {
@@ -684,6 +1395,195 @@ public final class RuntimeStore {
         }
 
         return (projects: projects, other: other)
+    }
+
+    public var popoverProjection: PopoverRuntimeProjection {
+        let showDocker = preferences.showDockerItems
+        let runningOnly = preferences.showRunningOnly
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let now = dateProvider()
+
+        let allSavedProcesses = preferences.savedProjects.flatMap(\.processes)
+
+        // 1. Saved Projects first
+        let projectedProjects: [SavedProjectProjection] = preferences.savedProjects.compactMap { project in
+            var processStates = project.processes.map { proc in
+                SavedProjectProcessRuntimeState(
+                    process: proc,
+                    livePort: matchingLivePort(for: proc),
+                    supervisedProcess: matchingSupervisedProcess(for: proc)
+                )
+            }
+            if !showDocker {
+                processStates = processStates.filter { !$0.isDocker }
+            }
+            if !trimmed.isEmpty {
+                let projectMatches = project.name.lowercased().contains(trimmed)
+                if !projectMatches {
+                    processStates = processStates.filter { state in
+                        Self.savedProcessState(state, matchesQuery: trimmed)
+                    }
+                    guard !processStates.isEmpty else {
+                        return nil
+                    }
+                }
+            }
+            return SavedProjectProjection(project: project, processes: processStates)
+        }
+
+        // 2. Unified History below Saved Projects (live + stopped, omitting Saved Project owned items)
+        let historyByID = Dictionary(uniqueKeysWithValues: preferences.portHistory.map { ($0.id, $0) })
+        var matchedHistoryIDs = Set<String>()
+        var historyRows: [HistoryRowProjection] = []
+
+        for port in allCombinedPorts where port.tier != .systemNoise {
+            if allSavedProcesses.contains(where: { Self.savedProcess($0, matchesPort: port) }) {
+                continue
+            }
+            let isDocker = PortClassifier.isDockerPort(port)
+            if !showDocker && isDocker {
+                continue
+            }
+
+            let key = Self.historyKey(for: port)
+            matchedHistoryIDs.insert(key)
+            let historyEntry = historyByID[key]
+            let workingDir = PortHistoryItem.normalizeWorkingDirectory(
+                port.workspaceID ?? port.rootWorkingDirectory ?? port.workingDirectory
+            )
+            let command = PortHistoryItem.normalizeCommand(port.rootCommand)
+
+            historyRows.append(
+                HistoryRowProjection(
+                    id: key,
+                    port: port.port,
+                    processName: port.processName,
+                    command: command,
+                    workingDirectory: workingDir,
+                    isDocker: isDocker,
+                    isRunning: true,
+                    lastSeenAt: historyEntry?.lastSeenAt ?? now,
+                    livePort: port,
+                    supervisedProcess: supervisedLog(for: port),
+                    historyItem: historyEntry
+                )
+            )
+        }
+
+        let activeSupervised = supervisedProcesses.filter { $0.state == .running || $0.state == .starting }
+        for item in preferences.portHistory where !matchedHistoryIDs.contains(item.id) {
+            if allSavedProcesses.contains(where: { Self.savedProcess($0, matchesHistoryItem: item) }) {
+                continue
+            }
+            if !showDocker && item.isDocker {
+                continue
+            }
+
+            let matchingSup = activeSupervised.first { proc in
+                matchesSupervisedProcess(proc, historyItem: item)
+            }
+            let isRunning = (matchingSup != nil)
+            if runningOnly && !isRunning {
+                continue
+            }
+
+            historyRows.append(
+                HistoryRowProjection(
+                    id: item.id,
+                    port: item.port,
+                    processName: item.processName,
+                    command: item.command,
+                    workingDirectory: item.workingDirectory,
+                    isDocker: item.isDocker,
+                    isRunning: isRunning,
+                    lastSeenAt: item.lastSeenAt,
+                    livePort: nil,
+                    supervisedProcess: matchingSup,
+                    historyItem: item
+                )
+            )
+        }
+
+        if !trimmed.isEmpty {
+            historyRows = historyRows.filter { Self.historyRow($0, matchesQuery: trimmed) }
+        }
+
+        historyRows.sort { lhs, rhs in
+            if lhs.isRunning != rhs.isRunning {
+                return lhs.isRunning && !rhs.isRunning
+            }
+            if lhs.lastSeenAt != rhs.lastSeenAt {
+                return lhs.lastSeenAt > rhs.lastSeenAt
+            }
+            if lhs.port != rhs.port {
+                return lhs.port < rhs.port
+            }
+            return lhs.id < rhs.id
+        }
+
+        // 3. Compose stacks (only when Show Docker is enabled)
+        var visibleStacks: [ComposeStack] = []
+        if showDocker {
+            visibleStacks = mergedComposeStacks().filter { stack in
+                if runningOnly {
+                    let stackRunning = stack.status == .running || stack.status == .partial || stack.status == .transitioning
+                    guard stackRunning else { return false }
+                }
+                if !trimmed.isEmpty {
+                    let matchesStack = stack.projectName.lowercased().contains(trimmed)
+                        || stack.workingDirectory.lowercased().contains(trimmed)
+                        || stack.services.contains { svc in
+                            svc.serviceName.lowercased().contains(trimmed)
+                                || svc.publishedPorts.contains { String($0).contains(trimmed) || ":\($0)".contains(trimmed) }
+                        }
+                    guard matchesStack else { return false }
+                }
+                return true
+            }
+        }
+
+        return PopoverRuntimeProjection(
+            savedProjects: projectedProjects,
+            historyItems: historyRows,
+            composeStacks: visibleStacks
+        )
+    }
+
+    private nonisolated static func savedProcessState(
+        _ state: SavedProjectProcessRuntimeState,
+        matchesQuery trimmed: String
+    ) -> Bool {
+        let proc = state.process
+        if proc.name.lowercased().contains(trimmed)
+            || proc.command.lowercased().contains(trimmed)
+            || proc.workingDirectory.lowercased().contains(trimmed) {
+            return true
+        }
+        if let expectedPort = proc.port,
+           String(expectedPort).contains(trimmed) || ":\(expectedPort)".contains(trimmed) {
+            return true
+        }
+        if let livePort = state.livePort, port(livePort, matchesQuery: trimmed) {
+            return true
+        }
+        return false
+    }
+
+    private nonisolated static func historyRow(
+        _ row: HistoryRowProjection,
+        matchesQuery trimmed: String
+    ) -> Bool {
+        if String(row.port).contains(trimmed)
+            || ":\(row.port)".contains(trimmed)
+            || row.processName.lowercased().contains(trimmed)
+            || (row.command?.lowercased().contains(trimmed) ?? false)
+            || (row.workingDirectory?.lowercased().contains(trimmed) ?? false) {
+            return true
+        }
+        if let livePort = row.livePort, port(livePort, matchesQuery: trimmed) {
+            return true
+        }
+        return false
     }
 
     public var consoleRuntimeLayout: (projects: [RuntimeGroup], other: [RuntimeGroup]) {

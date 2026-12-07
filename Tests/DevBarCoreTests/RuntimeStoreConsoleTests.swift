@@ -183,6 +183,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
         portProbe: probe,
         currentUIDProvider: { 501 }
     )
+    #expect(store.consoleScope == .portsAndContainers)
     store.setConsoleWindowOpen(true)
     await store.applyComposeSnapshot(
         stacks: [
@@ -198,6 +199,11 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
         ports: [],
         daemonOnline: true
     )
+
+    // 0. Default scope is Ports & Docker and excludes non-port processes
+    #expect(store.consoleScope == .portsAndContainers)
+    #expect(store.filteredConsoleProcesses.map(\.pid) == [4821])
+    #expect(store.filteredConsoleContainers.map(\.serviceName) == ["postgres"])
 
     // 1. All scope sorted by CPU descending
     store.consoleScope = .all

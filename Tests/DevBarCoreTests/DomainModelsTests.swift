@@ -114,3 +114,75 @@ import Testing
     try defaultsStore.save(prefs)
     #expect(defaultsStore.load() == prefs)
 }
+
+@Test func appPreferencesDecodesLegacyJSONAndRoundTripsSavedProjectsAndHistory() throws {
+    let legacyJSON = """
+    {
+      "watchedWorkspaceRoots": ["/tmp/code"],
+      "launchAtLogin": true,
+      "showSystemNoisePorts": false
+    }
+    """
+    let legacyData = try #require(legacyJSON.data(using: .utf8))
+    let decodedLegacy = try JSONDecoder().decode(AppPreferences.self, from: legacyData)
+
+    #expect(decodedLegacy.savedProjects.isEmpty)
+    #expect(decodedLegacy.portHistory.isEmpty)
+    #expect(decodedLegacy.showDockerItems == false)
+    #expect(decodedLegacy.showRunningOnly == false)
+
+    let procWeb = SavedProjectProcess(
+        name: "web",
+        command: "pnpm dev",
+        workingDirectory: "/tmp/my-saas/web/",
+        port: 5173
+    )
+    let procAPI = SavedProjectProcess(
+        name: "api",
+        command: "uvicorn main:app --reload",
+        workingDirectory: "/tmp/my-saas/api",
+        port: 8000
+    )
+    let project = SavedProject(
+        name: "My SaaS",
+        processes: [procWeb, procAPI],
+        createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+        updatedAt: Date(timeIntervalSince1970: 1_700_000_100)
+    )
+    let historyItem = PortHistoryItem(
+        port: 5173,
+        processName: "vite",
+        command: "  pnpm   dev ",
+        workingDirectory: "/tmp/my-saas/web/",
+        isDocker: false,
+        firstSeenAt: Date(timeIntervalSince1970: 1_700_000_000),
+        lastSeenAt: Date(timeIntervalSince1970: 1_700_000_200)
+    )
+    #expect(historyItem.command == "pnpm dev")
+    #expect(historyItem.id == PortHistoryItem.deduplicationKey(
+        workingDirectory: "/tmp/my-saas/web",
+        command: "pnpm dev",
+        port: 5173
+    ))
+
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-prefs-saved-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let store = PreferencesStore(jsonFileURL: tempDir.appendingPathComponent("prefs.json"))
+    let prefs = AppPreferences(
+        watchedWorkspaceRoots: ["/tmp/code"],
+        savedProjects: [project],
+        portHistory: [historyItem],
+        showDockerItems: true,
+        showRunningOnly: true
+    )
+
+    try store.save(prefs)
+    let reloaded = store.load()
+    #expect(reloaded == prefs)
+    #expect(reloaded.savedProjects == [project])
+    #expect(reloaded.portHistory == [historyItem])
+    #expect(reloaded.showDockerItems == true)
+    #expect(reloaded.showRunningOnly == true)
+}

@@ -58,6 +58,12 @@ public actor ProcessSupervisor {
         processesByID.values.sorted { $0.startedAt > $1.startedAt }
     }
 
+    public func activeSupervisedProcesses() -> [SupervisedProcess] {
+        processesByID.values
+            .filter { $0.state == .running || $0.state == .starting }
+            .sorted { $0.startedAt > $1.startedAt }
+    }
+
     public func supervisedProcess(forPort port: UInt16, workspacePath: String?) -> SupervisedProcess? {
         if let workspacePath {
             let normalized = CanonicalPath.resolve(workspacePath)
@@ -72,6 +78,87 @@ public actor ProcessSupervisor {
 
     public func supervisedProcess(id: String) -> SupervisedProcess? {
         processesByID[id]
+    }
+
+    public func supervisedProcess(
+        workspacePath: String,
+        command: String,
+        port: UInt16?
+    ) -> SupervisedProcess? {
+        let normalizedDir = CanonicalPath.resolve(workspacePath)
+        let normalizedCmd = PortHistoryItem.normalizeCommand(command)
+        let sorted = allSupervisedProcesses()
+
+        func matches(_ proc: SupervisedProcess) -> Bool {
+            guard CanonicalPath.resolve(proc.workspacePath) == normalizedDir else {
+                return false
+            }
+            if let port, proc.port == port {
+                return true
+            }
+            if let normalizedCmd, PortHistoryItem.normalizeCommand(proc.command) == normalizedCmd {
+                return true
+            }
+            return false
+        }
+
+        if let active = sorted.first(where: { ($0.state == .running || $0.state == .starting) && matches($0) }) {
+            return active
+        }
+        return sorted.first(where: matches)
+    }
+
+    @discardableResult
+    public func terminateSupervised(
+        id: String,
+        gracePeriod: TimeInterval = ProcessSupervisor.defaultGracePeriod
+    ) async -> TerminationOutcome? {
+        guard var proc = processesByID[id] else {
+            return nil
+        }
+        guard proc.state == .running || proc.state == .starting, let pid = proc.pid, pid > 0 else {
+            return TerminationOutcome(escalatedToSIGKILL: false, portReleased: true)
+        }
+
+        proc.state = .stopping
+        processesByID[id] = proc
+        notifyChange()
+
+        let outcome = await terminateTargets(
+            pid: pid,
+            rootPID: pid,
+            pgid: proc.pgid ?? pid,
+            port: proc.port,
+            gracePeriod: gracePeriod
+        )
+        if var latest = processesByID[id], latest.state == .stopping {
+            latest.state = .exited
+            processesByID[id] = latest
+            notifyChange()
+        }
+        return outcome
+    }
+
+    @discardableResult
+    public func terminateSupervised(
+        ids: [String],
+        gracePeriod: TimeInterval = ProcessSupervisor.defaultGracePeriod
+    ) async -> [String: TerminationOutcome] {
+        var results: [String: TerminationOutcome] = [:]
+        await withTaskGroup(of: (String, TerminationOutcome?).self) { group in
+            for id in Set(ids) {
+                group.addTask {
+                    let outcome = await self.terminateSupervised(id: id, gracePeriod: gracePeriod)
+                    return (id, outcome)
+                }
+            }
+            for await (id, outcome) in group {
+                if let outcome {
+                    results[id] = outcome
+                }
+            }
+        }
+        return results
     }
 
     @discardableResult

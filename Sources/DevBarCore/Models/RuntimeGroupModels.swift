@@ -10,13 +10,17 @@ public struct RuntimeGroupID: RawRepresentable, Hashable, Equatable, Codable, Se
     public var description: String { rawValue }
 
     public var inferredKind: RuntimeGroupKind {
-        if rawValue.hasPrefix("project:") {
+        if rawValue.hasPrefix("project:") || rawValue.hasPrefix("saved:") {
             return .project
         }
         if rawValue.hasPrefix("compose:") {
             return .compose
         }
         return .app
+    }
+
+    public static func savedProject(id: UUID) -> RuntimeGroupID {
+        RuntimeGroupID(rawValue: "saved:\(id.uuidString)")
     }
 
     public static func project(folderPath: String) -> RuntimeGroupID {

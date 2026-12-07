@@ -1,0 +1,202 @@
+import Foundation
+import Testing
+@testable import DevBarCore
+
+@MainActor
+@Test func runtimeStoreSavedProjectCRUDPromotionAndMprocsRoundTrip() throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-saved-crud-\(UUID().uuidString)", isDirectory: true)
+    let webDir = tempBase.appendingPathComponent("web", isDirectory: true)
+    let apiDir = tempBase.appendingPathComponent("api", isDirectory: true)
+    try FileManager.default.createDirectory(at: webDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: apiDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let prefsURL = tempBase.appendingPathComponent("prefs.json")
+    let prefsStore = PreferencesStore(jsonFileURL: prefsURL)
+    let store = RuntimeStore(preferencesStore: prefsStore)
+
+    // 1. Create multi-folder Saved Project
+    let webProc = SavedProjectProcess(name: "web", command: "pnpm dev", workingDirectory: webDir.path, port: 5173)
+    let apiProc = SavedProjectProcess(name: "api", command: "uvicorn main:app", workingDirectory: apiDir.path, port: 8000)
+    let created = store.createSavedProject(name: "My SaaS", processes: [webProc, apiProc])
+    #expect(store.savedProjects.count == 1)
+    #expect(prefsStore.load().savedProjects.first?.name == "My SaaS")
+    #expect(prefsStore.load().savedProjects.first?.processes.count == 2)
+
+    // 2. Rename & update
+    var edited = created
+    edited.name = "My SaaS v2"
+    store.updateSavedProject(edited)
+    #expect(store.savedProjects.first?.name == "My SaaS v2")
+
+    // 3. Export & Import mprocs.yaml
+    let mprocsURL = tempBase.appendingPathComponent("mprocs.yaml")
+    try store.exportSavedProject(id: created.id, toMprocsURL: mprocsURL)
+    let imported = try store.importSavedProject(fromMprocsURL: mprocsURL, projectName: "Imported SaaS")
+    #expect(store.savedProjects.count == 2)
+    #expect(imported.name == "Imported SaaS")
+    #expect(imported.processes.count == 2)
+
+    // 4. Save live port as project + add history row to existing project
+    let workerPort = ListeningPort(
+        port: 9001,
+        pid: 1234,
+        processName: "python3",
+        workingDirectory: apiDir.path,
+        rootCommand: "python3 worker.py",
+        rootWorkingDirectory: apiDir.path,
+        tier: .unattachedDev
+    )
+    let promoted = store.savePortAsProject(workerPort, name: "Worker Only")
+    #expect(promoted.processes.count == 1)
+    #expect(promoted.processes.first?.port == 9001)
+
+    let extraHistory = HistoryRowProjection(
+        id: "extra",
+        port: 7070,
+        processName: "node",
+        command: "node metrics.js",
+        workingDirectory: webDir.path,
+        isDocker: false,
+        isRunning: false,
+        lastSeenAt: Date()
+    )
+    store.addHistoryRow(extraHistory, toProjectID: created.id)
+    let updatedCreated = try #require(store.savedProjects.first { $0.id == created.id })
+    #expect(updatedCreated.processes.count == 3)
+
+    // 5. Delete saved project
+    store.deleteSavedProject(id: imported.id)
+    store.deleteSavedProject(id: promoted.id)
+    #expect(store.savedProjects.map(\.id) == [created.id])
+
+    // 6. Survives reload
+    let reloadedStore = RuntimeStore(preferencesStore: prefsStore)
+    #expect(reloadedStore.savedProjects.count == 1)
+    #expect(reloadedStore.savedProjects.first?.processes.count == 3)
+}
+
+@MainActor
+@Test func runtimeStoreSavedProjectBatchAndPerProcessSupervisionAndExternalMatching() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-saved-sup-\(UUID().uuidString)", isDirectory: true)
+    let webDir = tempBase.appendingPathComponent("web", isDirectory: true)
+    let apiDir = tempBase.appendingPathComponent("api", isDirectory: true)
+    try FileManager.default.createDirectory(at: webDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: apiDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    // Allocate two free ephemeral ports by briefly binding and closing
+    func allocateFreePort() throws -> UInt16 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: "Test", code: 1) }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else { throw NSError(domain: "Test", code: 2) }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard nameRes == 0 else { throw NSError(domain: "Test", code: 3) }
+        return UInt16(bigEndian: addr.sin_port)
+    }
+
+    let webPort = try allocateFreePort()
+    let apiPort = try allocateFreePort()
+
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let probe = PortProbe()
+    let supervisor = ProcessSupervisor(portProbe: probe, shellPathOverride: "/bin/zsh", shellFlag: "-lc")
+    let store = RuntimeStore(
+        preferencesStore: prefsStore,
+        portProbe: probe,
+        supervisor: supervisor
+    )
+
+    let webCmd = "/usr/bin/python3 -u -c \"import socket, time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', \(webPort))); s.listen(5); time.sleep(30)\""
+    let apiCmd = "/usr/bin/python3 -u -c \"import socket, time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', \(apiPort))); s.listen(5); time.sleep(30)\""
+
+    let webProc = SavedProjectProcess(name: "web", command: webCmd, workingDirectory: webDir.path, port: webPort)
+    let apiProc = SavedProjectProcess(name: "api", command: apiCmd, workingDirectory: apiDir.path, port: apiPort)
+    let project = store.createSavedProject(name: "Workspace", processes: [webProc, apiProc])
+
+    // 1. Start single process (web)
+    await store.startSavedProcess(webProc)
+    for _ in 0..<30 {
+        await store.refreshNow()
+        if store.matchingLivePort(for: webProc) != nil { break }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    let liveWeb = try #require(store.matchingLivePort(for: webProc))
+    #expect(liveWeb.port == webPort)
+    #expect(store.matchingLivePort(for: apiProc) == nil)
+    // Owned live port must NOT appear in History
+    #expect(!store.popoverProjection.historyItems.contains { $0.port == webPort })
+
+    // 2. Restart single process (web) -> new PID
+    let oldPID = liveWeb.pid
+    await store.restartSavedProcess(webProc)
+    for _ in 0..<30 {
+        await store.refreshNow()
+        if let found = store.matchingLivePort(for: webProc), found.pid != oldPID { break }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    let restartedWeb = try #require(store.matchingLivePort(for: webProc))
+    #expect(restartedWeb.pid != oldPID)
+
+    // 3. Start All -> launches api while keeping web running
+    await store.startProject(id: project.id)
+    for _ in 0..<30 {
+        await store.refreshNow()
+        if store.matchingLivePort(for: apiProc) != nil { break }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    let projProjection = try #require(store.popoverProjection.savedProjects.first { $0.id == project.id })
+    #expect(projProjection.runningCount == 2)
+
+    // 4. Stop single process (web) -> api remains running
+    await store.stopSavedProcess(webProc)
+    await store.refreshNow()
+    #expect(store.matchingLivePort(for: webProc) == nil)
+    #expect(store.matchingLivePort(for: apiProc) != nil)
+
+    // 5. Stop All -> stops api too
+    await store.stopProject(id: project.id)
+    await store.refreshNow()
+    #expect(store.matchingLivePort(for: webProc) == nil)
+    #expect(store.matchingLivePort(for: apiProc) == nil)
+
+    // 6. Externally started process matches Saved Project process
+    let extProcess = Process()
+    extProcess.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    extProcess.arguments = ["-u", "-c", "import socket, time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', \(webPort))); s.listen(5); time.sleep(30)"]
+    extProcess.currentDirectoryURL = webDir
+    try extProcess.run()
+    defer {
+        if extProcess.isRunning { extProcess.terminate() }
+    }
+
+    for _ in 0..<30 {
+        await store.refreshNow()
+        if store.matchingLivePort(for: webProc) != nil { break }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    let matchedExt = try #require(store.matchingLivePort(for: webProc))
+    #expect(matchedExt.pid == extProcess.processIdentifier)
+    #expect(!store.popoverProjection.historyItems.contains { $0.port == webPort })
+
+    extProcess.terminate()
+    extProcess.waitUntilExit()
+}

@@ -370,6 +370,7 @@ private final class InMemoryLayoutPrefsStore: PreferencesPersisting, @unchecked 
     #expect(store.effectiveExpansion(for: redisMenuGroup.id, kind: redisMenuGroup.kind, hasMatches: true, queryActive: false) == false)
 
     // 2. Desktop console layout: sort order applied within each group while keeping projects first, then Other
+    store.consoleScope = .all
     store.consoleSortOrder = .cpu
     let consoleByCPU = store.consoleRuntimeLayout
     #expect(consoleByCPU.projects.map(\.title) == ["my-saas"])

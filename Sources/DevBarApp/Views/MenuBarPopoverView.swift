@@ -1,6 +1,7 @@
 import AppKit
 import DevBarCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 private struct ContentHeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
@@ -28,6 +29,7 @@ struct MenuBarPopoverView: View {
                 }
             } else {
                 searchField
+                filterBar
                 runtimeContent
             }
 
@@ -42,6 +44,9 @@ struct MenuBarPopoverView: View {
         }
         .onDisappear {
             store.setPopoverOpen(false)
+        }
+        .sheet(item: $store.activeSavedProjectDraft) { _ in
+            SavedProjectEditorView(store: store)
         }
     }
 
@@ -117,6 +122,74 @@ struct MenuBarPopoverView: View {
         .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
+    private var filterBar: some View {
+        HStack(spacing: 6) {
+            filterChip(
+                title: "Docker",
+                systemImage: "shippingbox",
+                isActive: store.showDockerItems
+            ) {
+                store.showDockerItems.toggle()
+            }
+            .help("Show or hide Docker containers, Compose stacks, and container proxies")
+
+            filterChip(
+                title: "Running only",
+                systemImage: "play.circle",
+                isActive: store.showRunningOnly
+            ) {
+                store.showRunningOnly.toggle()
+            }
+            .help("Hide stopped history entries")
+
+            Spacer()
+
+            Menu {
+                Button("New Project...") {
+                    store.activeSavedProjectDraft = SavedProjectEditorDraft()
+                }
+                Button("Import mprocs.yaml...") {
+                    importMprocsYAML()
+                }
+            } label: {
+                Label("Project", systemImage: "plus")
+                    .font(.caption)
+            }
+            .menuStyle(.borderedButton)
+            .controlSize(.mini)
+            .help("Create a saved project or import mprocs.yaml")
+        }
+    }
+
+    private func filterChip(
+        title: String,
+        systemImage: String,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 10))
+                Text(title)
+                    .font(.caption2.weight(.medium))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(isActive ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.10))
+            .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isActive ? Color.accentColor.opacity(0.45) : Color.clear,
+                        lineWidth: 1
+                    )
+            )
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func errorBanner(_ message: String) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -143,28 +216,72 @@ struct MenuBarPopoverView: View {
     private var runtimeContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                let layout = store.menuBarRuntimeLayout
+                let projection = store.popoverProjection
                 let queryActive = !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-                if layout.projects.isEmpty && layout.other.isEmpty {
+                if projection.isEmpty {
                     emptyDevState
                 }
 
-                // Project Folder Groups (Git worktrees & non-Git project folders)
-                ForEach(layout.projects) { group in
-                    folderCard(group, queryActive: queryActive)
-                }
-
-                // Other (App / Compose groups outside project folders)
-                if !layout.other.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Other")
+                // 1. Saved Projects first
+                if !projection.savedProjects.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Saved Projects")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
 
-                        ForEach(layout.other) { group in
-                            otherGroupCard(group, queryActive: queryActive)
+                        ForEach(projection.savedProjects) { proj in
+                            savedProjectCard(proj, queryActive: queryActive)
                         }
+                    }
+                }
+
+                // 2. Docker Compose stacks (shown when Docker filter is enabled)
+                if !projection.composeStacks.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Docker Compose")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        ForEach(projection.composeStacks) { stack in
+                            composeStackRow(stack)
+                        }
+                    }
+                    .padding(8)
+                    .background(Color.secondary.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                // 3. Unified History below Saved Projects
+                if !projection.historyItems.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text("History")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+
+                            countBadge(projection.historyItems.count)
+
+                            Spacer()
+
+                            if projection.historyItems.contains(where: { !$0.isRunning }) {
+                                Button("Clear Stopped History") {
+                                    store.clearStoppedHistory()
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(projection.historyItems) { row in
+                                historyRow(row)
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.secondary.opacity(0.06))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                 }
             }
@@ -185,11 +302,13 @@ struct MenuBarPopoverView: View {
 
     private var emptyDevState: some View {
         VStack(spacing: 6) {
-            Text("No active developer ports or Compose stacks")
+            let hasSearchOrRunningFilter = !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || store.showRunningOnly
+            Text(hasSearchOrRunningFilter ? "No matching projects or ports" : "No saved projects or active ports")
                 .font(.subheadline.weight(.medium))
-            Text(store.preferences.watchedWorkspaceRoots.isEmpty
-                 ? "Add your code folder in Settings to discover dormant Compose stacks and Git worktrees."
-                 : "Start a local server or Compose stack below to manage it here.")
+            Text(hasSearchOrRunningFilter
+                 ? "Try clearing the search query or adjusting the Docker / Running only filters."
+                 : "Create a Saved Project or start a local server to see it tracked here.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -198,117 +317,94 @@ struct MenuBarPopoverView: View {
         .padding(.vertical, 20)
     }
 
-    // MARK: - Project Folder Group Card
+    // MARK: - Saved Project Card
 
-    private func folderCard(_ group: RuntimeGroup, queryActive: Bool) -> some View {
-        let itemCount = group.menuBarItemCount
+    private func savedProjectCard(_ projection: SavedProjectProjection, queryActive: Bool) -> some View {
+        let project = projection.project
+        let isBusyProject = store.busySavedProjectIDs.contains(project.id)
         let isExpanded = store.effectiveExpansion(
-            for: group.id,
-            kind: group.kind,
-            hasMatches: itemCount > 0,
+            for: projection.groupID,
+            kind: .project,
+            hasMatches: !projection.processes.isEmpty,
             queryActive: queryActive
         )
-        let folderPath = group.folder?.folderPath ?? ""
-        let displayPath = group.subtitle ?? group.folder?.displayPath ?? ""
 
         return VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .center, spacing: 6) {
-                    Button {
-                        store.toggleGroup(group.id, kind: group.kind)
-                    } label: {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 12, height: 12)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(isExpanded ? "Collapse \(group.title)" : "Expand \(group.title)")
-
-                    Image(systemName: "folder.fill")
-                        .font(.caption)
+            HStack(alignment: .center, spacing: 6) {
+                Button {
+                    store.toggleGroup(projection.groupID, kind: .project)
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 12, height: 12)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(isExpanded ? "Collapse \(project.name)" : "Expand \(project.name)")
 
-                    Text(group.title)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.caption)
+                    .foregroundStyle(.tint)
 
-                    countBadge(itemCount)
+                Text(project.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
-                    if let worktree = group.folder?.worktree {
-                        HStack(spacing: 3) {
-                            Image(systemName: worktree.isDetachedHead ? "number" : "arrow.triangle.branch")
-                                .font(.system(size: 9))
-                            Text(worktree.branch)
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .lineLimit(1)
+                Text("\(projection.runningCount)/\(projection.totalCount)")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(projection.runningCount > 0 ? .green : .secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.14))
+                    .clipShape(Capsule())
+
+                Spacer(minLength: 4)
+
+                if isBusyProject {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    if projection.runningCount < projection.totalCount {
+                        Button("Start All") {
+                            Task { await store.startProject(id: project.id) }
                         }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.12))
-                        .clipShape(Capsule())
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
                     }
-
-                    Spacer(minLength: 4)
-
-                    if !folderPath.isEmpty {
-                        HStack(spacing: 4) {
-                            Button {
-                                store.openInFinder(folderPath: folderPath)
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "folder")
-                                        .font(.system(size: 9))
-                                    Text("Finder")
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .fixedSize()
-                            .help("Open \(displayPath) in Finder")
-
-                            Button {
-                                store.openInIDE(workspacePath: folderPath)
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "chevron.left.forwardslash.chevron.right")
-                                        .font(.system(size: 9))
-                                    Text("Editor")
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .fixedSize()
-                            .help("Open \(displayPath) in preferred Code Editor")
-
-                            Button(">_") {
-                                store.openInTerminal(workspacePath: folderPath, command: nil)
-                            }
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .fixedSize()
-                            .help("Open \(displayPath) in preferred Terminal")
+                    if projection.runningCount > 0 {
+                        Button("Stop All") {
+                            Task { await store.stopProject(id: project.id) }
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
                 }
 
-                Text(displayPath)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                Menu {
+                    Button("Edit...") {
+                        store.activeSavedProjectDraft = SavedProjectEditorDraft(existingProject: project)
+                    }
+                    Button("Export mprocs.yaml...") {
+                        exportMprocsYAML(for: project)
+                    }
+                    Divider()
+                    Button("Delete", role: .destructive) {
+                        store.deleteSavedProject(id: project.id)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.caption)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Project actions")
             }
 
             if isExpanded {
-                ForEach(group.ports) { port in
-                    portRow(port, workspacePath: folderPath.isEmpty ? nil : folderPath)
-                }
-
-                ForEach(group.composeStacks) { stack in
-                    composeStackRow(stack)
+                ForEach(projection.processes) { state in
+                    savedProcessRow(state)
                 }
             }
         }
@@ -317,51 +413,252 @@ struct MenuBarPopoverView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    private func otherGroupCard(_ group: RuntimeGroup, queryActive: Bool) -> some View {
-        let itemCount = group.ports.count
-        let isExpanded = store.effectiveExpansion(
-            for: group.id,
-            kind: group.kind,
-            hasMatches: itemCount > 0,
-            queryActive: queryActive
-        )
+    private func savedProcessRow(_ state: SavedProjectProcessRuntimeState) -> some View {
+        let proc = state.process
+        let isBusy = store.busySavedProcessIDs.contains(proc.id)
+        let displayPort = state.livePort?.displayPort ?? proc.port.map { ":\($0)" } ?? "—"
+        let abbreviatedDir = FolderRuntimeGroup.abbreviateHomePath(proc.workingDirectory)
+        let hasLogs = state.isRunning || state.supervisedProcess != nil
 
-        return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                store.toggleGroup(group.id, kind: group.kind)
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 12, height: 12)
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(state.isRunning ? (state.isDocker ? Color.cyan : Color.green) : Color.secondary.opacity(0.45))
+                .frame(width: 7, height: 7)
 
-                    Image(systemName: group.kind == .compose ? "shippingbox.fill" : "app.fill")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            Text(displayPort)
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(state.isRunning ? .primary : .secondary)
+                .frame(width: 52, alignment: .leading)
 
-                    Text(group.title)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    countBadge(itemCount)
-
-                    Spacer()
-                }
-                .contentShape(Rectangle())
+            VStack(alignment: .leading, spacing: 1) {
+                Text(proc.name)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                Text("\(proc.command) • \(abbreviatedDir)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
-            .buttonStyle(.plain)
 
-            if isExpanded {
-                ForEach(group.ports) { port in
-                    portRow(port, workspacePath: nil)
+            Spacer()
+
+            if isBusy {
+                ProgressView()
+                    .controlSize(.small)
+            } else if state.isRunning {
+                if let live = state.livePort, live.source == .hostProcess {
+                    Text("\(live.formattedCPU) • \(live.formattedMemory)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
                 }
+
+                Button("Logs") {
+                    ensureWindowOpener()
+                    store.openConsole(forSavedProcess: proc)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button {
+                    Task { await store.restartSavedProcess(proc) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Restart \(proc.name)")
+
+                Button(role: .destructive) {
+                    Task { await store.stopSavedProcess(proc) }
+                } label: {
+                    Image(systemName: "stop.fill")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Stop \(proc.name)")
+            } else {
+                if hasLogs {
+                    Button("Logs") {
+                        ensureWindowOpener()
+                        store.openConsole(forSavedProcess: proc)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+                Button("Start") {
+                    Task { await store.startSavedProcess(proc) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .disabled(proc.command.isEmpty || proc.workingDirectory.isEmpty)
             }
         }
-        .padding(8)
-        .background(Color.secondary.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - Unified History Row
+
+    private func historyRow(_ row: HistoryRowProjection) -> some View {
+        let isBusy = store.busyHistoryIDs.contains(row.id)
+        let abbreviatedDir = row.workingDirectory.map { FolderRuntimeGroup.abbreviateHomePath($0) }
+        let subtitleParts = [row.command, abbreviatedDir].compactMap { value -> String? in
+            guard let value, !value.isEmpty else { return nil }
+            return value
+        }
+
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(row.isRunning ? (row.isDocker ? Color.cyan : Color.green) : Color.secondary.opacity(0.45))
+                .frame(width: 7, height: 7)
+
+            Text(":\(row.port)")
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(row.isRunning ? .primary : .secondary)
+                .frame(width: 52, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(row.processName)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    if row.isDocker {
+                        Text("Docker")
+                            .font(.system(size: 9, weight: .medium))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.cyan.opacity(0.15))
+                            .foregroundStyle(.cyan)
+                            .clipShape(Capsule())
+                    }
+                }
+                if !subtitleParts.isEmpty {
+                    Text(subtitleParts.joined(separator: " • "))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Spacer()
+
+            if isBusy {
+                ProgressView()
+                    .controlSize(.small)
+            } else if row.isRunning {
+                if let live = row.livePort, live.source == .hostProcess {
+                    Text("\(live.formattedCPU) • \(live.formattedMemory)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                Button("Logs") {
+                    ensureWindowOpener()
+                    store.openConsole(forHistoryRow: row)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                if row.livePort?.source != .composeService {
+                    Button {
+                        Task { await store.restartHistoryRow(row) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(row.livePort?.isRestartable == false && (row.command ?? "").isEmpty)
+                    .help("Restart process")
+
+                    Button(role: .destructive) {
+                        Task { await store.stopHistoryRow(row) }
+                    } label: {
+                        Image(systemName: "stop.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help("Stop process")
+                }
+            } else {
+                Button("Run") {
+                    Task { await store.runHistoryRow(row) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .disabled(!row.canRelaunch)
+            }
+
+            Menu {
+                Button("New Project...") {
+                    store.saveHistoryRowAsProject(row)
+                }
+                if !store.savedProjects.isEmpty {
+                    Divider()
+                    ForEach(store.savedProjects) { project in
+                        Button("Add to \(project.name)") {
+                            store.addHistoryRow(row, toProjectID: project.id)
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "plus.square.on.square")
+                    .font(.caption)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Add to Saved Project")
+
+            if row.historyItem != nil && !row.isRunning {
+                Button(role: .destructive) {
+                    store.removeHistoryItem(id: row.id)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Remove from history")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - mprocs.yaml Import / Export
+
+    private func importMprocsYAML() {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.title = "Import mprocs.yaml"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType.yaml, UTType(filenameExtension: "yml")].compactMap { $0 }
+
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                _ = try store.importSavedProject(fromMprocsURL: url)
+            } catch {
+                store.lastErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func exportMprocsYAML(for project: SavedProject) {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSSavePanel()
+        panel.title = "Export \(project.name) as mprocs.yaml"
+        panel.nameFieldStringValue = "mprocs.yaml"
+        panel.allowedContentTypes = [UTType.yaml]
+
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try store.exportSavedProject(id: project.id, toMprocsURL: url)
+            } catch {
+                store.lastErrorMessage = error.localizedDescription
+            }
+        }
     }
 
     private func countBadge(_ count: Int) -> some View {
@@ -374,105 +671,7 @@ struct MenuBarPopoverView: View {
             .clipShape(Capsule())
     }
 
-    // MARK: - Port & Compose Rows
-
-    private func portRow(_ port: ListeningPort, workspacePath: String?) -> some View {
-        let isBusy = store.busyPortIDs.contains(port.id)
-
-        return HStack(spacing: 8) {
-            Circle()
-                .fill(port.source == .composeService ? Color.cyan : Color.green)
-                .frame(width: 7, height: 7)
-
-            Text(port.displayPort)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .frame(width: 54, alignment: .leading)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(port.processName)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                if let subtitle = port.rootCommand ?? port.composeProjectName {
-                    Text(subtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-
-            Spacer()
-
-            if port.source == .hostProcess {
-                Text("\(port.formattedCPU) • \(port.formattedMemory)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
-
-                Button("Logs") {
-                    ensureWindowOpener()
-                    store.openConsole(for: port)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .help("Inspect logs for PID \(port.pid) in Process Log Console")
-
-                if port.tier != .systemNoise {
-                    Menu {
-                        if port.isRestartable {
-                            Button("Supervised Restart (In-App)") {
-                                Task { await store.restartPort(port) }
-                            }
-                        }
-                        if let dir = workspacePath ?? port.rootWorkingDirectory ?? port.workingDirectory {
-                            Button("Relaunch in Terminal") {
-                                Task {
-                                    await store.killPort(port)
-                                    store.openInTerminal(workspacePath: dir, command: port.rootCommand)
-                                }
-                            }
-                            Button("Open Shell in Terminal") {
-                                store.openInTerminal(workspacePath: dir, command: nil)
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    } primaryAction: {
-                        if port.isRestartable {
-                            Task { await store.restartPort(port) }
-                        } else if let dir = workspacePath ?? port.workingDirectory {
-                            store.openInTerminal(workspacePath: dir, command: nil)
-                        }
-                    }
-                    .menuStyle(.button)
-                    .controlSize(.mini)
-                    .disabled(isBusy || (!port.isRestartable && workspacePath == nil))
-                    .help("Restart process (click) or Terminal options (menu)")
-                }
-
-                Button(role: .destructive) {
-                    Task { await store.killPort(port) }
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .disabled(isBusy)
-                .help("Terminate process group (PID \(port.pid))")
-            } else {
-                Text("container")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-
-                Button("Logs") {
-                    ensureWindowOpener()
-                    store.openConsole(for: port)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .help("Inspect container logs in Process Log Console")
-            }
-        }
-        .padding(.vertical, 2)
-    }
+    // MARK: - Compose Stack Row
 
     private func composeStackRow(_ stack: ComposeStack) -> some View {
         let isBusy = store.busyStackIDs.contains(stack.id)

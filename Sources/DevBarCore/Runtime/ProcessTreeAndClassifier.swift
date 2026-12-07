@@ -200,14 +200,37 @@ public enum PortClassifier {
     ]
 
     public static func isContainerRuntimeProxy(_ process: RawProcessInfo) -> Bool {
-        let lowerName = process.name.lowercased()
-        let lowerPath = process.executablePath?.lowercased() ?? ""
+        matchesContainerProxy(
+            name: process.name,
+            executablePath: process.executablePath,
+            commandLine: process.commandLine
+        )
+    }
+
+    public static func isDockerPort(_ port: ListeningPort) -> Bool {
+        if port.source == .composeService {
+            return true
+        }
+        return matchesContainerProxy(
+            name: port.processName,
+            executablePath: port.executablePath,
+            commandLine: port.rootCommand
+        )
+    }
+
+    private static func matchesContainerProxy(
+        name: String,
+        executablePath: String?,
+        commandLine: String?
+    ) -> Bool {
+        let lowerName = name.lowercased()
+        let lowerPath = executablePath?.lowercased() ?? ""
         for marker in containerProxyMarkers {
             if lowerName.contains(marker) || lowerPath.contains(marker) {
                 return true
             }
         }
-        if lowerName == "ssh", let cmd = process.commandLine?.lowercased(),
+        if lowerName == "ssh", let cmd = commandLine?.lowercased(),
            cmd.contains(".lima") || cmd.contains(".colima") {
             return true
         }
