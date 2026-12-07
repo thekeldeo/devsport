@@ -12,29 +12,28 @@ struct LogDrawerView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: M3Spacing.sm) {
+            HStack(spacing: M3Spacing.sm) {
                 Button(action: onClose) {
                     Label("Back", systemImage: "chevron.left")
                         .labelStyle(.titleAndIcon)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .m3Button(.tonal, density: .small)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: M3Spacing.xs) {
                         if let port = process?.port {
-                            Text(":\(String(port))")
-                                .font(.system(.subheadline, design: .monospaced, weight: .semibold))
+                            M3Badge(text: ":\(port)", tone: .primary, isMonospaced: true)
                         }
                         Text(process?.command ?? "Supervised Process")
-                            .font(.subheadline.weight(.medium))
+                            .font(M3Typography.titleSmall)
+                            .foregroundStyle(M3Color.onSurface)
                             .lineLimit(1)
                     }
                     if let proc = process {
                         Text("\(proc.state.rawValue.capitalized) • \(proc.logLines.count)/\(SupervisedProcess.defaultLogCapacity) lines")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.labelSmall)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                     }
                 }
 
@@ -47,33 +46,32 @@ struct LogDrawerView: View {
                         Image(systemName: "doc.on.doc")
                     }
                     .help("Copy buffered logs")
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .m3Button(.outlined, density: .small)
 
                     Button("Terminal") {
                         store.openInTerminal(workspacePath: proc.workspacePath, command: nil)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .m3Button(.outlined, density: .small)
                 }
             }
 
-            Divider()
+            M3Divider()
 
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
                     let lines = process?.logLines ?? []
                     if lines.isEmpty {
                         Text("Waiting for process output...")
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.monoBody)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(8)
+                            .padding(M3Spacing.sm)
                     } else {
                         LazyVStack(alignment: .leading, spacing: 2) {
                             ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
                                 Text(line.isEmpty ? " " : line)
-                                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                                    .font(M3Typography.monoBody)
+                                    .foregroundStyle(M3Color.onSurface)
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -81,14 +79,14 @@ struct LogDrawerView: View {
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(8)
+                        .padding(M3Spacing.sm)
                     }
                 }
-                .background(Color(nsColor: .textBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .background(M3Color.surfaceContainerLowest)
+                .clipShape(RoundedRectangle(cornerRadius: M3Shape.medium))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: M3Shape.medium)
+                        .strokeBorder(M3Color.outlineVariant.opacity(0.5), lineWidth: 1)
                 )
                 .onChange(of: process?.logLines.count ?? 0) { _, newCount in
                     if newCount > 0 {

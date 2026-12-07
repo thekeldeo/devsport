@@ -38,38 +38,18 @@ struct ProcessConsoleWindowView: View {
     // MARK: - Sidebar
 
     private var sidebarView: some View {
-        VStack(spacing: 8) {
-            Picker("Scope", selection: $store.consoleScope) {
-                ForEach(ConsoleProcessScope.allCases, id: \.self) { scope in
-                    Text(scope.displayName).tag(scope)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+        VStack(spacing: M3Spacing.sm) {
+            M3SegmentedControl(
+                options: Array(ConsoleProcessScope.allCases),
+                selection: $store.consoleScope,
+                title: \.displayName
+            )
 
-            HStack(spacing: 6) {
-                HStack(spacing: 5) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                        .font(.caption)
-                    TextField("Search PID, name, port, cmd...", text: $store.consoleSearchQuery)
-                        .textFieldStyle(.plain)
-                        .font(.caption)
-                    if !store.consoleSearchQuery.isEmpty {
-                        Button {
-                            store.consoleSearchQuery = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                                .font(.caption)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Color.secondary.opacity(0.10))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+            HStack(spacing: M3Spacing.xs) {
+                M3SearchField(
+                    placeholder: "Search PID, name, port, cmd...",
+                    text: $store.consoleSearchQuery
+                )
 
                 Menu {
                     Picker("Sort By", selection: $store.consoleSortOrder) {
@@ -79,9 +59,14 @@ struct ProcessConsoleWindowView: View {
                     }
                 } label: {
                     Image(systemName: "arrow.up.arrow.down")
+                        .font(M3Typography.labelMedium)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
+                        .frame(width: 26, height: 26)
+                        .background(M3Color.surfaceContainerHigh)
+                        .clipShape(Circle())
                 }
                 .menuStyle(.borderlessButton)
-                .frame(width: 24)
+                .fixedSize()
                 .help("Sort processes (\(store.consoleSortOrder.displayName))")
 
                 Button {
@@ -89,11 +74,11 @@ struct ProcessConsoleWindowView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .buttonStyle(.borderless)
+                .m3Button(.icon, density: .small)
                 .help("Refresh process inventory")
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: M3Spacing.xs) {
                 Menu {
                     Button("New Project...") {
                         store.activeSavedProjectDraft = SavedProjectEditorDraft()
@@ -102,67 +87,33 @@ struct ProcessConsoleWindowView: View {
                         importMprocsYAML()
                     }
                 } label: {
-                    Label("Project", systemImage: "plus")
-                        .font(.caption)
+                    M3MenuPillLabel(title: "Project", systemImage: "plus", variant: .tonal, density: .mini)
                 }
-                .menuStyle(.borderedButton)
-                .controlSize(.small)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
                 .help("Create a Saved Project or import mprocs.yaml")
 
                 Spacer()
 
-                Button {
+                M3FilterChip(
+                    title: "Show Ignored",
+                    systemImage: store.showIgnoredConsoleItems ? "eye" : "eye.slash",
+                    isActive: store.showIgnoredConsoleItems,
+                    badgeCount: store.ignoredProcessRules.isEmpty ? nil : store.ignoredProcessRules.count
+                ) {
                     store.showIgnoredConsoleItems.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: store.showIgnoredConsoleItems ? "eye" : "eye.slash")
-                            .font(.caption2)
-                        Text("Show Ignored")
-                            .font(.caption2.weight(.medium))
-                        if !store.ignoredProcessRules.isEmpty {
-                            Text("\(store.ignoredProcessRules.count)")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Color.secondary.opacity(0.18))
-                                .clipShape(Capsule())
-                        }
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(
-                        store.showIgnoredConsoleItems
-                            ? Color.accentColor.opacity(0.18)
-                            : Color.secondary.opacity(0.10)
-                    )
-                    .foregroundStyle(store.showIgnoredConsoleItems ? Color.accentColor : Color.secondary)
-                    .clipShape(Capsule())
                 }
-                .buttonStyle(.plain)
                 .disabled(store.ignoredProcessRules.isEmpty && !store.showIgnoredConsoleItems)
                 .help("Temporarily reveal ignored processes and containers in the sidebar")
             }
 
             if let errorMessage = store.lastErrorMessage {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .font(.caption)
-                    Text(errorMessage)
-                        .font(.caption2)
-                        .lineLimit(2)
-                    Spacer()
-                    Button {
-                        store.lastErrorMessage = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2)
-                    }
-                    .buttonStyle(.borderless)
-                }
-                .padding(6)
-                .background(Color.orange.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                M3Banner(
+                    tone: .warning,
+                    systemImage: "exclamationmark.triangle.fill",
+                    message: errorMessage,
+                    onDismiss: { store.lastErrorMessage = nil }
+                )
             }
 
             List(selection: $store.selectedConsoleItems) {
@@ -175,8 +126,8 @@ struct ProcessConsoleWindowView: View {
                         EmptyView()
                     } header: {
                         Text("Saved Projects")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.labelSmall)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                             .textCase(.uppercase)
                     }
 
@@ -192,8 +143,8 @@ struct ProcessConsoleWindowView: View {
                         }
                     } header: {
                         Text("Workspaces")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.labelSmall)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                             .textCase(.uppercase)
                     }
                 }
@@ -205,19 +156,21 @@ struct ProcessConsoleWindowView: View {
                         }
                     } header: {
                         Text("Other")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.labelSmall)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                             .textCase(.uppercase)
                     }
                 }
             }
             .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
             .onDeleteCommand {
                 performDeleteKeyAction(on: store.selectedConsoleItems)
             }
         }
-        .padding(.top, 8)
-        .padding(.horizontal, 8)
+        .padding(.top, M3Spacing.sm)
+        .padding(.horizontal, M3Spacing.sm)
+        .background(M3Color.surfaceContainerLow)
     }
 
     // MARK: - Saved Projects Sidebar
@@ -272,23 +225,23 @@ struct ProcessConsoleWindowView: View {
         let isBusy = store.busySavedProjectIDs.contains(project.id)
         let isDropTarget = store.consoleDropTargetedProjectID == project.id
 
-        return HStack(spacing: 6) {
+        return HStack(spacing: M3Spacing.xs) {
             Button {
                 store.toggleGroup(projection.groupID, kind: .project)
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: M3Spacing.xs) {
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
                         .frame(width: 10)
 
                     Image(systemName: "square.stack.3d.up.fill")
                         .font(.caption2)
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(M3Color.primary)
 
                     Text(project.name)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .font(M3Typography.labelLarge)
+                        .foregroundStyle(M3Color.onSurface)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -297,13 +250,11 @@ struct ProcessConsoleWindowView: View {
             .buttonStyle(.plain)
             .help(isExpanded ? "Collapse \(project.name)" : "Expand \(project.name)")
 
-            Text("\(projection.runningCount)/\(projection.totalCount)")
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundStyle(projection.runningCount > 0 ? .green : .secondary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(Color.secondary.opacity(0.14))
-                .clipShape(Capsule())
+            M3Badge(
+                text: "\(projection.runningCount)/\(projection.totalCount)",
+                tone: projection.runningCount > 0 ? .success : .neutral,
+                isMonospaced: true
+            )
 
             Spacer(minLength: 4)
 
@@ -318,8 +269,7 @@ struct ProcessConsoleWindowView: View {
                         Image(systemName: "play.fill")
                             .font(.system(size: 9))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .m3Button(.tonal, density: .mini)
                     .help("Start All in \(project.name)")
                 }
                 if projection.runningCount > 0 {
@@ -329,20 +279,19 @@ struct ProcessConsoleWindowView: View {
                         Image(systemName: "stop.fill")
                             .font(.system(size: 9))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .m3Button(.destructiveTonal, density: .mini)
                     .help("Stop All in \(project.name)")
                 }
             }
         }
         .padding(.horizontal, 4)
-        .padding(.vertical, 2)
-        .background(isDropTarget ? Color.accentColor.opacity(0.16) : Color.clear)
+        .padding(.vertical, 3)
+        .background(isDropTarget ? M3Color.primaryContainer.opacity(0.6) : Color.clear)
         .overlay(
-            RoundedRectangle(cornerRadius: 5)
-                .strokeBorder(isDropTarget ? Color.accentColor : Color.clear, lineWidth: 1.5)
+            RoundedRectangle(cornerRadius: M3Shape.extraSmall)
+                .strokeBorder(isDropTarget ? M3Color.primary : Color.clear, lineWidth: 1.5)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 5))
+        .clipShape(RoundedRectangle(cornerRadius: M3Shape.extraSmall))
         .dropDestination(for: ConsoleDragPayload.self) { payloads, _ in
             handleDrop(payloads, ontoProjectID: project.id, beforeProcessID: nil)
         } isTargeted: { isTargeted in
@@ -363,35 +312,37 @@ struct ProcessConsoleWindowView: View {
         let isDropTarget = store.consoleDropTargetedProcessID == proc.id
 
         return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(state.isRunning ? (state.isDocker ? Color.cyan : Color.green) : Color.secondary.opacity(0.45))
-                    .frame(width: 7, height: 7)
+            HStack(spacing: M3Spacing.xs) {
+                M3StatusDot(
+                    isActive: state.isRunning,
+                    activeColor: state.isDocker ? M3Color.tertiary : M3Color.success
+                )
 
                 Text(proc.name)
-                    .font(.subheadline.weight(.medium))
+                    .font(M3Typography.bodyMedium.weight(.medium))
+                    .foregroundStyle(M3Color.onSurface)
                     .lineLimit(1)
 
                 if state.isRunning {
                     if let live = state.livePort, live.source == .hostProcess {
                         Text("\(live.formattedCPU) • \(live.formattedMemory)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.monoCaption)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                     }
                 } else {
-                    badgePill("Stopped", tint: .secondary)
+                    M3Badge(text: "Stopped", tone: .neutral)
                 }
 
                 Spacer(minLength: 4)
 
                 Text(displayPort)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(state.isRunning ? .blue : .secondary)
+                    .font(M3Typography.monoBadge.weight(.semibold))
+                    .foregroundStyle(state.isRunning ? M3Color.primary : M3Color.onSurfaceVariant)
             }
 
             Text(abbreviatedDir.isEmpty ? proc.command : "\(proc.command) • \(abbreviatedDir)")
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(.secondary)
+                .font(M3Typography.monoCaption)
+                .foregroundStyle(M3Color.onSurfaceVariant)
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
@@ -399,7 +350,7 @@ struct ProcessConsoleWindowView: View {
         .overlay(alignment: .top) {
             if isDropTarget {
                 Rectangle()
-                    .fill(Color.accentColor)
+                    .fill(M3Color.primary)
                     .frame(height: 2)
             }
         }
@@ -502,28 +453,28 @@ struct ProcessConsoleWindowView: View {
         let selectionState = store.consoleGroupSelectionState(group)
         let backgroundColor: Color = switch selectionState {
         case .all:
-            Color.accentColor.opacity(0.20)
+            M3Color.primaryContainer.opacity(0.65)
         case .partial:
-            Color.accentColor.opacity(0.10)
+            M3Color.primaryContainer.opacity(0.32)
         case .none:
             Color.clear
         }
         let borderColor: Color = switch selectionState {
         case .all:
-            Color.accentColor.opacity(0.65)
+            M3Color.primary.opacity(0.75)
         case .partial:
-            Color.accentColor.opacity(0.35)
+            M3Color.primary.opacity(0.4)
         case .none:
             Color.clear
         }
 
-        return HStack(spacing: 6) {
+        return HStack(spacing: M3Spacing.xs) {
             Button {
                 store.toggleGroup(group.id, kind: group.kind)
             } label: {
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(M3Color.onSurfaceVariant)
                     .frame(width: 14, height: 18)
                     .contentShape(Rectangle())
             }
@@ -535,33 +486,31 @@ struct ProcessConsoleWindowView: View {
                 let additive = flags.contains(.command) || flags.contains(.shift)
                 store.selectConsoleGroup(group, additive: additive)
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: M3Spacing.xs) {
                     Image(systemName: sidebarGroupIconName(for: group.kind))
                         .font(.caption2)
-                        .foregroundStyle(selectionState == .all ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(selectionState == .all ? M3Color.primary : M3Color.onSurfaceVariant)
 
                     Text(group.title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .font(M3Typography.labelLarge)
+                        .foregroundStyle(M3Color.onSurface)
                         .lineLimit(1)
                         .truncationMode(.middle)
 
                     if let branch = group.folder?.worktree?.branch {
                         Text(branch)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.monoCaption)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                             .lineLimit(1)
                     }
 
                     Spacer(minLength: 4)
 
-                    Text("\(itemCount)")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(selectionState == .all ? Color.accentColor : Color.secondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(selectionState == .all ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.14))
-                        .clipShape(Capsule())
+                    M3Badge(
+                        text: "\(itemCount)",
+                        tone: selectionState == .all ? .primary : .neutral,
+                        isMonospaced: true
+                    )
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -573,10 +522,10 @@ struct ProcessConsoleWindowView: View {
         .padding(.vertical, 3)
         .background(backgroundColor)
         .overlay(
-            RoundedRectangle(cornerRadius: 6)
+            RoundedRectangle(cornerRadius: M3Shape.extraSmall)
                 .strokeBorder(borderColor, lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .clipShape(RoundedRectangle(cornerRadius: M3Shape.extraSmall))
     }
 
     private func sidebarGroupIconName(for kind: RuntimeGroupKind) -> String {
@@ -596,26 +545,21 @@ struct ProcessConsoleWindowView: View {
     ) -> some View {
         let isIgnored = store.isIgnored(item)
         return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
+            HStack(spacing: M3Spacing.xs) {
                 Image(systemName: "shippingbox.fill")
                     .font(.caption)
-                    .foregroundStyle(item.state.lowercased() == "running" ? Color.cyan : Color.secondary)
+                    .foregroundStyle(item.state.lowercased() == "running" ? M3Color.tertiary : M3Color.onSurfaceVariant)
                 Text(item.serviceName)
-                    .font(.subheadline.weight(.medium))
+                    .font(M3Typography.bodyMedium.weight(.medium))
+                    .foregroundStyle(M3Color.onSurface)
                     .lineLimit(1)
                 if isIgnored {
-                    badgePill("Ignored", tint: .orange)
+                    M3Badge(text: "Ignored", tone: .warning)
                 }
                 Spacer()
-                Text(item.state)
-                    .font(.system(size: 10, weight: .medium))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Color.cyan.opacity(0.14))
-                    .foregroundStyle(.cyan)
-                    .clipShape(Capsule())
+                M3Badge(text: item.state, tone: .tertiary)
             }
-            HStack(spacing: 6) {
+            HStack(spacing: M3Spacing.xs) {
                 if let groupContext {
                     HStack(spacing: 4) {
                         Image(systemName: groupContext.iconName)
@@ -626,22 +570,22 @@ struct ProcessConsoleWindowView: View {
                             .truncationMode(.middle)
                         if let branch = groupContext.branch {
                             Text(branch)
-                                .font(.system(size: 10, design: .monospaced))
+                                .font(M3Typography.monoCaption)
                                 .lineLimit(1)
                         }
                     }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(M3Typography.labelSmall)
+                    .foregroundStyle(M3Color.onSurfaceVariant)
                 } else {
                     Text(item.projectName)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(M3Typography.labelSmall)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
                         .lineLimit(1)
                 }
                 if !item.publishedPorts.isEmpty {
                     Text(item.publishedPorts.map { ":\($0)" }.joined(separator: ", "))
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .font(M3Typography.monoCaption)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
                 }
             }
         }
@@ -655,61 +599,62 @@ struct ProcessConsoleWindowView: View {
     ) -> some View {
         let isIgnored = store.isIgnored(proc)
         return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
+            HStack(spacing: M3Spacing.xs) {
                 Text(proc.name)
-                    .font(.subheadline.weight(.medium))
+                    .font(M3Typography.bodyMedium.weight(.medium))
+                    .foregroundStyle(M3Color.onSurface)
                     .lineLimit(1)
 
                 if proc.isSupervised {
-                    badgePill("Supervised", tint: .green)
+                    M3Badge(text: "Supervised", tone: .success)
                 }
 
                 if isIgnored {
-                    badgePill("Ignored", tint: .orange)
+                    M3Badge(text: "Ignored", tone: .warning)
                 }
 
                 Spacer(minLength: 4)
 
                 Text("PID \(proc.pid)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .font(M3Typography.monoCaption)
+                    .foregroundStyle(M3Color.onSurfaceVariant)
             }
 
             if let groupContext {
                 HStack(spacing: 4) {
                     Image(systemName: groupContext.iconName)
                         .font(.system(size: 9))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
                     Text(groupContext.title)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .font(M3Typography.labelSmall)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     if let branch = groupContext.branch {
                         Text(branch)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.monoCaption)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 4)
                 }
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: M3Spacing.xs) {
                 Text("\(proc.formattedCPU) • \(proc.formattedMemory)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .font(M3Typography.monoCaption)
+                    .foregroundStyle(M3Color.onSurfaceVariant)
 
                 if proc.uid == 0 {
-                    badgePill("root", tint: .orange)
+                    M3Badge(text: "root", tone: .warning)
                 }
 
                 Spacer(minLength: 4)
 
                 if !proc.listeningPorts.isEmpty {
                     Text(proc.listeningPorts.prefix(3).map { ":\($0)" }.joined(separator: " "))
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.blue)
+                        .font(M3Typography.monoBadge.weight(.semibold))
+                        .foregroundStyle(M3Color.primary)
                 }
             }
         }
@@ -723,44 +668,51 @@ struct ProcessConsoleWindowView: View {
     private var detailView: some View {
         if store.selectedConsoleItems.count >= 2 {
             multiSelectionDetailView(items: store.selectedConsoleItems)
+                .background(M3Color.surface)
         } else if let target = store.selectedConsoleTarget {
             VStack(alignment: .leading, spacing: 0) {
                 targetMetadataHeader(target)
-                    .padding(12)
-                    .background(Color(nsColor: .windowBackgroundColor))
+                    .padding(M3Spacing.md)
+                    .background(M3Color.surfaceContainerLow)
 
-                Divider()
+                M3Divider()
 
                 if let ttyPath = store.logSession.attachedTTYPath {
                     externalTTYBanner(ttyPath: ttyPath)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 8)
+                        .padding(.horizontal, M3Spacing.md)
+                        .padding(.top, M3Spacing.sm)
                 }
 
                 if !store.logSession.statusMessages.isEmpty {
                     statusMessagesBanner
-                        .padding(.horizontal, 12)
-                        .padding(.top, 8)
+                        .padding(.horizontal, M3Spacing.md)
+                        .padding(.top, M3Spacing.sm)
                 }
 
                 filterToolbar
-                    .padding(12)
+                    .padding(.horizontal, M3Spacing.md)
+                    .padding(.vertical, M3Spacing.sm)
+                    .background(M3Color.surfaceContainer)
 
-                Divider()
+                M3Divider()
 
                 logStreamViewer
             }
+            .background(M3Color.surface)
         } else if let selectedSaved = store.selectedSavedProcessState {
             stoppedSavedProcessDetailView(
                 project: selectedSaved.project,
                 state: selectedSaved.state
             )
+            .background(M3Color.surface)
         } else {
             ContentUnavailableView(
                 "Select a Process or Container",
                 systemImage: "terminal",
                 description: Text("Choose a Saved Project process, running macOS process, or Docker container in the sidebar to inspect logs and manage projects.")
             )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(M3Color.surface)
         }
     }
 
@@ -775,22 +727,26 @@ struct ProcessConsoleWindowView: View {
             && !proc.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         return VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: M3Spacing.sm) {
+                HStack(alignment: .center, spacing: M3Spacing.sm) {
                     Image(systemName: "square.stack.3d.up.fill")
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(M3Color.primary)
                     Text(proc.name)
-                        .font(.title3.weight(.semibold))
+                        .font(M3Typography.titleLarge)
+                        .foregroundStyle(M3Color.onSurface)
 
-                    badgePill(project.name, tint: .blue)
+                    M3Badge(text: project.name, tone: .primary)
                     if let sup = state.supervisedProcess {
                         let exitSuffix = sup.exitCode.map { " (\($0))" } ?? ""
-                        badgePill("\(sup.state.rawValue.capitalized)\(exitSuffix)", tint: sup.state == .failed ? .red : .secondary)
+                        M3Badge(
+                            text: "\(sup.state.rawValue.capitalized)\(exitSuffix)",
+                            tone: sup.state == .failed ? .error : .neutral
+                        )
                     } else {
-                        badgePill("Stopped", tint: .secondary)
+                        M3Badge(text: "Stopped", tone: .neutral)
                     }
                     if let port = proc.port {
-                        badgePill(":\(port)", tint: .secondary)
+                        M3Badge(text: ":\(port)", tone: .neutral, isMonospaced: true)
                     }
 
                     Spacer()
@@ -802,38 +758,36 @@ struct ProcessConsoleWindowView: View {
                         Button("Start") {
                             Task { await store.startSavedProcess(proc) }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .m3Button(.filled, density: .small)
                         .disabled(!canStart)
                     }
 
                     Button("Edit Project...") {
                         store.activeSavedProjectDraft = SavedProjectEditorDraft(existingProject: project)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .m3Button(.outlined, density: .small)
 
-                    Button("Remove from Project", role: .destructive) {
+                    Button("Remove from Project") {
                         store.removeSavedProcesses([.savedProcess(projectID: project.id, processID: proc.id)])
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .m3Button(.destructiveTonal, density: .small)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: M3Spacing.xs) {
                         Text("cmd:")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.monoBody.weight(.semibold))
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                         Text(proc.command.isEmpty ? "(none)" : proc.command)
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(M3Typography.monoBody)
+                            .foregroundStyle(M3Color.onSurface)
                             .textSelection(.enabled)
                     }
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: M3Spacing.sm) {
                         Text("cwd: \(proc.workingDirectory.isEmpty ? "(none)" : proc.workingDirectory)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.monoCaption)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                             .lineLimit(1)
                             .truncationMode(.middle)
 
@@ -841,28 +795,25 @@ struct ProcessConsoleWindowView: View {
                             Button("Finder") {
                                 store.openInFinder(folderPath: proc.workingDirectory)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .m3Button(.outlined, density: .mini)
 
                             Button("Editor") {
                                 store.openInIDE(workspacePath: proc.workingDirectory)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .m3Button(.outlined, density: .mini)
 
                             Button("Terminal") {
                                 store.openInTerminal(workspacePath: proc.workingDirectory, command: nil)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .m3Button(.outlined, density: .mini)
                         }
                     }
                 }
             }
-            .padding(12)
-            .background(Color(nsColor: .windowBackgroundColor))
+            .padding(M3Spacing.md)
+            .background(M3Color.surfaceContainerLow)
 
-            Divider()
+            M3Divider()
 
             if retainedLines.isEmpty {
                 ContentUnavailableView(
@@ -873,29 +824,27 @@ struct ProcessConsoleWindowView: View {
             } else {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack {
-                        Text("Retained Supervised Logs")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        badgePill("\(retainedLines.count) lines", tint: .secondary)
-                        Spacer()
+                        M3SectionHeader("Retained Supervised Logs", count: retainedLines.count)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, M3Spacing.md)
+                    .padding(.vertical, M3Spacing.sm)
+                    .background(M3Color.surfaceContainer)
 
-                    Divider()
+                    M3Divider()
 
                     ScrollView(.vertical) {
                         LazyVStack(alignment: .leading, spacing: 2) {
                             ForEach(Array(retainedLines.enumerated()), id: \.offset) { _, line in
                                 Text(line.isEmpty ? " " : line)
-                                    .font(.system(size: 11, design: .monospaced))
+                                    .font(M3Typography.monoBody)
+                                    .foregroundStyle(M3Color.onSurface)
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
-                        .padding(10)
+                        .padding(M3Spacing.md)
                     }
-                    .background(Color(nsColor: .textBackgroundColor))
+                    .background(M3Color.surfaceContainerLowest)
                 }
             }
         }
@@ -904,166 +853,185 @@ struct ProcessConsoleWindowView: View {
     private func multiSelectionDetailView(items: Set<ConsoleSidebarItem>) -> some View {
         let summary = SelectionSummary(items: items, store: store)
 
-        return VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
+        return VStack(alignment: .leading, spacing: M3Spacing.lg) {
+            VStack(alignment: .leading, spacing: M3Spacing.xs) {
+                HStack(spacing: M3Spacing.sm) {
                     Image(systemName: "checklist")
                         .font(.title2)
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(M3Color.primary)
                     Text("\(items.count) Items Selected")
-                        .font(.title2.weight(.semibold))
+                        .font(M3Typography.titleLarge)
+                        .foregroundStyle(M3Color.onSurface)
                     Spacer()
                 }
 
-                HStack(spacing: 6) {
+                HStack(spacing: M3Spacing.xs) {
                     if !summary.savedEntries.isEmpty {
-                        badgePill("\(summary.savedEntries.count) saved", tint: .blue)
+                        M3Badge(text: "\(summary.savedEntries.count) saved", tone: .primary)
                     }
                     if !summary.hostProcesses.isEmpty {
-                        badgePill("\(summary.hostProcesses.count) live process\(summary.hostProcesses.count == 1 ? "" : "es")", tint: .green)
+                        M3Badge(
+                            text: "\(summary.hostProcesses.count) live process\(summary.hostProcesses.count == 1 ? "" : "es")",
+                            tone: .success
+                        )
                     }
                     if !summary.containers.isEmpty {
-                        badgePill("\(summary.containers.count) container\(summary.containers.count == 1 ? "" : "s")", tint: .cyan)
+                        M3Badge(
+                            text: "\(summary.containers.count) container\(summary.containers.count == 1 ? "" : "s")",
+                            tone: .tertiary
+                        )
                     }
                 }
             }
 
-            Divider()
+            M3Divider()
 
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: M3Spacing.md) {
                 if !summary.hostProcesses.isEmpty {
-                    HStack(spacing: 8) {
+                    HStack(spacing: M3Spacing.sm) {
                         Button {
                             store.openCreateProjectEditor(fromHostProcesses: summary.hostProcesses)
                         } label: {
                             Label("Create Project from Selection...", systemImage: "folder.badge.plus")
                         }
-                        .buttonStyle(.borderedProminent)
+                        .m3Button(.filled, density: .small)
 
                         if !store.savedProjects.isEmpty {
-                            Menu("Add to Project") {
+                            Menu {
                                 ForEach(store.savedProjects) { project in
                                     Button(project.name) {
                                         store.addHostProcesses(summary.hostProcesses, toProjectID: project.id)
                                     }
                                 }
+                            } label: {
+                                M3MenuPillLabel(title: "Add to Project", variant: .tonal, density: .small)
                             }
-                            .menuStyle(.borderedButton)
+                            .menuStyle(.borderlessButton)
                             .fixedSize()
                         }
                     }
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: M3Spacing.sm) {
                     if !summary.stoppedSavedRefs.isEmpty {
                         Button("Start") {
                             Task { await store.startSavedProcesses(summary.stoppedSavedRefs) }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .m3Button(.filled, density: .small)
                     }
 
                     if !summary.runningSavedRefs.isEmpty {
                         Button("Stop") {
                             Task { await store.stopSavedProcesses(summary.runningSavedRefs) }
                         }
-                        .buttonStyle(.bordered)
+                        .m3Button(.outlined, density: .small)
                     }
 
                     if !summary.terminableHostPIDs.isEmpty {
-                        Button("Terminate", role: .destructive) {
+                        Button("Terminate") {
                             Task { await store.terminateHostProcesses(summary.terminableHostPIDs) }
                         }
-                        .buttonStyle(.bordered)
+                        .m3Button(.destructiveTonal, density: .small)
                     }
 
                     if !summary.savedRefs.isEmpty {
                         if store.savedProjects.count > 1 {
-                            Menu("Move to Project") {
+                            Menu {
                                 ForEach(store.savedProjects) { project in
                                     Button(project.name) {
                                         store.moveSavedProcesses(items, toProjectID: project.id)
                                     }
                                 }
+                            } label: {
+                                M3MenuPillLabel(title: "Move to Project", variant: .outlined, density: .small)
                             }
-                            .menuStyle(.borderedButton)
+                            .menuStyle(.borderlessButton)
                             .fixedSize()
                         }
 
-                        Button("Remove from Project", role: .destructive) {
+                        Button("Remove from Project") {
                             store.removeSavedProcesses(items)
                         }
-                        .buttonStyle(.bordered)
+                        .m3Button(.destructiveTonal, density: .small)
                     }
 
                     if summary.hasIgnorableLiveItems {
                         Button("Ignore") {
                             store.ignoreConsoleItems(items)
                         }
-                        .buttonStyle(.bordered)
+                        .m3Button(.outlined, density: .small)
                     }
 
                     if summary.hasIgnoredLiveItems {
                         Button("Un-ignore") {
                             store.unignoreConsoleItems(items)
                         }
-                        .buttonStyle(.bordered)
+                        .m3Button(.outlined, density: .small)
                     }
                 }
             }
 
-            Divider()
+            M3Divider()
 
             List {
                 ForEach(summary.savedEntries, id: \.item) { entry in
-                    HStack(spacing: 8) {
+                    HStack(spacing: M3Spacing.sm) {
                         Image(systemName: "square.stack.3d.up.fill")
-                            .foregroundStyle(.tint)
+                            .foregroundStyle(M3Color.primary)
                         Text(entry.process.name)
-                            .font(.subheadline.weight(.medium))
+                            .font(M3Typography.bodyMedium.weight(.medium))
+                            .foregroundStyle(M3Color.onSurface)
                         Text(entry.project.name)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.bodySmall)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                         Spacer()
-                        Text(entry.isRunning ? "Running" : "Stopped")
-                            .font(.caption2)
-                            .foregroundStyle(entry.isRunning ? .green : .secondary)
+                        M3Badge(
+                            text: entry.isRunning ? "Running" : "Stopped",
+                            tone: entry.isRunning ? .success : .neutral
+                        )
                     }
                 }
                 ForEach(summary.hostProcesses) { proc in
-                    HStack(spacing: 8) {
+                    HStack(spacing: M3Spacing.sm) {
                         Image(systemName: "terminal")
-                            .foregroundStyle(.green)
+                            .foregroundStyle(M3Color.success)
                         Text(proc.name)
-                            .font(.subheadline.weight(.medium))
+                            .font(M3Typography.bodyMedium.weight(.medium))
+                            .foregroundStyle(M3Color.onSurface)
                         Text("PID \(proc.pid)")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.monoCaption)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                         Spacer()
                         if let dir = proc.workingDirectory, !dir.isEmpty {
                             Text(FolderRuntimeGroup.abbreviateHomePath(dir))
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                                .font(M3Typography.monoCaption)
+                                .foregroundStyle(M3Color.onSurfaceVariant)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
                     }
                 }
                 ForEach(summary.containers) { container in
-                    HStack(spacing: 8) {
+                    HStack(spacing: M3Spacing.sm) {
                         Image(systemName: "shippingbox.fill")
-                            .foregroundStyle(.cyan)
+                            .foregroundStyle(M3Color.tertiary)
                         Text("\(container.projectName) / \(container.serviceName)")
-                            .font(.subheadline.weight(.medium))
+                            .font(M3Typography.bodyMedium.weight(.medium))
+                            .foregroundStyle(M3Color.onSurface)
                         Spacer()
-                        Text(container.state)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        M3Badge(text: container.state, tone: .tertiary)
                     }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .scrollContentBackground(.hidden)
+            .background(M3Color.surfaceContainerLow)
+            .overlay(
+                RoundedRectangle(cornerRadius: M3Shape.medium)
+                    .strokeBorder(M3Color.outlineVariant.opacity(0.45), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: M3Shape.medium))
         }
-        .padding(16)
+        .padding(M3Spacing.lg)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
@@ -1072,19 +1040,20 @@ struct ProcessConsoleWindowView: View {
         switch target {
         case let .hostProcess(pid):
             let proc = store.selectedConsoleProcess
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: M3Spacing.xs) {
+                HStack(alignment: .center, spacing: M3Spacing.sm) {
                     Image(systemName: "terminal.fill")
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(M3Color.primary)
                     Text(proc?.name ?? "Process \(pid)")
-                        .font(.title3.weight(.semibold))
+                        .font(M3Typography.titleLarge)
+                        .foregroundStyle(M3Color.onSurface)
 
-                    badgePill("PID \(pid)", tint: .secondary)
+                    M3Badge(text: "PID \(pid)", tone: .neutral, isMonospaced: true)
                     if let proc {
-                        badgePill(proc.ownerLabel(), tint: proc.uid == 0 ? .orange : .blue)
-                        badgePill("\(proc.formattedCPU) • \(proc.formattedMemory)", tint: .secondary)
+                        M3Badge(text: proc.ownerLabel(), tone: proc.uid == 0 ? .warning : .primary)
+                        M3Badge(text: "\(proc.formattedCPU) • \(proc.formattedMemory)", tone: .neutral, isMonospaced: true)
                         ForEach(Array(proc.listeningPorts.prefix(4)), id: \.self) { port in
-                            badgePill(":\(port)", tint: .green)
+                            M3Badge(text: ":\(port)", tone: .success, isMonospaced: true)
                         }
                     }
 
@@ -1094,52 +1063,47 @@ struct ProcessConsoleWindowView: View {
                         Button("Relaunch Supervised") {
                             Task { await store.relaunchSelectedProcessSupervised() }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .m3Button(.filled, density: .small)
                     }
 
                     if let proc, proc.uid == getuid() || getuid() == 0 {
-                        Button("Terminate", role: .destructive) {
+                        Button("Terminate") {
                             Task { await store.terminateSelectedProcess() }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .m3Button(.destructiveTonal, density: .small)
                     }
                 }
 
                 if let commandOrPath = proc?.commandLine ?? proc?.executablePath {
                     Text(commandOrPath)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .font(M3Typography.monoBody)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
                         .lineLimit(2)
                         .textSelection(.enabled)
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: M3Spacing.sm) {
                     if let cwd = proc?.workingDirectory, !cwd.isEmpty {
                         Text("cwd: \(cwd)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.monoCaption)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                             .lineLimit(1)
                             .truncationMode(.middle)
 
                         Button("Finder") {
                             store.openInFinder(folderPath: cwd)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .m3Button(.outlined, density: .mini)
 
                         Button("Editor") {
                             store.openInIDE(workspacePath: cwd)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .m3Button(.outlined, density: .mini)
 
                         Button("Terminal") {
                             store.openInTerminal(workspacePath: cwd, command: nil)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .m3Button(.outlined, density: .mini)
                     }
 
                     Spacer()
@@ -1150,18 +1114,22 @@ struct ProcessConsoleWindowView: View {
 
         case let .container(containerID, projectName, serviceName):
             let container = store.selectedConsoleContainer
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: M3Spacing.xs) {
+                HStack(spacing: M3Spacing.sm) {
                     Image(systemName: "shippingbox.fill")
-                        .foregroundStyle(.cyan)
+                        .foregroundStyle(M3Color.tertiary)
                     Text("\(projectName) / \(serviceName)")
-                        .font(.title3.weight(.semibold))
+                        .font(M3Typography.titleLarge)
+                        .foregroundStyle(M3Color.onSurface)
 
-                    badgePill(String(containerID.prefix(12)), tint: .secondary)
+                    M3Badge(text: String(containerID.prefix(12)), tone: .neutral, isMonospaced: true)
                     if let container {
-                        badgePill(container.state, tint: container.state.lowercased() == "running" ? .green : .secondary)
+                        M3Badge(
+                            text: container.state,
+                            tone: container.state.lowercased() == "running" ? .success : .neutral
+                        )
                         ForEach(Array(container.publishedPorts.prefix(4)), id: \.self) { port in
-                            badgePill(":\(port)", tint: .cyan)
+                            M3Badge(text: ":\(port)", tone: .tertiary, isMonospaced: true)
                         }
                     }
 
@@ -1172,8 +1140,8 @@ struct ProcessConsoleWindowView: View {
 
                 if let cwd = container?.workingDirectory, !cwd.isEmpty {
                     Text("cwd: \(cwd)")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .font(M3Typography.monoCaption)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -1184,78 +1152,54 @@ struct ProcessConsoleWindowView: View {
     private var activeSourceBadges: some View {
         HStack(spacing: 4) {
             ForEach(store.logSession.activeSources, id: \.self) { source in
-                badgePill(source.displayName, tint: sourceTint(source))
+                M3Badge(text: source.displayName, tone: sourceTone(source))
             }
             if let inspection = store.logSession.streamInspection {
-                badgePill("FD1: \(inspection.stdout.displayDescription)", tint: .secondary)
+                M3Badge(text: "FD1: \(inspection.stdout.displayDescription)", tone: .neutral)
             }
         }
     }
 
     private func externalTTYBanner(ttyPath: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "info.circle.fill")
-                .foregroundStyle(.orange)
-            Text("Standard output (FD 1 / FD 2) is attached to external terminal \(ttyPath). Unified Logs continue streaming below.")
-                .font(.caption)
-            Spacer()
-            if store.relaunchCandidateForSelectedProcess != nil {
-                Button("Relaunch Supervised") {
-                    Task { await store.relaunchSelectedProcessSupervised() }
+        M3Banner(
+            tone: .warning,
+            systemImage: "info.circle.fill",
+            message: "Standard output (FD 1 / FD 2) is attached to external terminal \(ttyPath). Unified Logs continue streaming below.",
+            trailingAction: {
+                if store.relaunchCandidateForSelectedProcess != nil {
+                    Button("Relaunch Supervised") {
+                        Task { await store.relaunchSelectedProcessSupervised() }
+                    }
+                    .m3Button(.filled, density: .mini)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
             }
-        }
-        .padding(10)
-        .background(Color.orange.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        )
     }
 
     private var statusMessagesBanner: some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(store.logSession.statusMessages, id: \.self) { msg in
-                HStack(spacing: 6) {
+                HStack(spacing: M3Spacing.xs) {
                     Image(systemName: "exclamationmark.circle")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
                     Text(msg)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(M3Typography.bodySmall)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
                         .lineLimit(2)
                     Spacer()
                 }
             }
         }
-        .padding(8)
-        .background(Color.secondary.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .m3Card(elevation: .low, padding: M3Spacing.sm, cornerRadius: M3Shape.small)
     }
 
     private var filterToolbar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                    .font(.caption)
-                TextField("Filter log messages, subsystem, category...", text: $store.logSearchQuery)
-                    .textFieldStyle(.plain)
-                    .font(.caption)
-                if !store.logSearchQuery.isEmpty {
-                    Button {
-                        store.logSearchQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(Color.secondary.opacity(0.10))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+        HStack(spacing: M3Spacing.sm) {
+            M3SearchField(
+                placeholder: "Filter log messages, subsystem, category...",
+                text: $store.logSearchQuery
+            )
 
             Picker("Source", selection: $store.logSourceFilter) {
                 Text("All Sources").tag(LogSourceFilter.all)
@@ -1263,7 +1207,7 @@ struct ProcessConsoleWindowView: View {
                     Text(source.displayName).tag(LogSourceFilter.specific(source))
                 }
             }
-            .frame(width: 150)
+            .frame(width: 145)
 
             Picker("Severity", selection: $store.minimumLogSeverity) {
                 ForEach(LogSeverity.allCases, id: \.self) { sev in
@@ -1280,8 +1224,7 @@ struct ProcessConsoleWindowView: View {
                     systemImage: store.isLogTailPaused ? "play.fill" : "pause.fill"
                 )
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .m3Button(store.isLogTailPaused ? .filled : .tonal, density: .small)
             .help(store.isLogTailPaused ? "Resume auto-scrolling to latest entries" : "Pause auto-scrolling while inspecting earlier lines")
 
             Button {
@@ -1292,8 +1235,7 @@ struct ProcessConsoleWindowView: View {
             } label: {
                 Label("Copy", systemImage: "doc.on.doc")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .m3Button(.outlined, density: .small)
             .disabled(store.filteredConsoleLogEntries.isEmpty)
 
             Button {
@@ -1301,8 +1243,7 @@ struct ProcessConsoleWindowView: View {
             } label: {
                 Label("Clear", systemImage: "trash")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .m3Button(.outlined, density: .small)
             .disabled(store.logSession.entries.isEmpty)
         }
     }
@@ -1312,15 +1253,15 @@ struct ProcessConsoleWindowView: View {
         return ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 if entries.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: M3Spacing.xs) {
                         Text(store.logSession.entries.isEmpty
                              ? "Waiting for log entries..."
                              : "No log entries match the current filters.")
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .font(M3Typography.monoBody)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
+                    .padding(M3Spacing.lg)
                 } else {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(entries) { entry in
@@ -1329,10 +1270,10 @@ struct ProcessConsoleWindowView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
+                    .padding(M3Spacing.md)
                 }
             }
-            .background(Color(nsColor: .textBackgroundColor))
+            .background(M3Color.surfaceContainerLowest)
             .onChange(of: entries.last?.sequence) { _, lastSequence in
                 guard !store.isLogTailPaused, let lastSequence else { return }
                 proxy.scrollTo(lastSequence, anchor: .bottom)
@@ -1341,37 +1282,38 @@ struct ProcessConsoleWindowView: View {
     }
 
     private func logRow(_ entry: LogEntry) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        let sourceStyle = sourceTone(entry.source)
+        return HStack(alignment: .firstTextBaseline, spacing: M3Spacing.sm) {
             Text(Self.timestampFormatter.string(from: entry.timestamp))
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.secondary)
+                .font(M3Typography.monoCaption)
+                .foregroundStyle(M3Color.onSurfaceVariant)
                 .fixedSize(horizontal: true, vertical: false)
 
             Text(entry.source.shortBadgeLabel)
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .padding(.horizontal, 5)
+                .font(M3Typography.monoBadge)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 1)
-                .background(sourceTint(entry.source).opacity(0.14))
-                .foregroundStyle(sourceTint(entry.source))
-                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .background(sourceStyle.container)
+                .foregroundStyle(sourceStyle.onContainer)
+                .clipShape(RoundedRectangle(cornerRadius: M3Shape.extraSmall))
                 .fixedSize(horizontal: true, vertical: false)
 
             Text(entry.severity.displayName)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .font(M3Typography.monoBadge.weight(.semibold))
                 .frame(width: 48, alignment: .leading)
                 .foregroundStyle(severityColor(entry.severity))
 
             if let subsystem = entry.subsystem {
                 let meta = entry.category.map { "\(subsystem):\($0)" } ?? subsystem
                 Text("[\(meta)]")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .font(M3Typography.monoCaption)
+                    .foregroundStyle(M3Color.onSurfaceVariant)
                     .fixedSize(horizontal: true, vertical: false)
             }
 
             Text(entry.message.isEmpty ? " " : entry.message)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(entry.severity >= .error ? severityColor(entry.severity) : .primary)
+                .font(M3Typography.monoBody)
+                .foregroundStyle(entry.severity >= .error ? severityColor(entry.severity) : M3Color.onSurface)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1381,32 +1323,22 @@ struct ProcessConsoleWindowView: View {
 
     // MARK: - Styling Helpers
 
-    private func badgePill(_ text: String, tint: Color) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .medium))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(tint.opacity(0.14))
-            .foregroundStyle(tint)
-            .clipShape(Capsule())
-    }
-
-    private func sourceTint(_ source: LogSourceKind) -> Color {
+    private func sourceTone(_ source: LogSourceKind) -> M3Tone {
         switch source {
-        case .unifiedLog: return .purple
-        case .file: return .blue
-        case .supervised: return .green
-        case .docker: return .cyan
+        case .unifiedLog: return .unifiedLog
+        case .file: return .primary
+        case .supervised: return .success
+        case .docker: return .tertiary
         }
     }
 
     private func severityColor(_ severity: LogSeverity) -> Color {
         switch severity {
-        case .debug: return .secondary
-        case .info: return .blue
-        case .default: return .primary
-        case .error: return .orange
-        case .fault: return .red
+        case .debug: return M3Color.onSurfaceVariant
+        case .info: return M3Color.primary
+        case .default: return M3Color.onSurface
+        case .error: return M3Color.warning
+        case .fault: return M3Color.error
         }
     }
 

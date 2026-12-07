@@ -15,11 +15,16 @@ struct MenuBarPopoverView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: M3Spacing.sm) {
             headerBar
 
             if let errorMessage = store.lastErrorMessage {
-                errorBanner(errorMessage)
+                M3Banner(
+                    tone: .warning,
+                    systemImage: "exclamationmark.triangle.fill",
+                    message: errorMessage,
+                    onDismiss: { store.lastErrorMessage = nil }
+                )
             }
 
             if let logID = store.activeLogProcessID {
@@ -27,16 +32,21 @@ struct MenuBarPopoverView: View {
                     store.activeLogProcessID = nil
                 }
             } else {
-                searchField
+                M3SearchField(
+                    placeholder: "Filter port, folder, path, branch, or process...",
+                    text: $store.searchQuery
+                )
                 filterBar
                 runtimeContent
             }
 
-            Divider()
+            M3Divider()
             footerBar
         }
-        .padding(12)
-        .frame(width: 440)
+        .padding(M3Spacing.md)
+        .frame(width: 448)
+        .background(M3Color.surface)
+        .foregroundStyle(M3Color.onSurface)
         .onAppear {
             ensureWindowOpener()
             store.setPopoverOpen(true)
@@ -55,22 +65,36 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // MARK: - Header & Search
+    // MARK: - Header & Filters
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "server.rack")
-                .foregroundStyle(.tint)
+        HStack(spacing: M3Spacing.sm) {
+            ZStack {
+                RoundedRectangle(cornerRadius: M3Shape.small)
+                    .fill(M3Color.primaryContainer)
+                    .frame(width: 28, height: 28)
+                Image(systemName: "server.rack")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(M3Color.onPrimaryContainer)
+            }
+
             Text(DevBarBuildInfo.appName)
-                .font(.headline)
+                .font(M3Typography.titleMedium)
+                .foregroundStyle(M3Color.onSurface)
 
             Spacer()
 
-            statusPill("\(store.activeDevPortCount) port\(store.activeDevPortCount == 1 ? "" : "s")", tint: .blue)
-            statusPill("\(store.runningStackCount) stack\(store.runningStackCount == 1 ? "" : "s")", tint: .green)
+            M3Badge(
+                text: "\(store.activeDevPortCount) port\(store.activeDevPortCount == 1 ? "" : "s")",
+                tone: .primary
+            )
+            M3Badge(
+                text: "\(store.runningStackCount) stack\(store.runningStackCount == 1 ? "" : "s")",
+                tone: .success
+            )
 
             if !store.isDockerDaemonOnline {
-                statusPill("Docker offline", tint: .secondary)
+                M3Badge(text: "Docker offline", tone: .neutral)
             }
 
             Button {
@@ -79,8 +103,7 @@ struct MenuBarPopoverView: View {
             } label: {
                 Label("Console", systemImage: "terminal")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
+            .m3Button(.tonal, density: .mini)
             .help("Open Process Log Console window")
 
             Button {
@@ -88,39 +111,14 @@ struct MenuBarPopoverView: View {
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
-            .buttonStyle(.borderless)
+            .m3Button(.icon, density: .mini)
             .help("Refresh now")
         }
     }
 
-    private var searchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-                .font(.caption)
-            TextField("Filter port, folder, path, branch, or process...", text: $store.searchQuery)
-                .textFieldStyle(.plain)
-                .font(.caption)
-            if !store.searchQuery.isEmpty {
-                Button {
-                    store.searchQuery = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                        .font(.caption)
-                }
-                .buttonStyle(.borderless)
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(Color.secondary.opacity(0.10))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-    }
-
     private var filterBar: some View {
-        HStack(spacing: 6) {
-            filterChip(
+        HStack(spacing: M3Spacing.xs) {
+            M3FilterChip(
                 title: "Docker",
                 systemImage: "shippingbox",
                 isActive: store.showDockerItems
@@ -129,7 +127,7 @@ struct MenuBarPopoverView: View {
             }
             .help("Show or hide Docker containers, Compose stacks, and container proxies")
 
-            filterChip(
+            M3FilterChip(
                 title: "Running only",
                 systemImage: "play.circle",
                 isActive: store.showRunningOnly
@@ -142,61 +140,11 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func filterChip(
-        title: String,
-        systemImage: String,
-        isActive: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 10))
-                Text(title)
-                    .font(.caption2.weight(.medium))
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(isActive ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.10))
-            .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        isActive ? Color.accentColor.opacity(0.45) : Color.clear,
-                        lineWidth: 1
-                    )
-            )
-            .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func errorBanner(_ message: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-            Text(message)
-                .font(.caption)
-                .lineLimit(2)
-            Spacer()
-            Button {
-                store.lastErrorMessage = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2)
-            }
-            .buttonStyle(.borderless)
-        }
-        .padding(8)
-        .background(Color.orange.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-    }
-
     // MARK: - Main Scrollable Content
 
     private var runtimeContent: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: M3Spacing.md) {
                 let projection = store.popoverProjection
                 let queryActive = !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
@@ -206,10 +154,8 @@ struct MenuBarPopoverView: View {
 
                 // 1. Saved Projects first
                 if !projection.savedProjects.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Saved Projects")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: M3Spacing.sm) {
+                        M3SectionHeader("Saved Projects", count: projection.savedProjects.count)
 
                         ForEach(projection.savedProjects) { proj in
                             savedProjectCard(proj, queryActive: queryActive)
@@ -219,50 +165,36 @@ struct MenuBarPopoverView: View {
 
                 // 2. Docker Compose stacks (shown when Docker filter is enabled)
                 if !projection.composeStacks.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Docker Compose")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: M3Spacing.xs) {
+                        M3SectionHeader("Docker Compose", count: projection.composeStacks.count)
 
-                        ForEach(projection.composeStacks) { stack in
-                            composeStackRow(stack)
+                        VStack(alignment: .leading, spacing: M3Spacing.xs) {
+                            ForEach(projection.composeStacks) { stack in
+                                composeStackRow(stack)
+                            }
                         }
+                        .m3Card(elevation: .low, padding: M3Spacing.sm)
                     }
-                    .padding(8)
-                    .background(Color.secondary.opacity(0.06))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
 
                 // 3. Unified History below Saved Projects
                 if !projection.historyItems.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text("History")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-
-                            countBadge(projection.historyItems.count)
-
-                            Spacer()
-
+                    VStack(alignment: .leading, spacing: M3Spacing.xs) {
+                        M3SectionHeader("History", count: projection.historyItems.count) {
                             if projection.historyItems.contains(where: { !$0.isRunning }) {
-                                Button("Clear Stopped History") {
+                                Button("Clear Stopped") {
                                     store.clearStoppedHistory()
                                 }
-                                .buttonStyle(.borderless)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .m3Button(.text, density: .mini)
                             }
                         }
 
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: M3Spacing.xs) {
                             ForEach(projection.historyItems) { row in
                                 historyRow(row)
                             }
                         }
-                        .padding(8)
-                        .background(Color.secondary.opacity(0.06))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .m3Card(elevation: .low, padding: M3Spacing.sm)
                     }
                 }
             }
@@ -282,20 +214,27 @@ struct MenuBarPopoverView: View {
     }
 
     private var emptyDevState: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: M3Spacing.xs) {
             let hasSearchOrRunningFilter = !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || store.showRunningOnly
+            Image(systemName: hasSearchOrRunningFilter ? "line.3.horizontal.decrease.circle" : "server.rack")
+                .font(.system(size: 22))
+                .foregroundStyle(M3Color.onSurfaceVariant.opacity(0.7))
+                .padding(.bottom, 2)
+
             Text(hasSearchOrRunningFilter ? "No matching projects or ports" : "No saved projects or active ports")
-                .font(.subheadline.weight(.medium))
+                .font(M3Typography.titleSmall)
+                .foregroundStyle(M3Color.onSurface)
+
             Text(hasSearchOrRunningFilter
                  ? "Try clearing the search query or adjusting the Docker / Running only filters."
                  : "Create a Saved Project or start a local server to see it tracked here.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(M3Typography.bodySmall)
+                .foregroundStyle(M3Color.onSurfaceVariant)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 20)
+        .m3Card(elevation: .low, padding: M3Spacing.lg)
     }
 
     // MARK: - Saved Project Card
@@ -310,15 +249,15 @@ struct MenuBarPopoverView: View {
             queryActive: queryActive
         )
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 6) {
+        return VStack(alignment: .leading, spacing: M3Spacing.sm) {
+            HStack(alignment: .center, spacing: M3Spacing.xs) {
                 Button {
                     store.toggleGroup(projection.groupID, kind: .project)
                 } label: {
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 12, height: 12)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(M3Color.onSurfaceVariant)
+                        .frame(width: 14, height: 14)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -326,20 +265,19 @@ struct MenuBarPopoverView: View {
 
                 Image(systemName: "square.stack.3d.up.fill")
                     .font(.caption)
-                    .foregroundStyle(.tint)
+                    .foregroundStyle(M3Color.primary)
 
                 Text(project.name)
-                    .font(.subheadline.weight(.semibold))
+                    .font(M3Typography.titleSmall)
+                    .foregroundStyle(M3Color.onSurface)
                     .lineLimit(1)
                     .truncationMode(.middle)
 
-                Text("\(projection.runningCount)/\(projection.totalCount)")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(projection.runningCount > 0 ? .green : .secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Color.secondary.opacity(0.14))
-                    .clipShape(Capsule())
+                M3Badge(
+                    text: "\(projection.runningCount)/\(projection.totalCount)",
+                    tone: projection.runningCount > 0 ? .success : .neutral,
+                    isMonospaced: true
+                )
 
                 Spacer(minLength: 4)
 
@@ -351,28 +289,28 @@ struct MenuBarPopoverView: View {
                         Button("Start All") {
                             Task { await store.startProject(id: project.id) }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
+                        .m3Button(.filled, density: .mini)
                     }
                     if projection.runningCount > 0 {
                         Button("Stop All") {
                             Task { await store.stopProject(id: project.id) }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .m3Button(.outlined, density: .mini)
                     }
                 }
             }
 
             if isExpanded {
-                ForEach(projection.processes) { state in
-                    savedProcessRow(state)
+                M3Divider()
+
+                VStack(alignment: .leading, spacing: M3Spacing.xs) {
+                    ForEach(projection.processes) { state in
+                        savedProcessRow(state)
+                    }
                 }
             }
         }
-        .padding(10)
-        .background(Color.secondary.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .m3Card(elevation: .standard, padding: 10)
     }
 
     private func savedProcessRow(_ state: SavedProjectProcessRuntimeState) -> some View {
@@ -382,23 +320,25 @@ struct MenuBarPopoverView: View {
         let abbreviatedDir = FolderRuntimeGroup.abbreviateHomePath(proc.workingDirectory)
         let hasLogs = state.isRunning || state.supervisedProcess != nil
 
-        return HStack(spacing: 8) {
-            Circle()
-                .fill(state.isRunning ? (state.isDocker ? Color.cyan : Color.green) : Color.secondary.opacity(0.45))
-                .frame(width: 7, height: 7)
+        return HStack(spacing: M3Spacing.sm) {
+            M3StatusDot(
+                isActive: state.isRunning,
+                activeColor: state.isDocker ? M3Color.tertiary : M3Color.success
+            )
 
             Text(displayPort)
                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(state.isRunning ? .primary : .secondary)
+                .foregroundStyle(state.isRunning ? M3Color.primary : M3Color.onSurfaceVariant)
                 .frame(width: 52, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(proc.name)
-                    .font(.caption.weight(.medium))
+                    .font(M3Typography.labelLarge)
+                    .foregroundStyle(M3Color.onSurface)
                     .lineLimit(1)
                 Text("\(proc.command) • \(abbreviatedDir)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .font(M3Typography.monoCaption)
+                    .foregroundStyle(M3Color.onSurfaceVariant)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -411,33 +351,30 @@ struct MenuBarPopoverView: View {
             } else if state.isRunning {
                 if let live = state.livePort, live.source == .hostProcess {
                     Text("\(live.formattedCPU) • \(live.formattedMemory)")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .font(M3Typography.monoCaption)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
                 }
 
                 Button("Logs") {
                     ensureWindowOpener()
                     store.openConsole(forSavedProcess: proc)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .m3Button(.tonal, density: .mini)
 
                 Button {
                     Task { await store.restartSavedProcess(proc) }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .m3Button(.icon, density: .mini)
                 .help("Restart \(proc.name)")
 
-                Button(role: .destructive) {
+                Button {
                     Task { await store.stopSavedProcess(proc) }
                 } label: {
                     Image(systemName: "stop.fill")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .m3Button(.destructiveTonal, density: .mini)
                 .help("Stop \(proc.name)")
             } else {
                 if hasLogs {
@@ -445,15 +382,13 @@ struct MenuBarPopoverView: View {
                         ensureWindowOpener()
                         store.openConsole(forSavedProcess: proc)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .m3Button(.tonal, density: .mini)
                 }
 
                 Button("Start") {
                     Task { await store.startSavedProcess(proc) }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
+                .m3Button(.filled, density: .mini)
                 .disabled(proc.command.isEmpty || proc.workingDirectory.isEmpty)
             }
         }
@@ -470,35 +405,31 @@ struct MenuBarPopoverView: View {
             return value
         }
 
-        return HStack(spacing: 8) {
-            Circle()
-                .fill(row.isRunning ? (row.isDocker ? Color.cyan : Color.green) : Color.secondary.opacity(0.45))
-                .frame(width: 7, height: 7)
+        return HStack(spacing: M3Spacing.sm) {
+            M3StatusDot(
+                isActive: row.isRunning,
+                activeColor: row.isDocker ? M3Color.tertiary : M3Color.success
+            )
 
             Text(":\(String(row.port))")
                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(row.isRunning ? .primary : .secondary)
+                .foregroundStyle(row.isRunning ? M3Color.primary : M3Color.onSurfaceVariant)
                 .frame(width: 52, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     Text(row.processName)
-                        .font(.caption.weight(.medium))
+                        .font(M3Typography.labelLarge)
+                        .foregroundStyle(M3Color.onSurface)
                         .lineLimit(1)
                     if row.isDocker {
-                        Text("Docker")
-                            .font(.system(size: 9, weight: .medium))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.cyan.opacity(0.15))
-                            .foregroundStyle(.cyan)
-                            .clipShape(Capsule())
+                        M3Badge(text: "Docker", tone: .tertiary)
                     }
                 }
                 if !subtitleParts.isEmpty {
                     Text(subtitleParts.joined(separator: " • "))
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .font(M3Typography.monoCaption)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -512,16 +443,15 @@ struct MenuBarPopoverView: View {
             } else if row.isRunning {
                 if let live = row.livePort, live.source == .hostProcess {
                     Text("\(live.formattedCPU) • \(live.formattedMemory)")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .font(M3Typography.monoCaption)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
                 }
 
                 Button("Logs") {
                     ensureWindowOpener()
                     store.openConsole(forHistoryRow: row)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .m3Button(.tonal, density: .mini)
 
                 if row.livePort?.source != .composeService {
                     Button {
@@ -529,52 +459,38 @@ struct MenuBarPopoverView: View {
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .m3Button(.icon, density: .mini)
                     .disabled(row.livePort?.isRestartable == false && (row.command ?? "").isEmpty)
                     .help("Restart process")
 
-                    Button(role: .destructive) {
+                    Button {
                         Task { await store.stopHistoryRow(row) }
                     } label: {
                         Image(systemName: "stop.fill")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .m3Button(.destructiveTonal, density: .mini)
                     .help("Stop process")
                 }
             } else {
                 Button("Run") {
                     Task { await store.runHistoryRow(row) }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
+                .m3Button(.filled, density: .mini)
                 .disabled(!row.canRelaunch)
             }
 
             if row.historyItem != nil && !row.isRunning {
-                Button(role: .destructive) {
+                Button {
                     store.removeHistoryItem(id: row.id)
                 } label: {
                     Image(systemName: "trash")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.borderless)
+                .m3Button(.icon, density: .mini)
                 .help("Remove from history")
             }
         }
         .padding(.vertical, 2)
-    }
-
-    private func countBadge(_ count: Int) -> some View {
-        Text("\(count)")
-            .font(.system(size: 10, weight: .medium, design: .monospaced))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(Color.secondary.opacity(0.14))
-            .clipShape(Capsule())
     }
 
     // MARK: - Compose Stack Row
@@ -584,19 +500,20 @@ struct MenuBarPopoverView: View {
         let manifestLabel = stack.manifestPath
             .map { URL(fileURLWithPath: $0).lastPathComponent } ?? "compose.yaml"
 
-        return HStack(spacing: 8) {
-            Image(systemName: "shippingbox")
+        return HStack(spacing: M3Spacing.sm) {
+            Image(systemName: "shippingbox.fill")
                 .font(.caption)
                 .foregroundStyle(stackStatusColor(stack.status))
                 .frame(width: 14)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text("\(stack.projectName) (\(manifestLabel))")
-                    .font(.caption.weight(.medium))
+                    .font(M3Typography.labelLarge)
+                    .foregroundStyle(M3Color.onSurface)
                     .lineLimit(1)
                 Text(stackStatusLabel(stack.status))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                    .font(M3Typography.labelSmall)
+                    .foregroundStyle(M3Color.onSurfaceVariant)
             }
 
             Spacer()
@@ -607,23 +524,24 @@ struct MenuBarPopoverView: View {
                         ensureWindowOpener()
                         store.openConsole(for: stack, service: onlyService)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .m3Button(.tonal, density: .mini)
                     .help("Inspect \(onlyService.serviceName) logs in Process Log Console")
                 } else {
-                    Menu("Logs") {
+                    Menu {
                         ForEach(stack.services) { svc in
                             Button("\(svc.serviceName) (\(svc.state))") {
                                 ensureWindowOpener()
                                 store.openConsole(for: stack, service: svc)
                             }
                         }
+                    } label: {
+                        M3MenuPillLabel(title: "Logs", variant: .tonal, density: .mini)
                     } primaryAction: {
                         ensureWindowOpener()
                         store.openConsole(for: stack, service: stack.services.first)
                     }
-                    .menuStyle(.button)
-                    .controlSize(.mini)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
                     .help("Inspect container service logs in Process Log Console")
                 }
             }
@@ -637,30 +555,25 @@ struct MenuBarPopoverView: View {
                     Button("Start") {
                         Task { await store.performComposeAction(.start, on: stack) }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
+                    .m3Button(.filled, density: .mini)
 
                 case .running, .partial:
                     Button("Restart") {
                         Task { await store.performComposeAction(.restart, on: stack) }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .m3Button(.outlined, density: .mini)
 
                     Button("Stop") {
                         Task { await store.performComposeAction(.stop, on: stack) }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .m3Button(.destructiveTonal, density: .mini)
 
                 case .transitioning:
                     ProgressView()
                         .controlSize(.small)
 
                 case .daemonOffline:
-                    Text("Daemon offline")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    M3Badge(text: "Daemon offline", tone: .neutral)
                 }
             }
         }
@@ -677,31 +590,18 @@ struct MenuBarPopoverView: View {
             } label: {
                 Label("Settings...", systemImage: "gearshape")
             }
-            .buttonStyle(.borderless)
-            .font(.caption)
+            .m3Button(.text, density: .mini)
 
             Spacer()
 
             Button("Quit") {
                 NSApplication.shared.terminate(nil)
             }
-            .buttonStyle(.borderless)
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .m3Button(.text, density: .mini)
         }
     }
 
     // MARK: - Helpers
-
-    private func statusPill(_ text: String, tint: Color) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .medium))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(tint.opacity(0.14))
-            .foregroundStyle(tint)
-            .clipShape(Capsule())
-    }
 
     private func stackStatusLabel(_ status: ComposeStack.Status) -> String {
         switch status {
@@ -715,11 +615,11 @@ struct MenuBarPopoverView: View {
 
     private func stackStatusColor(_ status: ComposeStack.Status) -> Color {
         switch status {
-        case .running: return .green
-        case .partial: return .orange
-        case .stopped: return .secondary
-        case .transitioning: return .blue
-        case .daemonOffline: return .secondary
+        case .running: return M3Color.success
+        case .partial: return M3Color.warning
+        case .stopped: return M3Color.onSurfaceVariant
+        case .transitioning: return M3Color.primary
+        case .daemonOffline: return M3Color.onSurfaceVariant
         }
     }
 }

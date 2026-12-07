@@ -35,11 +35,13 @@ struct DevBarApp: App {
     var body: some Scene {
         Window("DevBar Console", id: "console") {
             ProcessConsoleWindowView(store: appDelegate.store)
+                .tint(M3Color.primary)
         }
         .defaultSize(width: 1120, height: 720)
 
         MenuBarExtra {
             MenuBarPopoverView(store: appDelegate.store)
+                .tint(M3Color.primary)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "network")
@@ -53,6 +55,7 @@ struct DevBarApp: App {
 
         Settings {
             SettingsView(store: appDelegate.store)
+                .tint(M3Color.primary)
         }
     }
 }

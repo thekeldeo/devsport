@@ -7,35 +7,48 @@ struct SavedProjectEditorView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: M3Spacing.md) {
             let isEditing = store.activeSavedProjectDraft?.existingProjectID != nil
             HStack {
-                Text(isEditing ? "Edit Saved Project" : "New Saved Project")
-                    .font(.headline)
+                HStack(spacing: M3Spacing.sm) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: M3Shape.small)
+                            .fill(M3Color.primaryContainer)
+                            .frame(width: 28, height: 28)
+                        Image(systemName: "square.stack.3d.up.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(M3Color.onPrimaryContainer)
+                    }
+
+                    Text(isEditing ? "Edit Saved Project" : "New Saved Project")
+                        .font(M3Typography.titleLarge)
+                        .foregroundStyle(M3Color.onSurface)
+                }
+
                 Spacer()
+
                 Button {
                     store.activeSavedProjectDraft = nil
                     dismiss()
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "xmark")
                 }
-                .buttonStyle(.borderless)
+                .m3Button(.icon, density: .small)
+                .help("Close")
             }
 
             if store.activeSavedProjectDraft != nil {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 5) {
                     Text("Project Name")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField("e.g. My SaaS", text: projectNameBinding)
-                        .textFieldStyle(.roundedBorder)
+                        .font(M3Typography.labelMedium)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
+                    M3TextField(placeholder: "e.g. My SaaS", text: projectNameBinding)
                 }
 
                 HStack {
                     Text("Processes")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .font(M3Typography.labelMedium)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
                     Spacer()
                     Button {
                         let nextIndex = (store.activeSavedProjectDraft?.processes.count ?? 0) + 1
@@ -45,8 +58,7 @@ struct SavedProjectEditorView: View {
                     } label: {
                         Label("Add Process", systemImage: "plus")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .m3Button(.tonal, density: .mini)
                 }
 
                 ScrollView {
@@ -60,10 +72,14 @@ struct SavedProjectEditorView: View {
                 .frame(maxHeight: 280)
 
                 if let validationError = store.activeSavedProjectDraft?.validationError {
-                    Text(validationError)
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                    M3Banner(
+                        tone: .error,
+                        systemImage: "exclamationmark.octagon.fill",
+                        message: validationError
+                    )
                 }
+
+                M3Divider()
 
                 HStack {
                     Spacer()
@@ -71,18 +87,21 @@ struct SavedProjectEditorView: View {
                         store.activeSavedProjectDraft = nil
                         dismiss()
                     }
+                    .m3Button(.text, density: .regular)
                     .keyboardShortcut(.cancelAction)
 
                     Button("Save") {
                         saveProject()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .m3Button(.filled, density: .regular)
                     .keyboardShortcut(.defaultAction)
                 }
             }
         }
-        .padding(16)
-        .frame(width: 420)
+        .padding(M3Spacing.lg)
+        .frame(width: 440)
+        .background(M3Color.surface)
+        .foregroundStyle(M3Color.onSurface)
     }
 
     private var projectNameBinding: Binding<String> {
@@ -134,36 +153,28 @@ struct SavedProjectEditorView: View {
             }
         )
 
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                TextField("Name (e.g. web)", text: nameBinding)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
+        return VStack(alignment: .leading, spacing: M3Spacing.sm) {
+            HStack(spacing: M3Spacing.xs) {
+                M3TextField(placeholder: "Name (e.g. web)", text: nameBinding)
 
-                TextField("Port (opt)", text: portBinding)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11, design: .monospaced))
-                    .frame(width: 82)
+                M3TextField(placeholder: "Port (opt)", text: portBinding, isMonospaced: true)
+                    .frame(width: 88)
 
-                Button(role: .destructive) {
+                Button {
                     guard store.activeSavedProjectDraft?.processes.indices.contains(index) == true else { return }
                     store.activeSavedProjectDraft?.processes.remove(at: index)
                 } label: {
                     Image(systemName: "trash")
                 }
-                .buttonStyle(.borderless)
+                .m3Button(.icon, density: .mini)
                 .disabled(totalCount <= 1)
                 .help("Remove process")
             }
 
-            TextField("Command (e.g. pnpm dev)", text: commandBinding)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 11, design: .monospaced))
+            M3TextField(placeholder: "Command (e.g. pnpm dev)", text: commandBinding, isMonospaced: true)
 
-            HStack(spacing: 6) {
-                TextField("Working directory (e.g. ~/code/web)", text: dirBinding)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11, design: .monospaced))
+            HStack(spacing: M3Spacing.xs) {
+                M3TextField(placeholder: "Working directory (e.g. ~/code/web)", text: dirBinding, isMonospaced: true)
 
                 Button("Browse...") {
                     chooseDirectory { path in
@@ -171,13 +182,10 @@ struct SavedProjectEditorView: View {
                         store.activeSavedProjectDraft?.processes[index].workingDirectory = path
                     }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .m3Button(.tonal, density: .mini)
             }
         }
-        .padding(8)
-        .background(Color.secondary.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .m3Card(elevation: .low, padding: 10)
     }
 
     private func saveProject() {
