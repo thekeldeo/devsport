@@ -90,21 +90,25 @@ struct ProcessConsoleWindowView: View {
             }
 
             List(selection: $store.selectedConsoleTarget) {
-                let containers = store.filteredConsoleContainers
-                if !containers.isEmpty {
-                    Section("Containers (\(containers.count))") {
-                        ForEach(containers) { container in
-                            containerSidebarRow(container)
-                                .tag(container.target)
-                        }
-                    }
+                let layout = store.consoleRuntimeLayout
+                let queryActive = !store.consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+                ForEach(layout.projects) { group in
+                    sidebarGroupSection(group, queryActive: queryActive)
                 }
 
-                let processes = store.filteredConsoleProcesses
-                Section("Processes (\(processes.count))") {
-                    ForEach(processes) { proc in
-                        processSidebarRow(proc)
-                            .tag(ConsoleTarget.hostProcess(pid: proc.pid))
+                if !layout.other.isEmpty {
+                    Section {
+                        EmptyView()
+                    } header: {
+                        Text("Other")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .textCase(.uppercase)
+                    }
+
+                    ForEach(layout.other) { group in
+                        sidebarGroupSection(group, queryActive: queryActive)
                     }
                 }
             }
@@ -112,6 +116,90 @@ struct ProcessConsoleWindowView: View {
         }
         .padding(.top, 8)
         .padding(.horizontal, 8)
+    }
+
+    private func sidebarGroupSection(_ group: RuntimeGroup, queryActive: Bool) -> some View {
+        let itemCount = group.consoleItemCount
+        let isExpanded = store.effectiveExpansion(
+            for: group.id,
+            kind: group.kind,
+            hasMatches: itemCount > 0,
+            queryActive: queryActive
+        )
+
+        return Section {
+            if isExpanded {
+                ForEach(group.containers) { container in
+                    containerSidebarRow(container)
+                        .tag(container.target)
+                }
+
+                ForEach(group.processes) { proc in
+                    processSidebarRow(proc)
+                        .tag(ConsoleTarget.hostProcess(pid: proc.pid))
+                }
+            }
+        } header: {
+            sidebarSectionHeader(group, itemCount: itemCount, isExpanded: isExpanded)
+        }
+    }
+
+    private func sidebarSectionHeader(
+        _ group: RuntimeGroup,
+        itemCount: Int,
+        isExpanded: Bool
+    ) -> some View {
+        Button {
+            store.toggleGroup(group.id, kind: group.kind)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 10)
+
+                Image(systemName: sidebarGroupIconName(for: group.kind))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                Text(group.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if let branch = group.folder?.worktree?.branch {
+                    Text(branch)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Text("\(itemCount)")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.14))
+                    .clipShape(Capsule())
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(isExpanded ? "Collapse \(group.title)" : "Expand \(group.title)")
+    }
+
+    private func sidebarGroupIconName(for kind: RuntimeGroupKind) -> String {
+        switch kind {
+        case .project:
+            return "folder.fill"
+        case .app:
+            return "app.fill"
+        case .compose:
+            return "shippingbox.fill"
+        }
     }
 
     private func containerSidebarRow(_ item: ConsoleSidebarContainerItem) -> some View {

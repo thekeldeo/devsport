@@ -323,6 +323,17 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var workspaceRestartCommands: [String: String]
     public var launchAtLogin: Bool
     public var showSystemNoisePorts: Bool
+    public var groupExpansionOverrides: [String: Bool]
+
+    enum CodingKeys: String, CodingKey {
+        case watchedWorkspaceRoots
+        case preferredIDEBundleID
+        case preferredTerminalBundleID
+        case workspaceRestartCommands
+        case launchAtLogin
+        case showSystemNoisePorts
+        case groupExpansionOverrides
+    }
 
     public init(
         watchedWorkspaceRoots: [String] = [],
@@ -330,7 +341,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         preferredTerminalBundleID: String? = nil,
         workspaceRestartCommands: [String: String] = [:],
         launchAtLogin: Bool = false,
-        showSystemNoisePorts: Bool = false
+        showSystemNoisePorts: Bool = false,
+        groupExpansionOverrides: [String: Bool] = [:]
     ) {
         self.watchedWorkspaceRoots = Self.normalizeUniquePaths(watchedWorkspaceRoots)
         self.preferredIDEBundleID = preferredIDEBundleID
@@ -345,6 +357,27 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.workspaceRestartCommands = normalizedOverrides
         self.launchAtLogin = launchAtLogin
         self.showSystemNoisePorts = showSystemNoisePorts
+        self.groupExpansionOverrides = groupExpansionOverrides
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let watchedWorkspaceRoots = try container.decodeIfPresent([String].self, forKey: .watchedWorkspaceRoots) ?? []
+        let preferredIDEBundleID = try container.decodeIfPresent(String.self, forKey: .preferredIDEBundleID)
+        let preferredTerminalBundleID = try container.decodeIfPresent(String.self, forKey: .preferredTerminalBundleID)
+        let workspaceRestartCommands = try container.decodeIfPresent([String: String].self, forKey: .workspaceRestartCommands) ?? [:]
+        let launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        let showSystemNoisePorts = try container.decodeIfPresent(Bool.self, forKey: .showSystemNoisePorts) ?? false
+        let groupExpansionOverrides = try container.decodeIfPresent([String: Bool].self, forKey: .groupExpansionOverrides) ?? [:]
+        self.init(
+            watchedWorkspaceRoots: watchedWorkspaceRoots,
+            preferredIDEBundleID: preferredIDEBundleID,
+            preferredTerminalBundleID: preferredTerminalBundleID,
+            workspaceRestartCommands: workspaceRestartCommands,
+            launchAtLogin: launchAtLogin,
+            showSystemNoisePorts: showSystemNoisePorts,
+            groupExpansionOverrides: groupExpansionOverrides
+        )
     }
 
     public mutating func addWorkspaceRoot(_ path: String) {

@@ -242,6 +242,16 @@ private struct InMemoryGroupingPreferencesStore: PreferencesPersisting {
     // 4. Background services exclude / and system-daemon directories (and exclude systemNoise)
     #expect(store.backgroundServicePorts.map(\.port) == [5433, 6379, 8080])
     #expect(store.systemNoisePorts.map(\.port) == [5000])
+
+    // 5. Unified runtimeLayout matches project groups and groups background + systemNoise ports by app under Other
+    let layout = store.runtimeLayout
+    #expect(layout.projects.map(\.title) == ["demo-api", "local-infra", "my-saas"])
+    let layoutMySaas = try #require(layout.projects.first { $0.id == .project(folderPath: canonicalGitRepo) })
+    #expect(layoutMySaas.ports.map(\.port) == [3000, 5432])
+    #expect(layoutMySaas.composeStacks.map(\.projectName) == ["my-saas"])
+
+    #expect(layout.other.map(\.title) == ["caddy", "ControlCenter", "postgres", "redis-server"])
+    #expect(layout.other.flatMap(\.ports).map(\.port).sorted() == [5000, 5433, 6379, 8080])
 }
 
 @Test func folderRuntimeGroupAbbreviatesHomeDirectoryAndFiltersSystemDaemonPaths() {

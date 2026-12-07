@@ -113,3 +113,53 @@ private struct FakeToolLauncher: ExternalToolLaunching {
     #expect(reloaded.preferredTerminalBundleID == "com.apple.Terminal")
     #expect(!reloaded.launchAtLogin)
 }
+
+@Test func appPreferencesDecodesLegacyJSONWithoutGroupExpansionOverrides() throws {
+    let legacyJSON = """
+    {
+      "watchedWorkspaceRoots": ["/tmp/code"],
+      "preferredIDEBundleID": "dev.zed.Zed",
+      "preferredTerminalBundleID": "com.mitchellh.ghostty",
+      "workspaceRestartCommands": {
+        "/tmp/code/api": "pnpm dev"
+      },
+      "launchAtLogin": true,
+      "showSystemNoisePorts": true
+    }
+    """
+    let data = try #require(legacyJSON.data(using: .utf8))
+    let decoded = try JSONDecoder().decode(AppPreferences.self, from: data)
+
+    #expect(decoded.watchedWorkspaceRoots == [WorktreeEntry.normalizePath("/tmp/code")])
+    #expect(decoded.preferredIDEBundleID == "dev.zed.Zed")
+    #expect(decoded.preferredTerminalBundleID == "com.mitchellh.ghostty")
+    #expect(decoded.restartCommand(forWorkspace: "/tmp/code/api") == "pnpm dev")
+    #expect(decoded.launchAtLogin == true)
+    #expect(decoded.showSystemNoisePorts == true)
+    #expect(decoded.groupExpansionOverrides == [:])
+}
+
+@Test func preferencesStoreRoundTripsGroupExpansionOverridesViaJSONFile() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-prefs-overrides-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let jsonURL = tempDir.appendingPathComponent("prefs.json")
+    let store = PreferencesStore(jsonFileURL: jsonURL)
+    let overrides: [String: Bool] = [
+        "project:/Users/dev/code/my-saas": false,
+        "app:/Applications/Google Chrome.app": true,
+        "app:name:redis-server": true,
+        "compose:infra": true
+    ]
+    let prefs = AppPreferences(
+        watchedWorkspaceRoots: ["/tmp/code"],
+        groupExpansionOverrides: overrides
+    )
+
+    try store.save(prefs)
+    let reloaded = store.load()
+    #expect(reloaded.groupExpansionOverrides == overrides)
+    #expect(reloaded == prefs)
+}

@@ -225,9 +225,24 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     // 5. Search by PID, name, port, and container service
     store.consoleSearchQuery = "4821"
     #expect(store.filteredConsoleProcesses.map(\.pid) == [4821])
+    #expect(store.consoleRuntimeLayout.projects.map(\.title) == ["web"])
+    #expect(store.consoleRuntimeLayout.projects.first?.processes.map(\.pid) == [4821])
+    #expect(store.consoleRuntimeLayout.other.isEmpty)
+
     store.consoleSearchQuery = "postgres"
     #expect(store.filteredConsoleProcesses.isEmpty)
     #expect(store.filteredConsoleContainers.map(\.containerID) == ["pg-1"])
+    #expect(store.consoleRuntimeLayout.projects.map(\.title) == ["web"])
+    #expect(store.consoleRuntimeLayout.projects.first?.containers.map(\.containerID) == ["pg-1"])
+    #expect(store.consoleRuntimeLayout.other.isEmpty)
+
+    // 6. Console layout applies scope before grouping and sort order within groups
+    store.consoleSearchQuery = ""
+    store.consoleScope = .user
+    store.consoleSortOrder = .pid
+    let userLayout = store.consoleRuntimeLayout
+    #expect(userLayout.projects.map(\.title) == ["web"])
+    #expect(userLayout.other.map(\.title) == ["Finder"])
 }
 
 @MainActor
@@ -403,4 +418,71 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     #expect(store.logSession.attachedTTYPath == nil)
 
     await supervisor.stopAll(gracePeriod: 0.2)
+}
+
+@MainActor
+@Test func runtimeStoreOpenConsoleAndSelectTargetExpandContainingGroup() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-deeplink-\(UUID().uuidString)", isDirectory: true)
+    let projectDir = tempBase.appendingPathComponent("my-saas", isDirectory: true)
+    try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let canonicalProject = CanonicalPath.resolve(projectDir.path)
+    let probe = SpyConsolePortProbe()
+    let nodeProc = RawProcessInfo(
+        pid: 4821,
+        ppid: 1,
+        pgid: 4821,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: canonicalProject,
+        commandLine: "pnpm dev"
+    )
+    let chromeProc = RawProcessInfo(
+        pid: 9200,
+        ppid: 1,
+        pgid: 9200,
+        uid: 501,
+        name: "Google Chrome",
+        executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        workingDirectory: "/"
+    )
+    probe.listenerSamples = [
+        RawPortSample(port: 3000, process: nodeProc, cpuPercent: 5.0)
+    ]
+    probe.allProcessSamples = [
+        RawProcessSample(process: nodeProc, cpuPercent: 5.0),
+        RawProcessSample(process: chromeProc, cpuPercent: 2.0)
+    ]
+
+    let store = RuntimeStore(
+        preferencesStore: InMemoryConsolePrefsStore(),
+        portProbe: probe,
+        currentUIDProvider: { 501 }
+    )
+    await store.refreshNow()
+
+    let projectGroupID = RuntimeGroupID.project(folderPath: canonicalProject)
+    let chromeGroupID = RuntimeGroupID(rawValue: "app:/Applications/Google Chrome.app")
+
+    // Collapse the project group explicitly; Chrome starts collapsed by default
+    store.setGroupExpanded(projectGroupID, false)
+    #expect(store.isGroupExpanded(projectGroupID, kind: .project) == false)
+    #expect(store.isGroupExpanded(chromeGroupID, kind: .app) == false)
+
+    // Deep-link from menu bar via openConsole(for: port) while console window wasn't open yet
+    let port3000 = try #require(store.hostPorts.first { $0.port == 3000 })
+    store.openConsole(for: port3000)
+
+    #expect(store.isGroupExpanded(projectGroupID, kind: .project) == true)
+    #expect(store.selectedConsoleTarget == .hostProcess(pid: 4821))
+
+    // Also verify selectConsoleTarget expands a collapsed Other app group
+    store.setConsoleWindowOpen(true)
+    await store.refreshNow()
+    store.selectConsoleTarget(.hostProcess(pid: 9200))
+    #expect(store.isGroupExpanded(chromeGroupID, kind: .app) == true)
+    #expect(store.selectedConsoleTarget == .hostProcess(pid: 9200))
 }

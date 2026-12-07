@@ -114,10 +114,8 @@ struct SettingsView: View {
                 }
             }
 
-            Section("Startup & Visibility") {
+            Section("Startup") {
                 Toggle("Launch DevBar at login", isOn: launchAtLoginBinding)
-
-                Toggle("Show macOS / desktop system noise ports in menu bar", isOn: showNoiseBinding)
             }
         }
         .formStyle(.grouped)
@@ -207,15 +205,6 @@ struct SettingsView: View {
             get: { store.preferences.launchAtLogin },
             set: { enabled in
                 store.setLaunchAtLogin(enabled)
-            }
-        )
-    }
-
-    private var showNoiseBinding: Binding<Bool> {
-        Binding(
-            get: { store.preferences.showSystemNoisePorts },
-            set: { show in
-                store.updatePreferences { $0.showSystemNoisePorts = show }
             }
         )
     }

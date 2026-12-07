@@ -636,6 +636,126 @@ public final class RuntimeStore {
         buildFolderGrouping().backgroundPorts
     }
 
+    public var runtimeLayout: (projects: [RuntimeGroup], other: [RuntimeGroup]) {
+        buildRuntimeLayout(
+            processes: sortConsoleProcesses(allProcesses),
+            containers: allConsoleContainers,
+            includePorts: true
+        )
+    }
+
+    public var menuBarRuntimeLayout: (projects: [RuntimeGroup], other: [RuntimeGroup]) {
+        let base = runtimeLayout
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let projects: [RuntimeGroup] = base.projects.compactMap { group in
+            var filtered = group
+            if !trimmed.isEmpty {
+                let headerMatches = group.title.lowercased().contains(trimmed)
+                    || (group.folder?.folderPath.lowercased().contains(trimmed) ?? false)
+                    || (group.folder?.displayPath.lowercased().contains(trimmed) ?? false)
+                    || (group.folder?.repo?.name.lowercased().contains(trimmed) ?? false)
+                    || (group.folder?.worktree?.branch.lowercased().contains(trimmed) ?? false)
+                if !headerMatches {
+                    filtered.ports = group.ports.filter { Self.port($0, matchesQuery: trimmed) }
+                    filtered.composeStacks = group.composeStacks.filter {
+                        $0.projectName.lowercased().contains(trimmed)
+                    }
+                }
+            }
+            guard !filtered.ports.isEmpty || !filtered.composeStacks.isEmpty else {
+                return nil
+            }
+            return filtered
+        }
+
+        let other: [RuntimeGroup] = base.other.compactMap { group in
+            var filtered = group
+            if !trimmed.isEmpty {
+                let headerMatches = group.title.lowercased().contains(trimmed)
+                if !headerMatches {
+                    filtered.ports = group.ports.filter { Self.port($0, matchesQuery: trimmed) }
+                }
+            }
+            guard !filtered.ports.isEmpty else {
+                return nil
+            }
+            return filtered
+        }
+
+        return (projects: projects, other: other)
+    }
+
+    public var consoleRuntimeLayout: (projects: [RuntimeGroup], other: [RuntimeGroup]) {
+        let scoped = sortConsoleProcesses(scopedConsoleProcesses())
+        let base = buildRuntimeLayout(
+            processes: scoped,
+            containers: allConsoleContainers,
+            includePorts: false
+        )
+        let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        func filterGroup(_ group: RuntimeGroup) -> RuntimeGroup? {
+            var filtered = group
+            if !trimmed.isEmpty {
+                filtered.processes = group.processes.filter { Self.process($0, matchesQuery: trimmed) }
+                filtered.containers = group.containers.filter { Self.container($0, matchesQuery: trimmed) }
+            }
+            guard !filtered.processes.isEmpty || !filtered.containers.isEmpty else {
+                return nil
+            }
+            return filtered
+        }
+
+        return (
+            projects: base.projects.compactMap(filterGroup),
+            other: base.other.compactMap(filterGroup)
+        )
+    }
+
+    // MARK: - Group Expansion State
+
+    public nonisolated static func defaultExpansion(for kind: RuntimeGroupKind) -> Bool {
+        switch kind {
+        case .project:
+            return true
+        case .app, .compose:
+            return false
+        }
+    }
+
+    public func isGroupExpanded(_ id: RuntimeGroupID, kind: RuntimeGroupKind) -> Bool {
+        preferences.groupExpansionOverrides[id.rawValue] ?? Self.defaultExpansion(for: kind)
+    }
+
+    public func setGroupExpanded(_ id: RuntimeGroupID, _ expanded: Bool) {
+        let defaultState = Self.defaultExpansion(for: id.inferredKind)
+        updatePreferences { prefs in
+            if expanded == defaultState {
+                prefs.groupExpansionOverrides.removeValue(forKey: id.rawValue)
+            } else {
+                prefs.groupExpansionOverrides[id.rawValue] = expanded
+            }
+        }
+    }
+
+    public func toggleGroup(_ id: RuntimeGroupID, kind: RuntimeGroupKind) {
+        let current = isGroupExpanded(id, kind: kind)
+        setGroupExpanded(id, !current)
+    }
+
+    public func effectiveExpansion(
+        for id: RuntimeGroupID,
+        kind: RuntimeGroupKind,
+        hasMatches: Bool,
+        queryActive: Bool
+    ) -> Bool {
+        if queryActive && hasMatches {
+            return true
+        }
+        return isGroupExpanded(id, kind: kind)
+    }
+
     public var unattachedDevPorts: [ListeningPort] {
         allCombinedPorts.filter { $0.tier == .unattachedDev }
     }
@@ -775,6 +895,137 @@ public final class RuntimeStore {
         return (groups, backgroundPorts)
     }
 
+    private func buildRuntimeLayout(
+        processes: [SystemProcess],
+        containers: [ConsoleSidebarContainerItem],
+        includePorts: Bool
+    ) -> (projects: [RuntimeGroup], other: [RuntimeGroup]) {
+        let grouping = buildFolderGrouping()
+        var projectGroups: [RuntimeGroup] = grouping.groups.map { folder in
+            RuntimeGroup(
+                id: .project(folderPath: folder.folderPath),
+                kind: .project,
+                title: folder.folderName,
+                subtitle: folder.displayPath,
+                folder: folder,
+                ports: includePorts ? folder.ports : [],
+                composeStacks: includePorts ? folder.composeStacks : []
+            )
+        }
+
+        let projectPathsByLengthDesc: [(index: Int, path: String)] = projectGroups
+            .enumerated()
+            .compactMap { idx, group in
+                guard let path = group.folder?.folderPath else { return nil }
+                return (idx, path)
+            }
+            .sorted { $0.path.count > $1.path.count }
+
+        var projectIndexByPortPID: [Int32: Int] = [:]
+        for (idx, folder) in grouping.groups.enumerated() {
+            for port in folder.ports where port.source == .hostProcess && port.pid > 0 {
+                projectIndexByPortPID[port.pid] = idx
+            }
+        }
+
+        func matchProjectIndex(workingDirectory: String?, pid: Int32? = nil) -> Int? {
+            if let raw = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                let canonical = CanonicalPath.resolve(raw)
+                for (index, folderPath) in projectPathsByLengthDesc {
+                    if canonical == folderPath || canonical.hasPrefix(folderPath + "/") {
+                        return index
+                    }
+                }
+            }
+            if let pid, pid > 0, let idx = projectIndexByPortPID[pid] {
+                return idx
+            }
+            return nil
+        }
+
+        var processesByPID: [Int32: SystemProcess] = [:]
+        for proc in allProcesses {
+            processesByPID[proc.pid] = proc
+        }
+
+        var otherBuckets: [RuntimeGroupID: RuntimeGroup] = [:]
+
+        func ensureOtherBucket(
+            id: RuntimeGroupID,
+            kind: RuntimeGroupKind,
+            title: String,
+            subtitle: String? = nil
+        ) {
+            if otherBuckets[id] == nil {
+                otherBuckets[id] = RuntimeGroup(
+                    id: id,
+                    kind: kind,
+                    title: title,
+                    subtitle: subtitle
+                )
+            }
+        }
+
+        if includePorts {
+            for port in grouping.backgroundPorts + systemNoisePorts {
+                if port.source == .composeService,
+                   let projectName = port.composeProjectName,
+                   !projectName.isEmpty {
+                    let id = RuntimeGroupID.compose(projectName: projectName)
+                    ensureOtherBucket(id: id, kind: .compose, title: projectName)
+                    otherBuckets[id]?.ports.append(port)
+                } else {
+                    let proc = processesByPID[port.pid]
+                    let execPath = proc?.executablePath ?? port.executablePath
+                    let procName = proc?.name ?? port.processName
+                    let identity = AppIdentity.resolve(executablePath: execPath, processName: procName)
+                    ensureOtherBucket(
+                        id: identity.groupID,
+                        kind: .app,
+                        title: identity.displayName,
+                        subtitle: identity.bundlePath
+                    )
+                    otherBuckets[identity.groupID]?.ports.append(port)
+                }
+            }
+        }
+
+        for proc in processes {
+            if let idx = matchProjectIndex(workingDirectory: proc.workingDirectory, pid: proc.pid) {
+                projectGroups[idx].processes.append(proc)
+            } else {
+                let identity = AppIdentity.resolve(executablePath: proc.executablePath, processName: proc.name)
+                ensureOtherBucket(
+                    id: identity.groupID,
+                    kind: .app,
+                    title: identity.displayName,
+                    subtitle: identity.bundlePath
+                )
+                otherBuckets[identity.groupID]?.processes.append(proc)
+            }
+        }
+
+        for container in containers {
+            if let idx = matchProjectIndex(workingDirectory: container.workingDirectory) {
+                projectGroups[idx].containers.append(container)
+            } else {
+                let id = RuntimeGroupID.compose(projectName: container.projectName)
+                ensureOtherBucket(id: id, kind: .compose, title: container.projectName)
+                otherBuckets[id]?.containers.append(container)
+            }
+        }
+
+        let otherGroups = otherBuckets.values.sorted { lhs, rhs in
+            let titleCmp = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
+            if titleCmp != .orderedSame {
+                return titleCmp == .orderedAscending
+            }
+            return lhs.id.rawValue.localizedCaseInsensitiveCompare(rhs.id.rawValue) == .orderedAscending
+        }
+
+        return (projects: projectGroups, other: otherGroups)
+    }
+
     public var systemNoisePorts: [ListeningPort] {
         allCombinedPorts.filter { $0.tier == .systemNoise }
     }
@@ -834,12 +1085,52 @@ public final class RuntimeStore {
     }
 
     public func selectConsoleTarget(_ target: ConsoleTarget?) {
+        if let target {
+            expandGroup(containing: target)
+        }
         selectedConsoleTarget = target
     }
 
     public func openConsole(for target: ConsoleTarget) {
+        expandGroup(containing: target)
         selectedConsoleTarget = target
         onOpenConsoleWindow?()
+    }
+
+    private func expandGroup(containing target: ConsoleTarget) {
+        let layout = runtimeLayout
+        let allGroups = layout.projects + layout.other
+
+        let containingGroup: RuntimeGroup?
+        switch target {
+        case let .hostProcess(pid):
+            if let match = allGroups.first(where: { group in
+                group.processes.contains(where: { $0.pid == pid })
+                    || group.ports.contains(where: { $0.source == .hostProcess && $0.pid == pid })
+            }) {
+                containingGroup = match
+            } else if let supervised = supervisedProcesses.first(where: { $0.pid == pid }) {
+                let normWorkspace = CanonicalPath.resolve(supervised.workspacePath)
+                containingGroup = layout.projects.first(where: { group in
+                    guard let folderPath = group.folder?.folderPath else { return false }
+                    return normWorkspace == folderPath || normWorkspace.hasPrefix(folderPath + "/")
+                })
+            } else {
+                containingGroup = nil
+            }
+
+        case let .container(containerID, _, _):
+            containingGroup = allGroups.first { group in
+                group.containers.contains(where: { $0.containerID == containerID })
+                    || group.composeStacks.contains(where: { stack in
+                        stack.services.contains(where: { $0.containerID == containerID })
+                    })
+            }
+        }
+
+        if let group = containingGroup, !isGroupExpanded(group.id, kind: group.kind) {
+            setGroupExpanded(group.id, true)
+        }
     }
 
     public func openConsole(for port: ListeningPort) {
@@ -879,34 +1170,20 @@ public final class RuntimeStore {
         }
     }
 
-    public var filteredConsoleProcesses: [SystemProcess] {
+    private func scopedConsoleProcesses() -> [SystemProcess] {
         let currentUID = currentUIDProvider()
-        let scoped: [SystemProcess]
         switch consoleScope {
         case .all:
-            scoped = allProcesses
+            return allProcesses
         case .user:
-            scoped = allProcesses.filter { $0.uid == currentUID }
+            return allProcesses.filter { $0.uid == currentUID }
         case .portsAndContainers:
-            scoped = allProcesses.filter { !$0.listeningPorts.isEmpty || $0.isSupervised }
+            return allProcesses.filter { !$0.listeningPorts.isEmpty || $0.isSupervised }
         }
+    }
 
-        let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let queried: [SystemProcess]
-        if trimmed.isEmpty {
-            queried = scoped
-        } else {
-            queried = scoped.filter { proc in
-                String(proc.pid).contains(trimmed)
-                    || proc.name.lowercased().contains(trimmed)
-                    || (proc.commandLine?.lowercased().contains(trimmed) ?? false)
-                    || (proc.executablePath?.lowercased().contains(trimmed) ?? false)
-                    || (proc.workingDirectory?.lowercased().contains(trimmed) ?? false)
-                    || proc.listeningPorts.contains { String($0).contains(trimmed) }
-            }
-        }
-
-        return queried.sorted { lhs, rhs in
+    private func sortConsoleProcesses(_ processes: [SystemProcess]) -> [SystemProcess] {
+        processes.sorted { lhs, rhs in
             switch consoleSortOrder {
             case .cpu:
                 if lhs.cpuPercent != rhs.cpuPercent {
@@ -930,7 +1207,7 @@ public final class RuntimeStore {
         }
     }
 
-    public var filteredConsoleContainers: [ConsoleSidebarContainerItem] {
+    private var allConsoleContainers: [ConsoleSidebarContainerItem] {
         var items: [ConsoleSidebarContainerItem] = []
         for stack in activeComposeStacks {
             for svc in stack.services {
@@ -946,18 +1223,6 @@ public final class RuntimeStore {
                 )
             }
         }
-
-        let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !trimmed.isEmpty {
-            items = items.filter { item in
-                item.containerID.lowercased().contains(trimmed)
-                    || item.serviceName.lowercased().contains(trimmed)
-                    || item.projectName.lowercased().contains(trimmed)
-                    || item.workingDirectory.lowercased().contains(trimmed)
-                    || item.publishedPorts.contains { String($0).contains(trimmed) }
-            }
-        }
-
         return items.sorted { lhs, rhs in
             let projCmp = lhs.projectName.localizedCaseInsensitiveCompare(rhs.projectName)
             if projCmp != .orderedSame {
@@ -965,6 +1230,45 @@ public final class RuntimeStore {
             }
             return lhs.serviceName.localizedCaseInsensitiveCompare(rhs.serviceName) == .orderedAscending
         }
+    }
+
+    private nonisolated static func process(_ proc: SystemProcess, matchesQuery trimmed: String) -> Bool {
+        String(proc.pid).contains(trimmed)
+            || proc.name.lowercased().contains(trimmed)
+            || (proc.commandLine?.lowercased().contains(trimmed) ?? false)
+            || (proc.executablePath?.lowercased().contains(trimmed) ?? false)
+            || (proc.workingDirectory?.lowercased().contains(trimmed) ?? false)
+            || proc.listeningPorts.contains { String($0).contains(trimmed) }
+    }
+
+    private nonisolated static func container(_ item: ConsoleSidebarContainerItem, matchesQuery trimmed: String) -> Bool {
+        item.containerID.lowercased().contains(trimmed)
+            || item.serviceName.lowercased().contains(trimmed)
+            || item.projectName.lowercased().contains(trimmed)
+            || item.workingDirectory.lowercased().contains(trimmed)
+            || item.publishedPorts.contains { String($0).contains(trimmed) }
+    }
+
+    private nonisolated static func port(_ port: ListeningPort, matchesQuery trimmed: String) -> Bool {
+        String(port.port).contains(trimmed)
+            || port.displayPort.contains(trimmed)
+            || port.processName.lowercased().contains(trimmed)
+            || (port.rootCommand?.lowercased().contains(trimmed) ?? false)
+            || (port.composeServiceName?.lowercased().contains(trimmed) ?? false)
+    }
+
+    public var filteredConsoleProcesses: [SystemProcess] {
+        let scoped = scopedConsoleProcesses()
+        let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let queried = trimmed.isEmpty ? scoped : scoped.filter { Self.process($0, matchesQuery: trimmed) }
+        return sortConsoleProcesses(queried)
+    }
+
+    public var filteredConsoleContainers: [ConsoleSidebarContainerItem] {
+        let items = allConsoleContainers
+        let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return items }
+        return items.filter { Self.container($0, matchesQuery: trimmed) }
     }
 
     public var filteredConsoleLogEntries: [LogEntry] {
