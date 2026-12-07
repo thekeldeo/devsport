@@ -12,6 +12,7 @@ private struct ContentHeightKey: PreferenceKey {
 struct MenuBarPopoverView: View {
     @Bindable var store: RuntimeStore
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -36,10 +37,20 @@ struct MenuBarPopoverView: View {
         .padding(12)
         .frame(width: 440)
         .onAppear {
+            ensureWindowOpener()
             store.setPopoverOpen(true)
         }
         .onDisappear {
             store.setPopoverOpen(false)
+        }
+    }
+
+    private func ensureWindowOpener() {
+        if store.onOpenConsoleWindow == nil {
+            store.onOpenConsoleWindow = { [openWindow] in
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "console")
+            }
         }
     }
 
@@ -60,6 +71,16 @@ struct MenuBarPopoverView: View {
             if !store.isDockerDaemonOnline {
                 statusPill("Docker offline", tint: .secondary)
             }
+
+            Button {
+                ensureWindowOpener()
+                store.openConsoleWindow()
+            } label: {
+                Label("Console", systemImage: "terminal")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .help("Open Process Log Console window")
 
             Button {
                 Task { await store.refreshNow() }
@@ -281,7 +302,6 @@ struct MenuBarPopoverView: View {
 
     private func portRow(_ port: ListeningPort, workspacePath: String?) -> some View {
         let isBusy = store.busyPortIDs.contains(port.id)
-        let supervised = store.supervisedLog(for: port)
 
         return HStack(spacing: 8) {
             Circle()
@@ -311,13 +331,13 @@ struct MenuBarPopoverView: View {
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.secondary)
 
-                if let supervised {
-                    Button("Logs") {
-                        store.activeLogProcessID = supervised.id
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                Button("Logs") {
+                    ensureWindowOpener()
+                    store.openConsole(for: port)
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Inspect logs for PID \(port.pid) in Process Log Console")
 
                 if port.tier != .systemNoise {
                     Menu {
@@ -365,6 +385,14 @@ struct MenuBarPopoverView: View {
                 Text("container")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
+
+                Button("Logs") {
+                    ensureWindowOpener()
+                    store.openConsole(for: port)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Inspect container logs in Process Log Console")
             }
         }
         .padding(.vertical, 2)
@@ -391,6 +419,33 @@ struct MenuBarPopoverView: View {
             }
 
             Spacer()
+
+            if !stack.services.isEmpty {
+                if stack.services.count == 1, let onlyService = stack.services.first {
+                    Button("Logs") {
+                        ensureWindowOpener()
+                        store.openConsole(for: stack, service: onlyService)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help("Inspect \(onlyService.serviceName) logs in Process Log Console")
+                } else {
+                    Menu("Logs") {
+                        ForEach(stack.services) { svc in
+                            Button("\(svc.serviceName) (\(svc.state))") {
+                                ensureWindowOpener()
+                                store.openConsole(for: stack, service: svc)
+                            }
+                        }
+                    } primaryAction: {
+                        ensureWindowOpener()
+                        store.openConsole(for: stack, service: stack.services.first)
+                    }
+                    .menuStyle(.button)
+                    .controlSize(.mini)
+                    .help("Inspect container service logs in Process Log Console")
+                }
+            }
 
             if isBusy {
                 ProgressView()

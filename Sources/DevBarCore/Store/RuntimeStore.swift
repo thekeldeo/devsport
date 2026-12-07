@@ -1,5 +1,97 @@
+import Darwin
 import Foundation
 import Observation
+
+public enum ConsoleProcessScope: String, CaseIterable, Equatable, Hashable, Sendable {
+    case all
+    case user
+    case portsAndContainers
+
+    public var displayName: String {
+        switch self {
+        case .all: return "All"
+        case .user: return "User"
+        case .portsAndContainers: return "Ports & Docker"
+        }
+    }
+}
+
+public enum ConsoleSortOrder: String, CaseIterable, Equatable, Hashable, Sendable {
+    case cpu
+    case memory
+    case name
+    case pid
+
+    public var displayName: String {
+        switch self {
+        case .cpu: return "CPU"
+        case .memory: return "Memory"
+        case .name: return "Name"
+        case .pid: return "PID"
+        }
+    }
+}
+
+public enum LogSourceFilter: Equatable, Hashable, Sendable {
+    case all
+    case specific(LogSourceKind)
+
+    public var displayName: String {
+        switch self {
+        case .all: return "All Sources"
+        case let .specific(kind): return kind.displayName
+        }
+    }
+}
+
+public struct ConsoleSidebarContainerItem: Equatable, Hashable, Identifiable, Sendable {
+    public var id: String { containerID }
+    public var containerID: String
+    public var projectName: String
+    public var serviceName: String
+    public var state: String
+    public var publishedPorts: [UInt16]
+    public var workingDirectory: String
+
+    public var target: ConsoleTarget {
+        .container(containerID: containerID, projectName: projectName, serviceName: serviceName)
+    }
+
+    public init(
+        containerID: String,
+        projectName: String,
+        serviceName: String,
+        state: String,
+        publishedPorts: [UInt16] = [],
+        workingDirectory: String
+    ) {
+        self.containerID = containerID
+        self.projectName = projectName
+        self.serviceName = serviceName
+        self.state = state
+        self.publishedPorts = publishedPorts.sorted()
+        self.workingDirectory = workingDirectory
+    }
+}
+
+public struct RelaunchCandidate: Equatable, Sendable {
+    public var command: String
+    public var workingDirectory: String
+    public var port: UInt16?
+    public var matchingPort: ListeningPort?
+
+    public init(
+        command: String,
+        workingDirectory: String,
+        port: UInt16? = nil,
+        matchingPort: ListeningPort? = nil
+    ) {
+        self.command = command
+        self.workingDirectory = workingDirectory
+        self.port = port
+        self.matchingPort = matchingPort
+    }
+}
 
 public struct WorkspaceRuntimeGroup: Equatable, Identifiable, Sendable {
     public var id: String { worktree.id }
@@ -80,6 +172,7 @@ public final class RuntimeStore {
 
     public private(set) var isRunning: Bool = false
     public private(set) var isPopoverOpen: Bool = false
+    public private(set) var isConsoleWindowOpen: Bool = false
     public private(set) var currentPollInterval: TimeInterval
     public private(set) var refreshCount: Int = 0
 
@@ -88,6 +181,7 @@ public final class RuntimeStore {
     public private(set) var composePorts: [ListeningPort] = []
     public private(set) var activeComposeStacks: [ComposeStack] = []
     public private(set) var supervisedProcesses: [SupervisedProcess] = []
+    public private(set) var allProcesses: [SystemProcess] = []
     public private(set) var isDockerDaemonOnline: Bool = true
     public private(set) var busyStackIDs: Set<String> = []
     public private(set) var busyPortIDs: Set<String> = []
@@ -95,6 +189,27 @@ public final class RuntimeStore {
     public var searchQuery: String = ""
     public var activeLogProcessID: String?
     public var popoverContentHeight: Double = 0
+
+    // MARK: - Console State
+
+    public var selectedConsoleTarget: ConsoleTarget? {
+        didSet {
+            if selectedConsoleTarget != oldValue {
+                handleConsoleTargetChanged(selectedConsoleTarget)
+            }
+        }
+    }
+    public var consoleScope: ConsoleProcessScope = .all
+    public var consoleSearchQuery: String = ""
+    public var consoleSortOrder: ConsoleSortOrder = .cpu
+
+    public private(set) var logSession: ProcessLogSessionSnapshot = ProcessLogSessionSnapshot()
+    public var logSearchQuery: String = ""
+    public var logSourceFilter: LogSourceFilter = .all
+    public var minimumLogSeverity: LogSeverity = .debug
+    public var isLogTailPaused: Bool = false
+
+    public var onOpenConsoleWindow: (@MainActor () -> Void)?
 
     public private(set) var preferences: AppPreferences
     public private(set) var installedTools: [ExternalToolApp] = []
@@ -104,10 +219,15 @@ public final class RuntimeStore {
     public let portProbe: any PortProbing
     public let supervisor: ProcessSupervisor
     public let composeService: DockerComposeService
+    public let processLogService: ProcessLogService
     public let toolLauncher: any ExternalToolLaunching
     public let loginItemManager: any LoginItemManaging
+    private let currentUIDProvider: @Sendable () -> UInt32
 
     private var pollLoopTask: Task<Void, Never>?
+    private var logTargetTask: Task<Void, Never>?
+    private var logServiceCallbackConfigured = false
+    private var supervisorCallbackConfigured = false
 
     public init(
         preferencesStore: any PreferencesPersisting = PreferencesStore(),
@@ -115,22 +235,30 @@ public final class RuntimeStore {
         portProbe: any PortProbing = PortProbe(),
         supervisor: ProcessSupervisor? = nil,
         composeService: DockerComposeService? = nil,
+        processLogService: ProcessLogService? = nil,
         toolLauncher: any ExternalToolLaunching = ExternalToolService(),
         loginItemManager: any LoginItemManaging = SystemLoginItemManager(),
+        currentUIDProvider: @escaping @Sendable () -> UInt32 = { getuid() },
         openPollInterval: TimeInterval = RuntimeStore.defaultOpenPollInterval,
         closedPollInterval: TimeInterval = RuntimeStore.defaultClosedPollInterval
     ) {
         self.preferencesStore = preferencesStore
         self.repoIndex = repoIndex
         self.portProbe = portProbe
-        self.supervisor = supervisor ?? ProcessSupervisor(portProbe: portProbe)
+        let resolvedSupervisor = supervisor ?? ProcessSupervisor(portProbe: portProbe)
+        self.supervisor = resolvedSupervisor
         self.composeService = composeService ?? DockerComposeService(
             repositoriesProvider: { [repoIndex] in
                 await repoIndex.allRepositories()
             }
         )
+        self.processLogService = processLogService ?? ProcessLogService(
+            portProbe: portProbe,
+            supervisor: resolvedSupervisor
+        )
         self.toolLauncher = toolLauncher
         self.loginItemManager = loginItemManager
+        self.currentUIDProvider = currentUIDProvider
         self.openPollInterval = max(0.05, openPollInterval)
         self.closedPollInterval = max(0.10, closedPollInterval)
         self.currentPollInterval = max(0.10, closedPollInterval)
@@ -143,22 +271,19 @@ public final class RuntimeStore {
     public func start() {
         guard !isRunning else { return }
         isRunning = true
-        currentPollInterval = isPopoverOpen ? openPollInterval : closedPollInterval
+        currentPollInterval = isActiveUI ? openPollInterval : closedPollInterval
 
         let roots = preferences.watchedWorkspaceRoots
         let indexRef = self.repoIndex
         Task { [weak self] in
             guard let self else { return }
+            await self.ensureLogServiceCallbackConfigured()
+            await self.ensureSupervisorCallbackConfigured()
             await self.repoIndex.setOnChange { [weak self] updatedRepos in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.repositories = updatedRepos
                     _ = await self.composeService.refreshSnapshot()
-                }
-            }
-            await self.supervisor.setOnChange { [weak self] updatedProcs in
-                Task { @MainActor [weak self] in
-                    self?.supervisedProcesses = updatedProcs
                 }
             }
             await self.composeService.setRepositoriesProvider {
@@ -186,42 +311,80 @@ public final class RuntimeStore {
         isRunning = false
         pollLoopTask?.cancel()
         pollLoopTask = nil
-        Task { [repoIndex, composeService] in
+        logTargetTask?.cancel()
+        logTargetTask = nil
+        Task { [repoIndex, composeService, processLogService] in
             await repoIndex.stopWatching()
             await composeService.stopMonitoring()
+            await processLogService.stop()
         }
     }
 
+    private var isActiveUI: Bool {
+        isPopoverOpen || isConsoleWindowOpen
+    }
+
     public func setPopoverOpen(_ isOpen: Bool) {
-        let wasOpen = isPopoverOpen
+        let wasActive = isActiveUI
         isPopoverOpen = isOpen
-        let nextInterval = isOpen ? openPollInterval : closedPollInterval
+        updatePollingAfterUIVisibilityChange(wasActive: wasActive, becameOpenNow: isOpen)
+    }
+
+    public func setConsoleWindowOpen(_ isOpen: Bool) {
+        let wasActive = isActiveUI
+        let wasConsoleOpen = isConsoleWindowOpen
+        isConsoleWindowOpen = isOpen
+        updatePollingAfterUIVisibilityChange(wasActive: wasActive, becameOpenNow: isOpen && !wasConsoleOpen)
+
+        if isOpen && !wasConsoleOpen {
+            if let target = selectedConsoleTarget, logSession.target != target || !logSession.isStreaming {
+                handleConsoleTargetChanged(target)
+            }
+        } else if !isOpen && wasConsoleOpen {
+            logTargetTask?.cancel()
+            logTargetTask = nil
+            Task { [processLogService] in
+                await processLogService.stop()
+            }
+        }
+    }
+
+    private func updatePollingAfterUIVisibilityChange(wasActive: Bool, becameOpenNow: Bool) {
+        let nowActive = isActiveUI
+        let nextInterval = nowActive ? openPollInterval : closedPollInterval
         let intervalChanged = (currentPollInterval != nextInterval)
         currentPollInterval = nextInterval
 
         if isRunning && intervalChanged {
             reschedulePollLoop()
         }
-        if isRunning && isOpen && !wasOpen {
+        if isRunning && becameOpenNow {
             Task { [weak self] in
                 await self?.refreshNow()
             }
         }
+        _ = wasActive
     }
 
     public func refreshNow() async {
         let probe = self.portProbe
         let prefsSnapshot = self.preferences
         let composeAttributedPorts = Set(composePorts.map(\.port))
+        let includeAllProcesses = self.isConsoleWindowOpen
 
-        let rawSamples = await Task.detached(priority: .utility) {
-            probe.scanListeners()
+        let (rawSamples, rawAllProcesses) = await Task.detached(priority: .utility) {
+            let listeners = probe.scanListeners()
+            let allProcs = includeAllProcesses ? probe.scanAllProcesses() : []
+            return (listeners, allProcs)
         }.value
 
         var resolvedPorts: [ListeningPort] = []
         var activeWorktreeCandidatePaths = Set<String>()
+        var portsByPID: [Int32: [UInt16]] = [:]
 
         for sample in rawSamples {
+            portsByPID[sample.process.pid, default: []].append(sample.port)
+
             // Suppress duplicate VM proxy host socket when Compose already attributes this published port
             if composeAttributedPorts.contains(sample.port),
                PortClassifier.isContainerRuntimeProxy(sample.process) {
@@ -243,6 +406,31 @@ public final class RuntimeStore {
                 preferences: prefsSnapshot
             )
             resolvedPorts.append(portModel)
+        }
+
+        if includeAllProcesses {
+            let activeSupervisedPIDs = Set(
+                supervisedProcesses
+                    .filter { $0.state == .running || $0.state == .starting }
+                    .compactMap(\.pid)
+            )
+            self.allProcesses = rawAllProcesses.map { sample in
+                let info = sample.process
+                return SystemProcess(
+                    pid: info.pid,
+                    ppid: info.ppid,
+                    pgid: info.pgid,
+                    uid: info.uid,
+                    name: info.name,
+                    executablePath: info.executablePath,
+                    commandLine: info.commandLine,
+                    workingDirectory: info.workingDirectory,
+                    cpuPercent: sample.cpuPercent,
+                    memoryBytes: info.memoryBytes,
+                    listeningPorts: portsByPID[info.pid] ?? [],
+                    isSupervised: activeSupervisedPIDs.contains(info.pid)
+                )
+            }
         }
 
         for stack in activeComposeStacks {
@@ -636,6 +824,356 @@ public final class RuntimeStore {
 
         return resultByDir.values.sorted {
             $0.projectName.localizedCaseInsensitiveCompare($1.projectName) == .orderedAscending
+        }
+    }
+
+    // MARK: - Console Window Actions & Projections
+
+    public func openConsoleWindow() {
+        onOpenConsoleWindow?()
+    }
+
+    public func selectConsoleTarget(_ target: ConsoleTarget?) {
+        selectedConsoleTarget = target
+    }
+
+    public func openConsole(for target: ConsoleTarget) {
+        selectedConsoleTarget = target
+        onOpenConsoleWindow?()
+    }
+
+    public func openConsole(for port: ListeningPort) {
+        if port.source == .composeService {
+            if let containerTarget = resolveContainerTarget(for: port) {
+                openConsole(for: containerTarget)
+                return
+            }
+        }
+        if let supervised = supervisedLog(for: port), let pid = supervised.pid, pid > 0 {
+            openConsole(for: .hostProcess(pid: pid))
+        } else if port.pid > 0 {
+            openConsole(for: .hostProcess(pid: port.pid))
+        } else {
+            openConsoleWindow()
+        }
+    }
+
+    public func openConsole(for stack: ComposeStack, service: ComposeServiceInstance? = nil) {
+        if let targetService = service ?? stack.services.first {
+            openConsole(
+                for: .container(
+                    containerID: targetService.containerID,
+                    projectName: stack.projectName,
+                    serviceName: targetService.serviceName
+                )
+            )
+        } else {
+            openConsoleWindow()
+        }
+    }
+
+    public func clearConsoleLogs() {
+        logSession.entries.removeAll(keepingCapacity: false)
+        Task { [processLogService] in
+            await processLogService.clearLogs()
+        }
+    }
+
+    public var filteredConsoleProcesses: [SystemProcess] {
+        let currentUID = currentUIDProvider()
+        let scoped: [SystemProcess]
+        switch consoleScope {
+        case .all:
+            scoped = allProcesses
+        case .user:
+            scoped = allProcesses.filter { $0.uid == currentUID }
+        case .portsAndContainers:
+            scoped = allProcesses.filter { !$0.listeningPorts.isEmpty || $0.isSupervised }
+        }
+
+        let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let queried: [SystemProcess]
+        if trimmed.isEmpty {
+            queried = scoped
+        } else {
+            queried = scoped.filter { proc in
+                String(proc.pid).contains(trimmed)
+                    || proc.name.lowercased().contains(trimmed)
+                    || (proc.commandLine?.lowercased().contains(trimmed) ?? false)
+                    || (proc.executablePath?.lowercased().contains(trimmed) ?? false)
+                    || (proc.workingDirectory?.lowercased().contains(trimmed) ?? false)
+                    || proc.listeningPorts.contains { String($0).contains(trimmed) }
+            }
+        }
+
+        return queried.sorted { lhs, rhs in
+            switch consoleSortOrder {
+            case .cpu:
+                if lhs.cpuPercent != rhs.cpuPercent {
+                    return lhs.cpuPercent > rhs.cpuPercent
+                }
+                return lhs.pid < rhs.pid
+            case .memory:
+                if lhs.memoryBytes != rhs.memoryBytes {
+                    return lhs.memoryBytes > rhs.memoryBytes
+                }
+                return lhs.pid < rhs.pid
+            case .name:
+                let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+                if cmp != .orderedSame {
+                    return cmp == .orderedAscending
+                }
+                return lhs.pid < rhs.pid
+            case .pid:
+                return lhs.pid < rhs.pid
+            }
+        }
+    }
+
+    public var filteredConsoleContainers: [ConsoleSidebarContainerItem] {
+        var items: [ConsoleSidebarContainerItem] = []
+        for stack in activeComposeStacks {
+            for svc in stack.services {
+                items.append(
+                    ConsoleSidebarContainerItem(
+                        containerID: svc.containerID,
+                        projectName: stack.projectName,
+                        serviceName: svc.serviceName,
+                        state: svc.state,
+                        publishedPorts: svc.publishedPorts,
+                        workingDirectory: stack.workingDirectory
+                    )
+                )
+            }
+        }
+
+        let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !trimmed.isEmpty {
+            items = items.filter { item in
+                item.containerID.lowercased().contains(trimmed)
+                    || item.serviceName.lowercased().contains(trimmed)
+                    || item.projectName.lowercased().contains(trimmed)
+                    || item.workingDirectory.lowercased().contains(trimmed)
+                    || item.publishedPorts.contains { String($0).contains(trimmed) }
+            }
+        }
+
+        return items.sorted { lhs, rhs in
+            let projCmp = lhs.projectName.localizedCaseInsensitiveCompare(rhs.projectName)
+            if projCmp != .orderedSame {
+                return projCmp == .orderedAscending
+            }
+            return lhs.serviceName.localizedCaseInsensitiveCompare(rhs.serviceName) == .orderedAscending
+        }
+    }
+
+    public var filteredConsoleLogEntries: [LogEntry] {
+        let trimmed = logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return logSession.entries.filter { entry in
+            guard entry.severity >= minimumLogSeverity else { return false }
+            if case let .specific(expectedSource) = logSourceFilter, entry.source != expectedSource {
+                return false
+            }
+            guard !trimmed.isEmpty else { return true }
+            if entry.message.lowercased().contains(trimmed) { return true }
+            if let sub = entry.subsystem, sub.lowercased().contains(trimmed) { return true }
+            if let cat = entry.category, cat.lowercased().contains(trimmed) { return true }
+            if entry.source.displayName.lowercased().contains(trimmed) { return true }
+            return false
+        }
+    }
+
+    public var selectedConsoleProcess: SystemProcess? {
+        guard case let .hostProcess(pid) = selectedConsoleTarget else { return nil }
+        if let found = allProcesses.first(where: { $0.pid == pid }) {
+            return found
+        }
+        if let portMatch = hostPorts.first(where: { $0.pid == pid }) {
+            return SystemProcess(
+                pid: portMatch.pid,
+                ppid: portMatch.ppid,
+                pgid: portMatch.pgid,
+                uid: portMatch.uid,
+                name: portMatch.processName,
+                executablePath: portMatch.executablePath,
+                commandLine: portMatch.rootCommand,
+                workingDirectory: portMatch.workingDirectory,
+                cpuPercent: portMatch.cpuPercent,
+                memoryBytes: portMatch.memoryBytes,
+                listeningPorts: [portMatch.port],
+                isSupervised: supervisedProcesses.contains { $0.pid == pid && ($0.state == .running || $0.state == .starting) }
+            )
+        }
+        return nil
+    }
+
+    public var selectedConsoleContainer: ConsoleSidebarContainerItem? {
+        guard case let .container(containerID, _, _) = selectedConsoleTarget else { return nil }
+        return filteredConsoleContainers.first { $0.containerID == containerID }
+            ?? activeComposeStacks.lazy.flatMap { stack in
+                stack.services.map { svc in
+                    ConsoleSidebarContainerItem(
+                        containerID: svc.containerID,
+                        projectName: stack.projectName,
+                        serviceName: svc.serviceName,
+                        state: svc.state,
+                        publishedPorts: svc.publishedPorts,
+                        workingDirectory: stack.workingDirectory
+                    )
+                }
+            }.first { $0.containerID == containerID }
+    }
+
+    public var relaunchCandidateForSelectedProcess: RelaunchCandidate? {
+        guard let proc = selectedConsoleProcess, !proc.isSupervised else { return nil }
+        let currentUID = currentUIDProvider()
+        guard currentUID == 0 || proc.uid == currentUID else { return nil }
+
+        if let matchingPort = hostPorts.first(where: { $0.pid == proc.pid || $0.rootPID == proc.pid }) {
+            let overrideCmd = matchingPort.workspaceID.flatMap { preferences.restartCommand(forWorkspace: $0) }
+            let command = (overrideCmd ?? matchingPort.rootCommand ?? proc.commandLine ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let cwd = matchingPort.rootWorkingDirectory ?? matchingPort.workingDirectory ?? proc.workingDirectory ?? ""
+            if !command.isEmpty && !cwd.isEmpty {
+                return RelaunchCandidate(
+                    command: command,
+                    workingDirectory: cwd,
+                    port: matchingPort.port,
+                    matchingPort: matchingPort
+                )
+            }
+        }
+
+        let command = (proc.commandLine ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cwd = (proc.workingDirectory ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !command.isEmpty, !cwd.isEmpty else { return nil }
+        return RelaunchCandidate(
+            command: command,
+            workingDirectory: cwd,
+            port: proc.listeningPorts.first,
+            matchingPort: nil
+        )
+    }
+
+    public func relaunchSelectedProcessSupervised() async {
+        guard let proc = selectedConsoleProcess,
+              let candidate = relaunchCandidateForSelectedProcess else {
+            return
+        }
+        await ensureLogServiceCallbackConfigured()
+        await ensureSupervisorCallbackConfigured()
+        do {
+            let launched: SupervisedProcess
+            if let port = candidate.matchingPort {
+                launched = try await supervisor.restart(port: port, commandOverride: candidate.command)
+            } else {
+                _ = await supervisor.terminateTargets(
+                    pid: proc.pid,
+                    rootPID: proc.pid,
+                    pgid: proc.pgid,
+                    port: candidate.port
+                )
+                launched = try await supervisor.launchSupervised(
+                    command: candidate.command,
+                    workingDirectory: candidate.workingDirectory,
+                    port: candidate.port
+                )
+            }
+            self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+            if let newPID = launched.pid, newPID > 0 {
+                selectConsoleTarget(.hostProcess(pid: newPID))
+            }
+            await refreshNow()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func terminateSelectedProcess() async {
+        guard let proc = selectedConsoleProcess else { return }
+        _ = await supervisor.terminateTargets(
+            pid: proc.pid,
+            rootPID: proc.pid,
+            pgid: proc.pgid,
+            port: proc.listeningPorts.first
+        )
+        await refreshNow()
+    }
+
+    public func formattedVisibleLogsForClipboard() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return filteredConsoleLogEntries.map { entry in
+            let ts = formatter.string(from: entry.timestamp)
+            return "[\(ts)] [\(entry.source.shortBadgeLabel)] [\(entry.severity.displayName)] \(entry.message)"
+        }.joined(separator: "\n")
+    }
+
+    private func resolveContainerTarget(for port: ListeningPort) -> ConsoleTarget? {
+        // Compose port IDs follow `compose:<port>:<containerID>:<serviceName>`
+        let parts = port.id.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false)
+        if parts.count == 4, parts[0] == "compose", !parts[2].isEmpty {
+            let containerID = String(parts[2])
+            let projectName = port.composeProjectName ?? "compose"
+            let serviceName = port.composeServiceName ?? String(parts[3])
+            return .container(
+                containerID: containerID,
+                projectName: projectName,
+                serviceName: serviceName
+            )
+        }
+        for stack in activeComposeStacks {
+            if let project = port.composeProjectName, stack.projectName != project {
+                continue
+            }
+            if let svc = stack.services.first(where: {
+                $0.serviceName == port.composeServiceName || $0.publishedPorts.contains(port.port)
+            }) {
+                return .container(
+                    containerID: svc.containerID,
+                    projectName: stack.projectName,
+                    serviceName: svc.serviceName
+                )
+            }
+        }
+        return nil
+    }
+
+    private func handleConsoleTargetChanged(_ target: ConsoleTarget?) {
+        logSourceFilter = .all
+        isLogTailPaused = false
+        logTargetTask?.cancel()
+        let procsSnapshot = self.supervisedProcesses
+        logTargetTask = Task { [weak self] in
+            guard let self else { return }
+            await self.ensureLogServiceCallbackConfigured()
+            guard !Task.isCancelled else { return }
+            await self.processLogService.selectTarget(target, supervisedProcesses: procsSnapshot)
+        }
+    }
+
+    private func ensureLogServiceCallbackConfigured() async {
+        guard !logServiceCallbackConfigured else { return }
+        logServiceCallbackConfigured = true
+        await processLogService.setOnUpdate { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.selectedConsoleTarget == snapshot.target || snapshot.target == nil {
+                    self.logSession = snapshot
+                }
+            }
+        }
+    }
+
+    private func ensureSupervisorCallbackConfigured() async {
+        guard !supervisorCallbackConfigured else { return }
+        supervisorCallbackConfigured = true
+        await supervisor.setOnChange { [weak self] updatedProcs in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.supervisedProcesses = updatedProcs
+                await self.processLogService.notifySupervisedProcesses(updatedProcs)
+            }
         }
     }
 

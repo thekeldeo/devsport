@@ -228,10 +228,12 @@ public struct ComposeStack: Codable, Equatable, Hashable, Identifiable, Sendable
 public struct LogRingBuffer: Codable, Equatable, Hashable, Sendable {
     public let capacity: Int
     public private(set) var lines: [String]
+    public private(set) var totalAppendedCount: UInt64
 
-    public init(capacity: Int = 500, lines: [String] = []) {
+    public init(capacity: Int = 500, lines: [String] = [], totalAppendedCount: UInt64? = nil) {
         let safeCapacity = max(1, capacity)
         self.capacity = safeCapacity
+        self.totalAppendedCount = totalAppendedCount ?? UInt64(lines.count)
         if lines.count > safeCapacity {
             self.lines = Array(lines.suffix(safeCapacity))
         } else {
@@ -241,13 +243,17 @@ public struct LogRingBuffer: Codable, Equatable, Hashable, Sendable {
 
     public mutating func append(_ line: String) {
         lines.append(line)
+        totalAppendedCount &+= 1
         if lines.count > capacity {
             lines.removeFirst(lines.count - capacity)
         }
     }
 
     public mutating func appendContents<S: Sequence>(of newLines: S) where S.Element == String {
+        let beforeCount = lines.count
         lines.append(contentsOf: newLines)
+        let added = lines.count - beforeCount
+        totalAppendedCount &+= UInt64(max(0, added))
         if lines.count > capacity {
             lines.removeFirst(lines.count - capacity)
         }
@@ -267,7 +273,7 @@ public struct SupervisedProcess: Codable, Equatable, Hashable, Identifiable, Sen
         case failed
     }
 
-    public static let defaultLogCapacity = 500
+    public static let defaultLogCapacity = 2_000
 
     public let id: String
     public var port: UInt16?

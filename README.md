@@ -1,14 +1,22 @@
 # DevBar
 
-Lightweight native SwiftUI macOS menu bar manager for local development ports, processes, Git worktrees, and Docker Compose stacks.
+Native SwiftUI macOS application and menu bar companion for inspecting live logs across any running macOS process, local development ports, Git worktrees, and Docker Compose stacks.
 
-## Milestone 1 Features
+## Features
 
-- **Menu Bar Runtime Popover (`MenuBarExtra`)**: Groups listening TCP ports and Docker Compose stacks by owning Git repository and checked-out worktree/branch, separating unattached dev runtimes from collapsed macOS/desktop noise (`:5000` AirPlay/ControlCenter, etc.).
-- **Native `libproc` Adaptive Probing**: Inspects open sockets, `cwd`, CPU%, and memory footprint directly in-process via Darwin `<libproc.h>` (2s refresh while open, 15s while closed).
-- **Root Command & Process-Group Supervisor**: Walks parent PIDs (`ppid`) up to the shell boundary so Kill (`SIGTERM` -> 3s grace -> `SIGKILL`) stops full dev process trees cleanly, and Restart relaunches via your login shell (`$SHELL -lic`) with a 500-line live in-memory log viewer.
-- **Event-Driven Docker Compose Control**: Streams `docker events` across Docker Desktop, OrbStack, and Colima, attributing container ports via Compose working-directory labels and providing one-click stack `Start`, `Stop`, and `Restart`.
-- **One-Click IDE & Terminal Handoff + Settings**: Open any workspace directly in your preferred IDE or Terminal, manage watched workspace root folders (`FSEvents`), pin per-workspace restart commands, and toggle Launch at Login.
+- **Full macOS Process Log Console Window + Menu Bar Companion**:
+  - Runs as a standard macOS app (`LSUIElement = false`, Dock icon, `Cmd+Tab`, Dock-click reopen) centered on a resizable `NavigationSplitView` **DevBar Console** window while keeping the `MenuBarExtra` popover running even when all windows are closed.
+  - Deep-link from the menu bar popover header (**Console**) or any port / Docker Compose service row (**Logs**) directly into that target's live console stream.
+- **Machine-Wide `libproc` Process Inventory & Open FD Inspection**:
+  - Enumerates all running macOS processes across the host (with scope filters for `All`, `User`, and `Ports & Docker`, free-text search by PID/name/command/path/port, and sorting by CPU, Memory, Name, or PID).
+  - Inspects `FD 1`/`FD 2` and open file descriptors via `PROC_PIDLISTFDS` + `PROC_PIDFDVNODEPATHINFO` to classify regular files, `/dev/ttys*` terminal TTYs, `/dev/null`, and pipes/sockets, and discover readable `.log` files.
+- **Multi-Source Live Log Streaming**:
+  - **macOS Unified Logging (`os_log`)**: Backfills recent entries (`log show`) and live-streams NDJSON entries (`log stream`) for any selected PID with parsed timestamps, severity levels (`Debug`, `Info`, `Default`, `Error`, `Fault`), and subsystem/category metadata.
+  - **Open Disk `.log` File Tailing**: Reads trailing lines and live-tails newly appended or truncated/rotated log files attached to `stdout`/`stderr` or open `.log` descriptors.
+  - **Supervised Host & Docker Container Streams**: Streams 2,000-line `ProcessSupervisor` output pipes and `docker logs --tail 400 -f` container output into a bounded 5,000-entry ANSI-stripped ring buffer, with severity/source/text filtering, pause/resume auto-scroll, copy, and clear controls.
+  - **External TTY Detection & Supervised Relaunch**: Detects when an unsupervised process's `stdout`/`stderr` is attached to an external terminal (`/dev/ttys*`) and offers a one-click **Relaunch Supervised** banner alongside live Unified Logs.
+- **Menu Bar Runtime Popover (`MenuBarExtra`)**:
+  - Groups listening TCP ports and Docker Compose stacks by owning Git repository, worktree/branch, or project folder with one-click IDE, Terminal, Finder, and Compose controls.
 
 ## Build, Test & Package
 
@@ -19,6 +27,6 @@ Lightweight native SwiftUI macOS menu bar manager for local development ports, p
 # Build and sign the native macOS app bundle (outputs build/DevBar.app)
 ./scripts/bundle-app.sh
 
-# Launch DevBar in the macOS menu bar
+# Launch DevBar
 open build/DevBar.app
 ```

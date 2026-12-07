@@ -1,4 +1,5 @@
 import CProcSupport
+import Darwin
 import Foundation
 
 public struct RawProcessInfo: Equatable, Sendable {
@@ -57,9 +58,31 @@ public struct RawPortSample: Equatable, Sendable {
     }
 }
 
+public struct RawProcessSample: Equatable, Sendable {
+    public var process: RawProcessInfo
+    public var cpuPercent: Double
+
+    public init(process: RawProcessInfo, cpuPercent: Double = 0) {
+        self.process = process
+        self.cpuPercent = cpuPercent
+    }
+}
+
 public protocol PortProbing: Sendable {
     func scanListeners() -> [RawPortSample]
     func inspectProcess(pid: Int32) -> RawProcessInfo?
+    func scanAllProcesses() -> [RawProcessSample]
+    func inspectOpenFiles(pid: Int32) -> [ProcessOpenFile]
+}
+
+public extension PortProbing {
+    func scanAllProcesses() -> [RawProcessSample] {
+        []
+    }
+
+    func inspectOpenFiles(pid: Int32) -> [ProcessOpenFile] {
+        []
+    }
 }
 
 public final class PortProbe: PortProbing, @unchecked Sendable {
@@ -70,14 +93,13 @@ public final class PortProbe: PortProbing, @unchecked Sendable {
 
     private let lock = NSLock()
     private var previousCPUSamples: [Int32: CPUSample] = [:]
+    private var previousAllProcessCPUSamples: [Int32: CPUSample] = [:]
 
     public init() {}
 
     public func scanListeners() -> [RawPortSample] {
-        let estimatedCount = max(devbar_list_pids(nil, 0), 512) + 256
-        var pidBuffer = [Int32](repeating: 0, count: Int(estimatedCount))
-        let pidCount = devbar_list_pids(&pidBuffer, Int32(pidBuffer.count))
-        guard pidCount > 0 else {
+        let pids = Self.listAllPIDs()
+        guard !pids.isEmpty else {
             return []
         }
 
@@ -92,10 +114,7 @@ public final class PortProbe: PortProbing, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        for idx in 0..<Int(pidCount) {
-            let pid = pidBuffer[idx]
-            guard pid > 0 else { continue }
-
+        for pid in pids {
             let listenerCount = devbar_pid_tcp_listeners(pid, &rawListenerBuf, Int32(rawListenerBuf.count))
             guard listenerCount > 0 else { continue }
 
@@ -104,19 +123,11 @@ public final class PortProbe: PortProbing, @unchecked Sendable {
             }
 
             activePIDs.insert(pid)
-            let cpuPercent: Double
-            if let prev = previousCPUSamples[pid],
-               nowWallNs > prev.wallNanoseconds,
-               procInfo.totalCPUNanoseconds >= prev.cpuNanoseconds {
-                let deltaCPU = Double(procInfo.totalCPUNanoseconds - prev.cpuNanoseconds)
-                let deltaWall = Double(nowWallNs - prev.wallNanoseconds)
-                cpuPercent = min(max((deltaCPU / deltaWall) * 100.0, 0.0), 1600.0)
-            } else {
-                cpuPercent = 0.0
-            }
-            previousCPUSamples[pid] = CPUSample(
-                cpuNanoseconds: procInfo.totalCPUNanoseconds,
-                wallNanoseconds: nowWallNs
+            let cpuPercent = Self.computeCPUPercent(
+                pid: pid,
+                totalCPUNanoseconds: procInfo.totalCPUNanoseconds,
+                nowWallNs: nowWallNs,
+                samplesByPID: &previousCPUSamples
             )
 
             for lIdx in 0..<Int(listenerCount) {
@@ -142,8 +153,131 @@ public final class PortProbe: PortProbing, @unchecked Sendable {
         }
     }
 
+    public func scanAllProcesses() -> [RawProcessSample] {
+        let pids = Self.listAllPIDs()
+        guard !pids.isEmpty else {
+            return []
+        }
+
+        let nowWallNs = DispatchTime.now().uptimeNanoseconds
+        var samples: [RawProcessSample] = []
+        samples.reserveCapacity(pids.count)
+        var activePIDs = Set<Int32>()
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        for pid in pids {
+            guard activePIDs.insert(pid).inserted else { continue }
+            guard let procInfo = Self.readProcessInfo(pid: pid) else {
+                continue
+            }
+
+            let cpuPercent = Self.computeCPUPercent(
+                pid: pid,
+                totalCPUNanoseconds: procInfo.totalCPUNanoseconds,
+                nowWallNs: nowWallNs,
+                samplesByPID: &previousAllProcessCPUSamples
+            )
+
+            samples.append(RawProcessSample(process: procInfo, cpuPercent: cpuPercent))
+        }
+
+        previousAllProcessCPUSamples = previousAllProcessCPUSamples.filter { activePIDs.contains($0.key) }
+
+        return samples.sorted { $0.process.pid < $1.process.pid }
+    }
+
+    public func inspectOpenFiles(pid: Int32) -> [ProcessOpenFile] {
+        guard pid > 0 else { return [] }
+
+        var capacity = 512
+        var rawEntries = [devbar_fd_vnode_t](repeating: devbar_fd_vnode_t(), count: capacity)
+        var count = Int(devbar_pid_open_vnodes(pid, &rawEntries, Int32(capacity)))
+        if count >= capacity {
+            capacity = 2048
+            rawEntries = [devbar_fd_vnode_t](repeating: devbar_fd_vnode_t(), count: capacity)
+            count = Int(devbar_pid_open_vnodes(pid, &rawEntries, Int32(capacity)))
+        }
+        guard count > 0 else { return [] }
+
+        var files: [ProcessOpenFile] = []
+        files.reserveCapacity(count)
+
+        for idx in 0..<min(count, rawEntries.count) {
+            var entry = rawEntries[idx]
+            let path = withUnsafePointer(to: &entry.path) {
+                $0.withMemoryRebound(to: CChar.self, capacity: 1024) {
+                    String(cString: $0)
+                }
+            }
+
+            let kind: ProcessOpenFile.Kind
+            switch entry.fd_type {
+            case 1: // PROX_FDTYPE_VNODE
+                let fileType = entry.st_mode & UInt16(S_IFMT)
+                if fileType == UInt16(S_IFREG) {
+                    kind = .regularFile
+                } else if fileType == UInt16(S_IFCHR) {
+                    kind = .characterDevice
+                } else {
+                    kind = .other
+                }
+            case 2: // PROX_FDTYPE_SOCKET
+                kind = .socket
+            case 6: // PROX_FDTYPE_PIPE
+                kind = .pipe
+            default:
+                kind = .other
+            }
+
+            files.append(
+                ProcessOpenFile(
+                    fd: entry.fd,
+                    kind: kind,
+                    path: path,
+                    openFlags: entry.open_flags,
+                    stMode: entry.st_mode
+                )
+            )
+        }
+
+        return files
+    }
+
     public func inspectProcess(pid: Int32) -> RawProcessInfo? {
         Self.readProcessInfo(pid: pid)
+    }
+
+    private static func listAllPIDs() -> [Int32] {
+        let estimatedCount = max(devbar_list_pids(nil, 0), 512) + 256
+        var pidBuffer = [Int32](repeating: 0, count: Int(estimatedCount))
+        let pidCount = devbar_list_pids(&pidBuffer, Int32(pidBuffer.count))
+        guard pidCount > 0 else { return [] }
+        return Array(pidBuffer.prefix(Int(pidCount))).filter { $0 > 0 }
+    }
+
+    private static func computeCPUPercent(
+        pid: Int32,
+        totalCPUNanoseconds: UInt64,
+        nowWallNs: UInt64,
+        samplesByPID: inout [Int32: CPUSample]
+    ) -> Double {
+        let cpuPercent: Double
+        if let prev = samplesByPID[pid],
+           nowWallNs > prev.wallNanoseconds,
+           totalCPUNanoseconds >= prev.cpuNanoseconds {
+            let deltaCPU = Double(totalCPUNanoseconds - prev.cpuNanoseconds)
+            let deltaWall = Double(nowWallNs - prev.wallNanoseconds)
+            cpuPercent = min(max((deltaCPU / deltaWall) * 100.0, 0.0), 1600.0)
+        } else {
+            cpuPercent = 0.0
+        }
+        samplesByPID[pid] = CPUSample(
+            cpuNanoseconds: totalCPUNanoseconds,
+            wallNanoseconds: nowWallNs
+        )
+        return cpuPercent
     }
 
     public static func readProcessInfo(pid: Int32) -> RawProcessInfo? {

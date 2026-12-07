@@ -99,16 +99,17 @@ import Testing
     #expect(!probe.scanListeners().contains { $0.port == portNum })
 }
 
-@Test func processSupervisorLoginShellRelaunchTruncatesLogBufferTo500Lines() async throws {
+@Test func processSupervisorLoginShellRelaunchTruncatesLogBufferToDefaultCapacity() async throws {
     let tempDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("devbar-sup-logs-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
-    // Default supervisor uses $SHELL -lic and default 500-line capacity
+    // Default supervisor uses $SHELL -lic and default 2,000-line capacity
     let supervisor = ProcessSupervisor()
+    let totalLines = SupervisedProcess.defaultLogCapacity + 120
     let launched = try await supervisor.launchSupervised(
-        command: "/usr/bin/python3 -c 'for i in range(1, 621): print(f\"LOG_LINE_{i}\")'",
+        command: "/usr/bin/python3 -c 'for i in range(1, \(totalLines + 1)): print(f\"LOG_LINE_{i}\")'",
         workingDirectory: tempDir.path,
         port: 3999
     )
@@ -124,8 +125,9 @@ import Testing
     }
 
     let finished = try #require(finalProc)
-    #expect(finished.logLines.count == 500)
-    #expect(finished.logLines.last == "LOG_LINE_620")
+    #expect(SupervisedProcess.defaultLogCapacity == 2_000)
+    #expect(finished.logLines.count == SupervisedProcess.defaultLogCapacity)
+    #expect(finished.logLines.last == "LOG_LINE_\(totalLines)")
     #expect(finished.logLines.contains("LOG_LINE_121"))
     #expect(!finished.logLines.contains("LOG_LINE_120"))
 }

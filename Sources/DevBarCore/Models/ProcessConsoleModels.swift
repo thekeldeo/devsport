@@ -1,0 +1,275 @@
+import Darwin
+import Foundation
+
+public struct ProcessOpenFile: Codable, Equatable, Hashable, Sendable {
+    public enum Kind: String, Codable, Equatable, Hashable, Sendable {
+        case regularFile
+        case characterDevice
+        case pipe
+        case socket
+        case other
+    }
+
+    public var fd: Int32
+    public var kind: Kind
+    public var path: String
+    public var openFlags: UInt32
+    public var stMode: UInt16
+
+    public init(
+        fd: Int32,
+        kind: Kind,
+        path: String,
+        openFlags: UInt32 = 0,
+        stMode: UInt16 = 0
+    ) {
+        self.fd = fd
+        self.kind = kind
+        self.path = path
+        self.openFlags = openFlags
+        self.stMode = stMode
+    }
+}
+
+public enum StandardStreamAttachment: Equatable, Hashable, Sendable {
+    case regularFile(path: String)
+    case tty(path: String)
+    case nullDevice
+    case pipeOrSocket
+    case other(description: String)
+    case unavailable
+
+    public var ttyPath: String? {
+        if case let .tty(path) = self {
+            return path
+        }
+        return nil
+    }
+
+    public var regularFilePath: String? {
+        if case let .regularFile(path) = self {
+            return path
+        }
+        return nil
+    }
+
+    public var displayDescription: String {
+        switch self {
+        case let .regularFile(path):
+            return path
+        case let .tty(path):
+            return path
+        case .nullDevice:
+            return "/dev/null"
+        case .pipeOrSocket:
+            return "pipe/socket"
+        case let .other(description):
+            return description
+        case .unavailable:
+            return "unavailable"
+        }
+    }
+
+    public static func classify(_ openFile: ProcessOpenFile?) -> StandardStreamAttachment {
+        guard let openFile else { return .unavailable }
+        let trimmedPath = openFile.path.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch openFile.kind {
+        case .regularFile:
+            if !trimmedPath.isEmpty {
+                return .regularFile(path: trimmedPath)
+            }
+            return .other(description: "regular file")
+
+        case .characterDevice:
+            if trimmedPath == "/dev/null" {
+                return .nullDevice
+            }
+            if trimmedPath.hasPrefix("/dev/ttys") || trimmedPath.hasPrefix("/dev/tty") {
+                return .tty(path: trimmedPath)
+            }
+            return .other(description: trimmedPath.isEmpty ? "character device" : trimmedPath)
+
+        case .pipe, .socket:
+            return .pipeOrSocket
+
+        case .other:
+            if trimmedPath == "/dev/null" {
+                return .nullDevice
+            }
+            if trimmedPath.hasPrefix("/dev/ttys") || trimmedPath.hasPrefix("/dev/tty") {
+                return .tty(path: trimmedPath)
+            }
+            return .other(description: trimmedPath.isEmpty ? "other" : trimmedPath)
+        }
+    }
+}
+
+public struct ProcessLogDescriptorInspection: Equatable, Sendable {
+    public var stdout: StandardStreamAttachment
+    public var stderr: StandardStreamAttachment
+    public var attachedTTYPath: String?
+    public var readableLogFilePaths: [String]
+
+    public init(
+        stdout: StandardStreamAttachment = .unavailable,
+        stderr: StandardStreamAttachment = .unavailable,
+        attachedTTYPath: String? = nil,
+        readableLogFilePaths: [String] = []
+    ) {
+        self.stdout = stdout
+        self.stderr = stderr
+        self.attachedTTYPath = attachedTTYPath
+        self.readableLogFilePaths = readableLogFilePaths
+    }
+
+    public static func inspect(
+        openFiles: [ProcessOpenFile],
+        isReadable: (String) -> Bool = { FileManager.default.isReadableFile(atPath: $0) }
+    ) -> ProcessLogDescriptorInspection {
+        let fd1 = openFiles.first { $0.fd == STDOUT_FILENO }
+        let fd2 = openFiles.first { $0.fd == STDERR_FILENO }
+
+        let stdoutAttachment = StandardStreamAttachment.classify(fd1)
+        let stderrAttachment = StandardStreamAttachment.classify(fd2)
+        let attachedTTY = stdoutAttachment.ttyPath ?? stderrAttachment.ttyPath
+
+        var seenCanonical = Set<String>()
+        var logPaths: [String] = []
+
+        func addIfReadable(_ rawPath: String) {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, isReadable(trimmed) else { return }
+            let canonical = CanonicalPath.resolve(trimmed)
+            if seenCanonical.insert(canonical).inserted {
+                logPaths.append(trimmed)
+            }
+        }
+
+        if let p1 = stdoutAttachment.regularFilePath {
+            addIfReadable(p1)
+        }
+        if let p2 = stderrAttachment.regularFilePath {
+            addIfReadable(p2)
+        }
+
+        for file in openFiles where file.kind == .regularFile {
+            if isLogFilePath(file.path) {
+                addIfReadable(file.path)
+            }
+        }
+
+        return ProcessLogDescriptorInspection(
+            stdout: stdoutAttachment,
+            stderr: stderrAttachment,
+            attachedTTYPath: attachedTTY,
+            readableLogFilePaths: logPaths
+        )
+    }
+
+    public static func isLogFilePath(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower.hasSuffix(".log")
+            || lower.contains("/logs/")
+            || lower.hasPrefix("/var/log/")
+            || lower.hasPrefix("/private/var/log/")
+    }
+}
+
+public struct SystemProcess: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: Int32 { pid }
+    public var pid: Int32
+    public var ppid: Int32
+    public var pgid: Int32
+    public var uid: UInt32
+    public var name: String
+    public var executablePath: String?
+    public var commandLine: String?
+    public var workingDirectory: String?
+    public var cpuPercent: Double
+    public var memoryBytes: UInt64
+    public var listeningPorts: [UInt16]
+    public var isSupervised: Bool
+
+    public init(
+        pid: Int32,
+        ppid: Int32 = 0,
+        pgid: Int32 = 0,
+        uid: UInt32 = 0,
+        name: String,
+        executablePath: String? = nil,
+        commandLine: String? = nil,
+        workingDirectory: String? = nil,
+        cpuPercent: Double = 0,
+        memoryBytes: UInt64 = 0,
+        listeningPorts: [UInt16] = [],
+        isSupervised: Bool = false
+    ) {
+        self.pid = pid
+        self.ppid = ppid
+        self.pgid = pgid
+        self.uid = uid
+        self.name = name
+        self.executablePath = executablePath
+        self.commandLine = commandLine
+        self.workingDirectory = workingDirectory
+        self.cpuPercent = cpuPercent
+        self.memoryBytes = memoryBytes
+        self.listeningPorts = Array(Set(listeningPorts)).sorted()
+        self.isSupervised = isSupervised
+    }
+
+    public var formattedMemory: String {
+        let mb = Double(memoryBytes) / (1024.0 * 1024.0)
+        if mb >= 1024.0 {
+            return String(format: "%.1f GB", mb / 1024.0)
+        }
+        return String(format: "%.0f MB", max(mb, 0))
+    }
+
+    public var formattedCPU: String {
+        String(format: "%.1f%%", max(cpuPercent, 0))
+    }
+
+    public func isOwnedByCurrentUser(_ currentUID: UInt32 = getuid()) -> Bool {
+        uid == currentUID
+    }
+
+    public func ownerLabel(currentUID: UInt32 = getuid()) -> String {
+        if uid == 0 {
+            return "root (0)"
+        }
+        if uid == currentUID {
+            return "user (\(uid))"
+        }
+        return "uid \(uid)"
+    }
+}
+
+public enum ConsoleTarget: Codable, Equatable, Hashable, Identifiable, Sendable {
+    case hostProcess(pid: Int32)
+    case container(containerID: String, projectName: String, serviceName: String)
+
+    public var id: String {
+        switch self {
+        case let .hostProcess(pid):
+            return "pid:\(pid)"
+        case let .container(containerID, _, _):
+            return "container:\(containerID)"
+        }
+    }
+
+    public var pid: Int32? {
+        if case let .hostProcess(pid) = self {
+            return pid
+        }
+        return nil
+    }
+
+    public var containerID: String? {
+        if case let .container(containerID, _, _) = self {
+            return containerID
+        }
+        return nil
+    }
+}

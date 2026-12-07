@@ -29,6 +29,21 @@ public protocol DockerCLIRunning: Sendable {
         executable: String,
         arguments: [String]
     ) -> AsyncThrowingStream<String, Error>
+    func streamLogs(
+        executable: String,
+        arguments: [String]
+    ) -> AsyncThrowingStream<String, Error>
+}
+
+public extension DockerCLIRunning {
+    func streamLogs(
+        executable: String,
+        arguments: [String]
+    ) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            continuation.finish()
+        }
+    }
 }
 
 public struct SystemDockerCLIRunner: DockerCLIRunning {
@@ -143,6 +158,144 @@ public struct SystemDockerCLIRunner: DockerCLIRunning {
                 try process.run()
             } catch {
                 outPipe.fileHandleForReading.readabilityHandler = nil
+                continuation.finish(throwing: error)
+            }
+        }
+    }
+
+    public func streamLogs(
+        executable: String,
+        arguments: [String]
+    ) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = arguments
+            process.environment = Self.augmentedEnvironment(forExecutable: executable)
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            process.standardOutput = outPipe
+            process.standardError = errPipe
+
+            final class DualLineAccumulator: @unchecked Sendable {
+                private let lock = NSLock()
+                private var partialOut = ""
+                private var partialErr = ""
+                private var lastErrChunk = ""
+
+                func consumeOut(_ chunk: String) -> [String] {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    let combined = partialOut + chunk.replacingOccurrences(of: "\r\n", with: "\n")
+                    var parts = combined.components(separatedBy: "\n")
+                    partialOut = parts.popLast() ?? ""
+                    return parts
+                }
+
+                func consumeErr(_ chunk: String) -> [String] {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    lastErrChunk = chunk
+                    let combined = partialErr + chunk.replacingOccurrences(of: "\r\n", with: "\n")
+                    var parts = combined.components(separatedBy: "\n")
+                    partialErr = parts.popLast() ?? ""
+                    return parts
+                }
+
+                func flushRemaining() -> [String] {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    var result: [String] = []
+                    if !partialOut.isEmpty {
+                        result.append(partialOut)
+                        partialOut = ""
+                    }
+                    if !partialErr.isEmpty {
+                        result.append(partialErr)
+                        partialErr = ""
+                    }
+                    return result
+                }
+
+                func latestErr() -> String {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return lastErrChunk.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+
+            let accumulator = DualLineAccumulator()
+
+            outPipe.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    return
+                }
+                if let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
+                    for line in accumulator.consumeOut(text) {
+                        continuation.yield(line)
+                    }
+                }
+            }
+
+            errPipe.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    return
+                }
+                if let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
+                    for line in accumulator.consumeErr(text) {
+                        continuation.yield(line)
+                    }
+                }
+            }
+
+            process.terminationHandler = { terminated in
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                errPipe.fileHandleForReading.readabilityHandler = nil
+
+                let remOut = outPipe.fileHandleForReading.readDataToEndOfFile()
+                if let text = String(data: remOut, encoding: .utf8) ?? String(data: remOut, encoding: .isoLatin1),
+                   !text.isEmpty {
+                    for line in accumulator.consumeOut(text) {
+                        continuation.yield(line)
+                    }
+                }
+                let remErr = errPipe.fileHandleForReading.readDataToEndOfFile()
+                if let text = String(data: remErr, encoding: .utf8) ?? String(data: remErr, encoding: .isoLatin1),
+                   !text.isEmpty {
+                    for line in accumulator.consumeErr(text) {
+                        continuation.yield(line)
+                    }
+                }
+                for trailing in accumulator.flushRemaining() {
+                    continuation.yield(trailing)
+                }
+
+                if terminated.terminationStatus == 0 || terminated.terminationReason == .uncaughtSignal {
+                    continuation.finish()
+                } else {
+                    let msg = accumulator.latestErr()
+                    continuation.finish(throwing: DockerComposeError.commandFailed(msg))
+                }
+            }
+
+            continuation.onTermination = { _ in
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                if process.isRunning {
+                    process.terminate()
+                }
+            }
+
+            do {
+                try process.run()
+            } catch {
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                errPipe.fileHandleForReading.readabilityHandler = nil
                 continuation.finish(throwing: error)
             }
         }
@@ -289,6 +442,21 @@ public actor DockerComposeService {
             publish(offline)
             return offline
         }
+    }
+
+    public func streamContainerLogs(
+        containerID: String,
+        tailLines: Int = 400
+    ) -> AsyncThrowingStream<String, Error> {
+        guard let dockerPath = resolveDockerPath() else {
+            return AsyncThrowingStream { continuation in
+                continuation.finish(throwing: DockerComposeError.cliNotFound)
+            }
+        }
+        return runner.streamLogs(
+            executable: dockerPath,
+            arguments: ["logs", "--tail", String(max(1, tailLines)), "-f", containerID]
+        )
     }
 
     public func performAction(_ action: ComposeAction, on stack: ComposeStack) async throws {

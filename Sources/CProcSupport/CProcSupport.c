@@ -14,6 +14,7 @@
 #include <sys/proc_info.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -212,6 +213,53 @@ int devbar_pid_cmdline(int32_t pid, char *out_buf, int buf_size) {
     out_buf[written] = '\0';
     free(procargs);
     return written > 0 ? 0 : -1;
+}
+
+int devbar_pid_open_vnodes(int32_t pid, devbar_fd_vnode_t *out_entries, int max_entries) {
+    if (pid <= 0 || out_entries == NULL || max_entries <= 0) {
+        return 0;
+    }
+    int buf_size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (buf_size <= 0) {
+        return 0;
+    }
+    struct proc_fdinfo *fds = (struct proc_fdinfo *)malloc((size_t)buf_size);
+    if (fds == NULL) {
+        return 0;
+    }
+    int actual_bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, buf_size);
+    if (actual_bytes <= 0) {
+        free(fds);
+        return 0;
+    }
+    int fd_count = actual_bytes / (int)sizeof(struct proc_fdinfo);
+    int found = 0;
+    for (int i = 0; i < fd_count && found < max_entries; i++) {
+        int32_t fd = fds[i].proc_fd;
+        uint32_t fd_type = fds[i].proc_fdtype;
+        if (fd_type == PROX_FDTYPE_VNODE) {
+            struct vnode_fdinfowithpath vpi;
+            memset(&vpi, 0, sizeof(vpi));
+            int rc = proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, &vpi, sizeof(vpi));
+            if (rc == (int)sizeof(vpi)) {
+                memset(&out_entries[found], 0, sizeof(devbar_fd_vnode_t));
+                out_entries[found].fd = fd;
+                out_entries[found].fd_type = fd_type;
+                out_entries[found].open_flags = vpi.pfi.fi_openflags;
+                out_entries[found].st_mode = vpi.pvip.vip_vi.vi_stat.vst_mode;
+                strncpy(out_entries[found].path, vpi.pvip.vip_path, sizeof(out_entries[found].path) - 1);
+                out_entries[found].path[sizeof(out_entries[found].path) - 1] = '\0';
+                found++;
+            }
+        } else if (fd == STDOUT_FILENO || fd == STDERR_FILENO) {
+            memset(&out_entries[found], 0, sizeof(devbar_fd_vnode_t));
+            out_entries[found].fd = fd;
+            out_entries[found].fd_type = fd_type;
+            found++;
+        }
+    }
+    free(fds);
+    return found;
 }
 
 int devbar_pid_is_alive(int32_t pid) {

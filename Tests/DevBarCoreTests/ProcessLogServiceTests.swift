@@ -1,0 +1,270 @@
+import Foundation
+import Testing
+@testable import DevBarCore
+
+private struct StubLogPortProbe: PortProbing {
+    var openFilesByPID: [Int32: [ProcessOpenFile]]
+
+    func scanListeners() -> [RawPortSample] { [] }
+    func inspectProcess(pid: Int32) -> RawProcessInfo? { nil }
+    func inspectOpenFiles(pid: Int32) -> [ProcessOpenFile] {
+        openFilesByPID[pid] ?? []
+    }
+}
+
+private final class MockUnifiedLogStreamer: UnifiedLogStreaming, @unchecked Sendable {
+    private let lock = NSLock()
+    var recentByPID: [Int32: ([UnifiedLogEntryPayload], String?)] = [:]
+    var continuationsByPID: [Int32: AsyncStream<UnifiedLogStreamEvent>.Continuation] = [:]
+    var cancelledPIDs: [Int32] = []
+
+    func fetchRecentEntries(pid: Int32, lastWindow: String) async -> (entries: [UnifiedLogEntryPayload], statusNote: String?) {
+        lock.withLock { recentByPID[pid] ?? ([], nil) }
+    }
+
+    func streamLiveEntries(pid: Int32) -> AsyncStream<UnifiedLogStreamEvent> {
+        AsyncStream { continuation in
+            self.lock.lock()
+            self.continuationsByPID[pid] = continuation
+            self.lock.unlock()
+
+            continuation.onTermination = { _ in
+                self.lock.lock()
+                self.cancelledPIDs.append(pid)
+                self.continuationsByPID.removeValue(forKey: pid)
+                self.lock.unlock()
+            }
+        }
+    }
+
+    func hasContinuation(forPID pid: Int32) -> Bool {
+        lock.withLock { continuationsByPID[pid] != nil }
+    }
+
+    func emit(_ event: UnifiedLogStreamEvent, forPID pid: Int32) {
+        let cont = lock.withLock { continuationsByPID[pid] }
+        cont?.yield(event)
+    }
+}
+
+private final class MockDockerStreamRunner: DockerCLIRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    var executable: String? = "/opt/homebrew/bin/docker"
+    var lines: [String] = []
+
+    func resolveDockerExecutable() -> String? {
+        lock.withLock { executable }
+    }
+
+    func runCommand(executable: String, arguments: [String], currentDirectory: String?) async throws -> DockerCommandResult {
+        DockerCommandResult(exitCode: 0)
+    }
+
+    func streamEvents(executable: String, arguments: [String]) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func streamLogs(executable: String, arguments: [String]) -> AsyncThrowingStream<String, Error> {
+        let snapshotLines = lock.withLock { lines }
+        return AsyncThrowingStream { continuation in
+            for line in snapshotLines {
+                continuation.yield(line)
+            }
+            continuation.finish()
+        }
+    }
+}
+
+private actor SnapshotCollector {
+    private(set) var latest: ProcessLogSessionSnapshot = ProcessLogSessionSnapshot()
+
+    func update(_ snapshot: ProcessLogSessionSnapshot) {
+        latest = snapshot
+    }
+}
+
+@Test func processLogServiceAggregatesMultiSourceStreamsAndDetectsExternalTTYAndCancelsOnSwitch() async throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-log-svc-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let diskLog = tempDir.appendingPathComponent("app.log")
+    try "file-line-1\n".write(to: diskLog, atomically: true, encoding: .utf8)
+
+    let probe = StubLogPortProbe(openFilesByPID: [
+        101: [
+            ProcessOpenFile(fd: 1, kind: .characterDevice, path: "/dev/ttys004"),
+            ProcessOpenFile(fd: 2, kind: .characterDevice, path: "/dev/ttys004"),
+            ProcessOpenFile(fd: 4, kind: .regularFile, path: diskLog.path)
+        ],
+        202: [
+            ProcessOpenFile(fd: 1, kind: .pipe, path: ""),
+            ProcessOpenFile(fd: 2, kind: .pipe, path: "")
+        ]
+    ])
+
+    let unified = MockUnifiedLogStreamer()
+    unified.recentByPID[101] = (
+        [
+            UnifiedLogEntryPayload(
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+                severity: .info,
+                subsystem: "com.test.app",
+                category: "boot",
+                message: "unified-backfill-1"
+            )
+        ],
+        nil
+    )
+    unified.recentByPID[202] = ([], "No recent Unified Log entries recorded for PID 202.")
+
+    let dockerRunner = MockDockerStreamRunner()
+    dockerRunner.lines = ["\u{001B}[32mdocker-ready\u{001B}[0m"]
+
+    let service = ProcessLogService(
+        portProbe: probe,
+        unifiedLogStreamer: unified,
+        fileTailer: DiskFileLogTailer(pollInterval: 0.03),
+        dockerRunner: dockerRunner,
+        flushInterval: 0.01
+    )
+
+    let collector = SnapshotCollector()
+    await service.setOnUpdate { snapshot in
+        Task { await collector.update(snapshot) }
+    }
+
+    // 1. Select unsupervised host PID 101 with /dev/ttys004 + disk log + unified log
+    await service.selectTarget(.hostProcess(pid: 101))
+    for _ in 0..<40 {
+        if unified.hasContinuation(forPID: 101) { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    unified.emit(
+        .entry(UnifiedLogEntryPayload(timestamp: Date(), severity: .error, message: "unified-live-err")),
+        forPID: 101
+    )
+
+    for _ in 0..<40 {
+        let snap = await collector.latest
+        let msgs = snap.entries.map(\.message)
+        if msgs.contains("file-line-1") && msgs.contains("unified-backfill-1") && msgs.contains("unified-live-err") {
+            break
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+    }
+
+    let snap101 = await collector.latest
+    #expect(snap101.attachedTTYPath == "/dev/ttys004")
+    #expect(snap101.activeSources.contains(.unifiedLog))
+    #expect(snap101.activeSources.contains(.file(path: diskLog.path)))
+    #expect(snap101.entries.map(\.message).contains("file-line-1"))
+    #expect(snap101.entries.map(\.message).contains("unified-backfill-1"))
+    #expect(snap101.entries.map(\.message).contains("unified-live-err"))
+
+    // 2. Switch to supervised PID 202 -> cancels PID 101 unified stream and streams supervised buffer
+    var ring = LogRingBuffer(capacity: SupervisedProcess.defaultLogCapacity)
+    ring.append("\u{001B}[36msup-line-1\u{001B}[0m")
+    let supervisedProc = SupervisedProcess(
+        port: 3000,
+        workspacePath: tempDir.path,
+        command: "pnpm dev",
+        pid: 202,
+        pgid: 202,
+        state: .running,
+        logBuffer: ring
+    )
+    await service.selectTarget(.hostProcess(pid: 202), supervisedProcesses: [supervisedProc])
+
+    // Emitting a late event to PID 101 must NOT pollute PID 202
+    unified.emit(
+        .entry(UnifiedLogEntryPayload(timestamp: Date(), severity: .fault, message: "stale-101")),
+        forPID: 101
+    )
+
+    // Notify incremental supervised output
+    var updatedRing = ring
+    updatedRing.append("sup-line-2")
+    var updatedProc = supervisedProc
+    updatedProc.logBuffer = updatedRing
+    await service.notifySupervisedProcesses([updatedProc])
+
+    for _ in 0..<40 {
+        let snap = await collector.latest
+        if snap.entries.map(\.message).contains("sup-line-2") { break }
+        try await Task.sleep(nanoseconds: 25_000_000)
+    }
+
+    let snap202 = await collector.latest
+    #expect(snap202.attachedTTYPath == nil)
+    #expect(snap202.activeSources.contains(.supervised))
+    #expect(snap202.entries.map(\.message).contains("sup-line-1"))
+    #expect(snap202.entries.map(\.message).contains("sup-line-2"))
+    #expect(!snap202.entries.map(\.message).contains("stale-101"))
+    #expect(unified.cancelledPIDs.contains(101))
+
+    // 3. Clear logs clears buffer while keeping target active
+    await service.clearLogs()
+    for _ in 0..<20 {
+        if await collector.latest.entries.isEmpty { break }
+        try await Task.sleep(nanoseconds: 15_000_000)
+    }
+    #expect(await collector.latest.entries.isEmpty)
+
+    // 4. Switch to Docker container target
+    await service.selectTarget(.container(containerID: "c-db", projectName: "app", serviceName: "db"))
+    for _ in 0..<40 {
+        let snap = await collector.latest
+        if snap.entries.map(\.message).contains("docker-ready") { break }
+        try await Task.sleep(nanoseconds: 25_000_000)
+    }
+    let snapDocker = await collector.latest
+    #expect(snapDocker.activeSources == [.docker])
+    #expect(snapDocker.entries.first?.message == "docker-ready")
+    #expect(snapDocker.entries.first?.subsystem == "app")
+    #expect(snapDocker.entries.first?.category == "db")
+
+    await service.stop()
+}
+
+@Test func processLogServiceEnforcesBounded5000EntryRingBuffer() async throws {
+    let probe = StubLogPortProbe(openFilesByPID: [:])
+    let unified = MockUnifiedLogStreamer()
+    let entries = (1...5_400).map { idx in
+        UnifiedLogEntryPayload(
+            timestamp: Date(),
+            severity: .info,
+            message: "msg-\(idx)"
+        )
+    }
+    unified.recentByPID[303] = (entries, nil)
+
+    let service = ProcessLogService(
+        portProbe: probe,
+        unifiedLogStreamer: unified,
+        fileTailer: DiskFileLogTailer(),
+        dockerRunner: MockDockerStreamRunner(),
+        flushInterval: 0.01
+    )
+
+    let collector = SnapshotCollector()
+    await service.setOnUpdate { snap in
+        Task { await collector.update(snap) }
+    }
+
+    await service.selectTarget(.hostProcess(pid: 303))
+
+    for _ in 0..<40 {
+        if await collector.latest.entries.count == 5_000 { break }
+        try await Task.sleep(nanoseconds: 25_000_000)
+    }
+
+    let snap = await collector.latest
+    #expect(ProcessLogService.defaultMaxEntries == 5_000)
+    #expect(snap.entries.count == 5_000)
+    #expect(snap.entries.first?.message == "msg-401")
+    #expect(snap.entries.last?.message == "msg-5400")
+
+    await service.stop()
+}
