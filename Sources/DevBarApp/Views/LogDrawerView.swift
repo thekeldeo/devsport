@@ -24,7 +24,7 @@ struct LogDrawerView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         if let port = process?.port {
-                            Text(":\(port)")
+                            Text(":\(String(port))")
                                 .font(.system(.subheadline, design: .monospaced, weight: .semibold))
                         }
                         Text(process?.command ?? "Supervised Process")

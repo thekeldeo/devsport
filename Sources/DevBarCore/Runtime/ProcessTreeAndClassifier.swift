@@ -218,6 +218,21 @@ public enum PortClassifier {
         )
     }
 
+    public static func isEphemeralOrTestHelperPort(_ port: ListeningPort) -> Bool {
+        if PortHistoryItem.isEphemeralPort(port.port) {
+            return true
+        }
+        let lowerCmd = port.rootCommand?.lowercased() ?? ""
+        if lowerCmd.contains("xctest") || lowerCmd.contains("swiftpm-testing-helper") {
+            return true
+        }
+        let lowerExec = port.executablePath?.lowercased() ?? ""
+        if lowerExec.contains("/library/developer/") && lowerCmd.contains("python") && lowerCmd.contains(" -c ") {
+            return true
+        }
+        return false
+    }
+
     private static func matchesContainerProxy(
         name: String,
         executablePath: String?,

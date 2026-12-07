@@ -328,6 +328,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var portHistory: [PortHistoryItem]
     public var showDockerItems: Bool
     public var showRunningOnly: Bool
+    public var ignoredProcessRules: [IgnoredProcessRule]
 
     enum CodingKeys: String, CodingKey {
         case watchedWorkspaceRoots
@@ -341,6 +342,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case portHistory
         case showDockerItems
         case showRunningOnly
+        case ignoredProcessRules
     }
 
     public init(
@@ -354,7 +356,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         savedProjects: [SavedProject] = [],
         portHistory: [PortHistoryItem] = [],
         showDockerItems: Bool = false,
-        showRunningOnly: Bool = false
+        showRunningOnly: Bool = false,
+        ignoredProcessRules: [IgnoredProcessRule] = []
     ) {
         self.watchedWorkspaceRoots = Self.normalizeUniquePaths(watchedWorkspaceRoots)
         self.preferredIDEBundleID = preferredIDEBundleID
@@ -374,6 +377,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.portHistory = portHistory
         self.showDockerItems = showDockerItems
         self.showRunningOnly = showRunningOnly
+        var seenRuleIDs = Set<String>()
+        self.ignoredProcessRules = ignoredProcessRules.filter { seenRuleIDs.insert($0.id).inserted }
     }
 
     public init(from decoder: Decoder) throws {
@@ -389,6 +394,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         let portHistory = try container.decodeIfPresent([PortHistoryItem].self, forKey: .portHistory) ?? []
         let showDockerItems = try container.decodeIfPresent(Bool.self, forKey: .showDockerItems) ?? false
         let showRunningOnly = try container.decodeIfPresent(Bool.self, forKey: .showRunningOnly) ?? false
+        let ignoredProcessRules = try container.decodeIfPresent([IgnoredProcessRule].self, forKey: .ignoredProcessRules) ?? []
         self.init(
             watchedWorkspaceRoots: watchedWorkspaceRoots,
             preferredIDEBundleID: preferredIDEBundleID,
@@ -400,7 +406,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
             savedProjects: savedProjects,
             portHistory: portHistory,
             showDockerItems: showDockerItems,
-            showRunningOnly: showRunningOnly
+            showRunningOnly: showRunningOnly,
+            ignoredProcessRules: ignoredProcessRules
         )
     }
 

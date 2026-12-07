@@ -40,6 +40,12 @@ public struct RuntimeGroupID: RawRepresentable, Hashable, Equatable, Codable, Se
     }
 }
 
+public enum ConsoleGroupSelectionState: Equatable, Hashable, Sendable {
+    case none
+    case partial
+    case all
+}
+
 public enum RuntimeGroupKind: String, Codable, Equatable, Hashable, Sendable {
     case project
     case app
@@ -87,6 +93,16 @@ public struct RuntimeGroup: Equatable, Identifiable, Sendable {
     /// Number of items visible in the desktop console sidebar (processes + containers).
     public var consoleItemCount: Int {
         processes.count + containers.count
+    }
+
+    /// Ordered selectable Console sidebar items for this group (containers followed by host processes).
+    public var consoleSidebarItems: [ConsoleSidebarItem] {
+        containers.map(\.target.sidebarItem) + processes.map { .hostProcess(pid: $0.pid) }
+    }
+
+    /// Whether a Workspaces or Other group should flatten to a single top-level row in the Console sidebar.
+    public var shouldFlattenInConsoleSidebar: Bool {
+        consoleItemCount == 1
     }
 }
 

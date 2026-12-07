@@ -198,3 +198,65 @@ private final class HistoryClock: @unchecked Sendable {
     #expect(!store.preferences.portHistory.contains(where: { $0.port == 10001 }))
     #expect(store.preferences.portHistory.contains(where: { $0.port == 10002 }))
 }
+
+@MainActor
+@Test func runtimeStoreExcludesEphemeralTestAndIgnoredPortsFromHistory() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-history-ephemeral-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let ignoredRule = IgnoredProcessRule.hostProcess(
+        processName: "python3",
+        commandLine: "python3 ignored_worker.py",
+        workingDirectory: tempBase.path
+    )
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    try prefsStore.save(AppPreferences(ignoredProcessRules: [ignoredRule]))
+
+    let ephemeralPython = RawProcessInfo(
+        pid: 401,
+        ppid: 1,
+        pgid: 401,
+        uid: 501,
+        name: "Python",
+        executablePath: "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python",
+        workingDirectory: tempBase.path,
+        commandLine: "/usr/bin/python3 -u -c \"import socket; s=socket.socket()\""
+    )
+    let ignoredPython = RawProcessInfo(
+        pid: 402,
+        ppid: 1,
+        pgid: 402,
+        uid: 501,
+        name: "python3",
+        executablePath: "/usr/bin/python3",
+        workingDirectory: tempBase.path,
+        commandLine: "python3 ignored_worker.py"
+    )
+    let normalServer = RawProcessInfo(
+        pid: 403,
+        ppid: 1,
+        pgid: 403,
+        uid: 501,
+        name: "python3",
+        executablePath: "/usr/bin/python3",
+        workingDirectory: tempBase.path,
+        commandLine: "python3 -m http.server 8000"
+    )
+
+    let probe = MutableHistoryPortProbe(listenerSamples: [
+        RawPortSample(port: 63193, process: ephemeralPython, cpuPercent: 0.1),
+        RawPortSample(port: 8001, process: ignoredPython, cpuPercent: 0.1),
+        RawPortSample(port: 8000, process: normalServer, cpuPercent: 0.2)
+    ])
+
+    let store = RuntimeStore(
+        preferencesStore: prefsStore,
+        portProbe: probe,
+        dateProvider: { Date(timeIntervalSince1970: 1_700_000_000) }
+    )
+    await store.refreshNow()
+
+    #expect(store.preferences.portHistory.map(\.port) == [8000])
+}

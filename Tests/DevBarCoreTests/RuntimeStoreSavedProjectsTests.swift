@@ -200,3 +200,104 @@ import Testing
     extProcess.terminate()
     extProcess.waitUntilExit()
 }
+
+@MainActor
+@Test func runtimeStoreProjectOrganizationMoveReorderRemoveAndAddHostProcessesDeduplicates() throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-saved-org-\(UUID().uuidString)", isDirectory: true)
+    let webDir = tempBase.appendingPathComponent("web", isDirectory: true)
+    let apiDir = tempBase.appendingPathComponent("api", isDirectory: true)
+    let workerDir = tempBase.appendingPathComponent("worker", isDirectory: true)
+    try FileManager.default.createDirectory(at: webDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: apiDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: workerDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let prefsURL = tempBase.appendingPathComponent("prefs.json")
+    let prefsStore = PreferencesStore(jsonFileURL: prefsURL)
+    let store = RuntimeStore(preferencesStore: prefsStore)
+
+    let procA = SavedProjectProcess(name: "web", command: "pnpm dev", workingDirectory: webDir.path, port: 5173)
+    let procB = SavedProjectProcess(name: "api", command: "uvicorn main:app", workingDirectory: apiDir.path, port: 8000)
+    let procC = SavedProjectProcess(name: "worker", command: "python3 worker.py", workingDirectory: workerDir.path, port: nil)
+
+    let projA = store.createSavedProject(name: "Alpha", processes: [procA, procB, procC])
+    let projB = store.createSavedProject(name: "Beta", processes: [])
+
+    // 1. Reorder within Alpha: move procC before procA -> [procC, procA, procB]
+    store.reorderSavedProcess(id: procC.id, inProjectID: projA.id, beforeProcessID: procA.id)
+    var updatedA = try #require(store.savedProjects.first { $0.id == projA.id })
+    #expect(updatedA.processes.map(\.id) == [procC.id, procA.id, procB.id])
+
+    // Reorder procC to end (beforeProcessID: nil) -> [procA, procB, procC]
+    store.reorderSavedProcess(id: procC.id, inProjectID: projA.id, beforeProcessID: nil)
+    updatedA = try #require(store.savedProjects.first { $0.id == projA.id })
+    #expect(updatedA.processes.map(\.id) == [procA.id, procB.id, procC.id])
+
+    // 2. Move procB and procC from Alpha to Beta (selection follows moved item)
+    store.selectedConsoleItems = [
+        .savedProcess(projectID: projA.id, processID: procB.id)
+    ]
+    store.moveSavedProcesses(
+        [
+            ConsoleSidebarItem.savedProcess(projectID: projA.id, processID: procB.id),
+            ConsoleSidebarItem.savedProcess(projectID: projA.id, processID: procC.id)
+        ],
+        toProjectID: projB.id
+    )
+    updatedA = try #require(store.savedProjects.first { $0.id == projA.id })
+    var updatedB = try #require(store.savedProjects.first { $0.id == projB.id })
+    #expect(updatedA.processes.map(\.id) == [procA.id])
+    #expect(updatedB.processes.map(\.id) == [procB.id, procC.id])
+    #expect(store.selectedConsoleItems == [.savedProcess(projectID: projB.id, processID: procB.id)])
+
+    // 3. addHostProcesses deduplicates existing and in-batch duplicates
+    let hostWebDup = SystemProcess(
+        pid: 901,
+        name: "node",
+        commandLine: "  pnpm   dev ",
+        workingDirectory: webDir.path,
+        listeningPorts: [5173]
+    )
+    let hostAdmin = SystemProcess(
+        pid: 902,
+        name: "admin",
+        commandLine: "npm run admin",
+        workingDirectory: webDir.path,
+        listeningPorts: [4000]
+    )
+    let hostAdminDup = SystemProcess(
+        pid: 903,
+        name: "admin",
+        commandLine: "npm run admin",
+        workingDirectory: webDir.path,
+        listeningPorts: [4000]
+    )
+    store.addHostProcesses([hostWebDup, hostAdmin, hostAdminDup], toProjectID: projA.id)
+    updatedA = try #require(store.savedProjects.first { $0.id == projA.id })
+    #expect(updatedA.processes.count == 2)
+    #expect(updatedA.processes.map(\.name) == ["web", "admin"])
+
+    // 4. createSavedProject(fromHostProcesses:)
+    let createdFromHost = store.createSavedProject(fromHostProcesses: [hostAdmin, hostAdminDup], name: "Gamma")
+    #expect(createdFromHost.name == "Gamma")
+    #expect(createdFromHost.processes.count == 1)
+
+    // 5. consoleSavedProjects filters by consoleSearchQuery
+    store.consoleSearchQuery = "uvicorn"
+    #expect(store.consoleSavedProjects.map(\.project.id) == [projB.id])
+    #expect(store.consoleSavedProjects.first?.processes.map(\.process.id) == [procB.id])
+    store.consoleSearchQuery = ""
+
+    // 6. removeSavedProcesses removes from parent project and clears selection
+    store.selectedConsoleItems = [.savedProcess(projectID: projB.id, processID: procB.id)]
+    store.removeSavedProcesses([.savedProcess(projectID: projB.id, processID: procB.id)])
+    updatedB = try #require(store.savedProjects.first { $0.id == projB.id })
+    #expect(updatedB.processes.map(\.id) == [procC.id])
+    #expect(store.selectedConsoleItems.isEmpty)
+
+    // Persisted reload check
+    let reloaded = RuntimeStore(preferencesStore: prefsStore)
+    #expect(reloaded.savedProjects.first { $0.id == projA.id }?.processes.count == 2)
+    #expect(reloaded.savedProjects.first { $0.id == projB.id }?.processes.map(\.id) == [procC.id])
+}

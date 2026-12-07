@@ -21,6 +21,11 @@ struct SettingsView: View {
                 .tabItem {
                     Label("Restart Commands", systemImage: "terminal")
                 }
+
+            ignoredProcessesTab
+                .tabItem {
+                    Label("Ignored", systemImage: "eye.slash")
+                }
         }
         .padding(16)
         .frame(width: 560, height: 400)
@@ -173,6 +178,71 @@ struct SettingsView: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+    }
+
+    // MARK: - Ignored Processes Tab
+
+    private var ignoredProcessesTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Ignored Processes & Containers")
+                .font(.headline)
+
+            Text("Ignored rules hide matching processes or Docker containers from the Process Console sidebar without terminating them.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            List {
+                if store.ignoredProcessRules.isEmpty {
+                    Text("No ignored processes or containers.")
+                        .foregroundStyle(.secondary)
+                        .font(.callout)
+                } else {
+                    ForEach(store.ignoredProcessRules) { rule in
+                        HStack(spacing: 8) {
+                            Image(systemName: rule.isContainer ? "shippingbox" : "terminal")
+                                .foregroundStyle(rule.isContainer ? .cyan : .secondary)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(rule.displayTitle)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                if let subtitle = rule.displaySubtitle {
+                                    Text(subtitle)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+
+                            Spacer()
+
+                            Button("Un-ignore") {
+                                store.unignoreRule(id: rule.id)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            HStack {
+                Text("\(store.ignoredProcessRules.count) rule\(store.ignoredProcessRules.count == 1 ? "" : "s")")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button("Clear All", role: .destructive) {
+                    store.clearAllIgnoredRules()
+                }
+                .buttonStyle(.bordered)
+                .disabled(store.ignoredProcessRules.isEmpty)
+            }
         }
     }
 

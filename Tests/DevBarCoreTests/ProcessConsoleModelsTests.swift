@@ -107,3 +107,90 @@ import Testing
     #expect(try decoder.decode(ConsoleTarget.self, from: encoder.encode(target1)) == target1)
     #expect(try decoder.decode(ConsoleTarget.self, from: encoder.encode(target2)) == target2)
 }
+
+@Test func consoleSidebarItemAndDragPayloadRoundTrip() throws {
+    let projectID = UUID()
+    let processID = UUID()
+    let items: [ConsoleSidebarItem] = [
+        .savedProcess(projectID: projectID, processID: processID),
+        .hostProcess(pid: 4821),
+        .container(containerID: "c1", projectName: "saas", serviceName: "postgres")
+    ]
+
+    #expect(items[0].consoleTarget == nil)
+    #expect(items[0].savedProcessIDs?.projectID == projectID)
+    #expect(items[0].savedProcessIDs?.processID == processID)
+    #expect(items[1].consoleTarget == .hostProcess(pid: 4821))
+    #expect(items[1].hostPID == 4821)
+    #expect(items[2].consoleTarget == .container(containerID: "c1", projectName: "saas", serviceName: "postgres"))
+
+    let payload = ConsoleDragPayload(items: items)
+    let data = try JSONEncoder().encode(payload)
+    let decoded = try JSONDecoder().decode(ConsoleDragPayload.self, from: data)
+    #expect(decoded == payload)
+}
+
+@Test func ignoredProcessRuleNormalizedMatchingAndFallback() throws {
+    let webNode = SystemProcess(
+        pid: 100,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        commandLine: "  pnpm   dev  ",
+        workingDirectory: "/tmp/app/web/"
+    )
+    let apiNode = SystemProcess(
+        pid: 101,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        commandLine: "node server.js",
+        workingDirectory: "/tmp/app/api"
+    )
+    let fallbackExecProc = SystemProcess(
+        pid: 102,
+        name: "redis-server",
+        executablePath: "/opt/homebrew/bin/redis-server",
+        commandLine: nil,
+        workingDirectory: nil
+    )
+    let bareProc = SystemProcess(
+        pid: 103,
+        name: "WindowServer",
+        executablePath: nil,
+        commandLine: nil,
+        workingDirectory: nil
+    )
+
+    let webRule = IgnoredProcessRule.from(process: webNode)
+    #expect(webRule.matches(webNode))
+    #expect(!webRule.matches(apiNode))
+    #expect(!webRule.matches(containerProjectName: "saas", serviceName: "web"))
+
+    // Normalized trailing slash & whitespace still matches
+    let unnormalizedRule = IgnoredProcessRule.hostProcess(
+        processName: " node ",
+        commandLine: "pnpm dev",
+        workingDirectory: "/tmp/app/web"
+    )
+    #expect(unnormalizedRule.id == webRule.id)
+    #expect(unnormalizedRule.matches(webNode))
+
+    // ExecutablePath fallback when commandLine is nil
+    let execRule = IgnoredProcessRule.from(process: fallbackExecProc)
+    #expect(execRule.matches(fallbackExecProc))
+    #expect(!execRule.matches(apiNode))
+
+    // Name-only fallback when both workingDirectory and commandLine are empty
+    let bareRule = IgnoredProcessRule.from(process: bareProc)
+    #expect(bareRule.matches(bareProc))
+    #expect(!bareRule.matches(webNode))
+
+    // Container rule matching
+    let containerRule = IgnoredProcessRule.from(containerProjectName: "my-saas", serviceName: "postgres")
+    #expect(containerRule.matches(containerProjectName: "my-saas", serviceName: "postgres"))
+    #expect(!containerRule.matches(containerProjectName: "my-saas", serviceName: "redis"))
+    #expect(!containerRule.matches(webNode))
+
+    let encoded = try JSONEncoder().encode([webRule, containerRule])
+    let decoded = try JSONDecoder().decode([IgnoredProcessRule].self, from: encoded)
+    #expect(decoded == [webRule, containerRule])
+}

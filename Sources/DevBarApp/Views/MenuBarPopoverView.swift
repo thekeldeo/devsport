@@ -1,7 +1,6 @@
 import AppKit
 import DevBarCore
 import SwiftUI
-import UniformTypeIdentifiers
 
 private struct ContentHeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
@@ -44,9 +43,6 @@ struct MenuBarPopoverView: View {
         }
         .onDisappear {
             store.setPopoverOpen(false)
-        }
-        .sheet(item: $store.activeSavedProjectDraft) { _ in
-            SavedProjectEditorView(store: store)
         }
     }
 
@@ -143,21 +139,6 @@ struct MenuBarPopoverView: View {
             .help("Hide stopped history entries")
 
             Spacer()
-
-            Menu {
-                Button("New Project...") {
-                    store.activeSavedProjectDraft = SavedProjectEditorDraft()
-                }
-                Button("Import mprocs.yaml...") {
-                    importMprocsYAML()
-                }
-            } label: {
-                Label("Project", systemImage: "plus")
-                    .font(.caption)
-            }
-            .menuStyle(.borderedButton)
-            .controlSize(.mini)
-            .help("Create a saved project or import mprocs.yaml")
         }
     }
 
@@ -381,25 +362,6 @@ struct MenuBarPopoverView: View {
                         .controlSize(.mini)
                     }
                 }
-
-                Menu {
-                    Button("Edit...") {
-                        store.activeSavedProjectDraft = SavedProjectEditorDraft(existingProject: project)
-                    }
-                    Button("Export mprocs.yaml...") {
-                        exportMprocsYAML(for: project)
-                    }
-                    Divider()
-                    Button("Delete", role: .destructive) {
-                        store.deleteSavedProject(id: project.id)
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.caption)
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("Project actions")
             }
 
             if isExpanded {
@@ -513,7 +475,7 @@ struct MenuBarPopoverView: View {
                 .fill(row.isRunning ? (row.isDocker ? Color.cyan : Color.green) : Color.secondary.opacity(0.45))
                 .frame(width: 7, height: 7)
 
-            Text(":\(row.port)")
+            Text(":\(String(row.port))")
                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 .foregroundStyle(row.isRunning ? .primary : .secondary)
                 .frame(width: 52, alignment: .leading)
@@ -590,26 +552,6 @@ struct MenuBarPopoverView: View {
                 .disabled(!row.canRelaunch)
             }
 
-            Menu {
-                Button("New Project...") {
-                    store.saveHistoryRowAsProject(row)
-                }
-                if !store.savedProjects.isEmpty {
-                    Divider()
-                    ForEach(store.savedProjects) { project in
-                        Button("Add to \(project.name)") {
-                            store.addHistoryRow(row, toProjectID: project.id)
-                        }
-                    }
-                }
-            } label: {
-                Image(systemName: "plus.square.on.square")
-                    .font(.caption)
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("Add to Saved Project")
-
             if row.historyItem != nil && !row.isRunning {
                 Button(role: .destructive) {
                     store.removeHistoryItem(id: row.id)
@@ -623,42 +565,6 @@ struct MenuBarPopoverView: View {
             }
         }
         .padding(.vertical, 2)
-    }
-
-    // MARK: - mprocs.yaml Import / Export
-
-    private func importMprocsYAML() {
-        NSApp.activate(ignoringOtherApps: true)
-        let panel = NSOpenPanel()
-        panel.title = "Import mprocs.yaml"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [UTType.yaml, UTType(filenameExtension: "yml")].compactMap { $0 }
-
-        if panel.runModal() == .OK, let url = panel.url {
-            do {
-                _ = try store.importSavedProject(fromMprocsURL: url)
-            } catch {
-                store.lastErrorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func exportMprocsYAML(for project: SavedProject) {
-        NSApp.activate(ignoringOtherApps: true)
-        let panel = NSSavePanel()
-        panel.title = "Export \(project.name) as mprocs.yaml"
-        panel.nameFieldStringValue = "mprocs.yaml"
-        panel.allowedContentTypes = [UTType.yaml]
-
-        if panel.runModal() == .OK, let url = panel.url {
-            do {
-                try store.exportSavedProject(id: project.id, toMprocsURL: url)
-            } catch {
-                store.lastErrorMessage = error.localizedDescription
-            }
-        }
     }
 
     private func countBadge(_ count: Int) -> some View {

@@ -50,6 +50,11 @@ public struct SavedProject: Codable, Equatable, Hashable, Identifiable, Sendable
 /// Persistent record of a previously discovered non-`systemNoise` listening port.
 public struct PortHistoryItem: Codable, Equatable, Hashable, Identifiable, Sendable {
     public static let maxEntries = 200
+    public static let ephemeralPortRange: ClosedRange<UInt16> = 49152...65535
+
+    public static func isEphemeralPort(_ port: UInt16) -> Bool {
+        ephemeralPortRange.contains(port)
+    }
 
     public let id: String
     public var port: UInt16

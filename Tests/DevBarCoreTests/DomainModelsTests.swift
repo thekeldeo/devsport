@@ -130,6 +130,7 @@ import Testing
     #expect(decodedLegacy.portHistory.isEmpty)
     #expect(decodedLegacy.showDockerItems == false)
     #expect(decodedLegacy.showRunningOnly == false)
+    #expect(decodedLegacy.ignoredProcessRules.isEmpty)
 
     let procWeb = SavedProjectProcess(
         name: "web",
@@ -170,12 +171,17 @@ import Testing
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
     let store = PreferencesStore(jsonFileURL: tempDir.appendingPathComponent("prefs.json"))
+    let ignoreRules: [IgnoredProcessRule] = [
+        .hostProcess(processName: "node", commandLine: "pnpm dev", workingDirectory: "/tmp/my-saas/web"),
+        .container(projectName: "my-saas", serviceName: "redis")
+    ]
     let prefs = AppPreferences(
         watchedWorkspaceRoots: ["/tmp/code"],
         savedProjects: [project],
         portHistory: [historyItem],
         showDockerItems: true,
-        showRunningOnly: true
+        showRunningOnly: true,
+        ignoredProcessRules: ignoreRules
     )
 
     try store.save(prefs)
@@ -185,4 +191,5 @@ import Testing
     #expect(reloaded.portHistory == [historyItem])
     #expect(reloaded.showDockerItems == true)
     #expect(reloaded.showRunningOnly == true)
+    #expect(reloaded.ignoredProcessRules == ignoreRules)
 }

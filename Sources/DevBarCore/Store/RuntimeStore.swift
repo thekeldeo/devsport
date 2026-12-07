@@ -214,16 +214,36 @@ public final class RuntimeStore {
 
     // MARK: - Console State
 
+    private var isSyncingConsoleSelection: Bool = false
+
+    public var selectedConsoleItems: Set<ConsoleSidebarItem> = [] {
+        didSet {
+            guard !isSyncingConsoleSelection, selectedConsoleItems != oldValue else { return }
+            syncSelectedConsoleTargetFromItems()
+        }
+    }
+
     public var selectedConsoleTarget: ConsoleTarget? {
         didSet {
             if selectedConsoleTarget != oldValue {
                 handleConsoleTargetChanged(selectedConsoleTarget)
+            }
+            guard !isSyncingConsoleSelection else { return }
+            isSyncingConsoleSelection = true
+            defer { isSyncingConsoleSelection = false }
+            if let target = selectedConsoleTarget {
+                selectedConsoleItems = [target.sidebarItem]
+            } else {
+                selectedConsoleItems = []
             }
         }
     }
     public var consoleScope: ConsoleProcessScope = .portsAndContainers
     public var consoleSearchQuery: String = ""
     public var consoleSortOrder: ConsoleSortOrder = .cpu
+    public var showIgnoredConsoleItems: Bool = false
+    public var consoleDropTargetedProjectID: UUID? = nil
+    public var consoleDropTargetedProcessID: UUID? = nil
 
     public private(set) var logSession: ProcessLogSessionSnapshot = ProcessLogSessionSnapshot()
     public var logSearchQuery: String = ""
@@ -475,6 +495,8 @@ public final class RuntimeStore {
         self.repositories = await repoIndex.allRepositories()
         self.hostPorts = resolvedPorts
         recordPortHistory(for: allCombinedPorts, at: dateProvider())
+        pruneStaleConsoleSelection(includeAllProcesses: includeAllProcesses)
+        syncSingleSelectedSavedProcessTargetIfNeeded()
         self.refreshCount += 1
     }
 
@@ -613,7 +635,21 @@ public final class RuntimeStore {
         var didMutateInMemory = false
         var needsDiskPersist = false
 
-        for port in ports where port.tier != .systemNoise {
+        for port in ports where port.tier != .systemNoise && !PortClassifier.isEphemeralOrTestHelperPort(port) {
+            if port.source == .hostProcess {
+                let effectiveCmd = port.rootCommand ?? port.executablePath
+                let effectiveDir = port.rootWorkingDirectory ?? port.workingDirectory
+                let isIgnoredHost = preferences.ignoredProcessRules.contains { rule in
+                    rule.matchesHostProcess(
+                        name: port.processName,
+                        commandLine: effectiveCmd,
+                        workingDirectory: effectiveDir
+                    )
+                }
+                if isIgnoredHost {
+                    continue
+                }
+            }
             let workingDirectory = PortHistoryItem.normalizeWorkingDirectory(
                 port.workspaceID ?? port.rootWorkingDirectory ?? port.workingDirectory
             )
@@ -782,6 +818,12 @@ public final class RuntimeStore {
         preferences.savedProjects.removeAll { $0.id == id }
         guard preferences.savedProjects.count != before else { return }
         preferences.groupExpansionOverrides.removeValue(forKey: RuntimeGroupID.savedProject(id: id).rawValue)
+        let remaining = selectedConsoleItems.filter { item in
+            item.savedProcessIDs?.projectID != id
+        }
+        if remaining != selectedConsoleItems {
+            selectedConsoleItems = remaining
+        }
         persistPreferencesSilently()
     }
 
@@ -790,17 +832,287 @@ public final class RuntimeStore {
             return
         }
         var project = preferences.savedProjects[index]
-        let alreadyExists = project.processes.contains { existing in
-            CanonicalPath.resolve(existing.workingDirectory) == CanonicalPath.resolve(process.workingDirectory)
-                && PortHistoryItem.normalizeCommand(existing.command) == PortHistoryItem.normalizeCommand(process.command)
-                && existing.port == process.port
-        }
-        if !alreadyExists {
+        if !Self.project(project, containsEquivalentProcess: process) {
             project.processes.append(process)
             project.updatedAt = dateProvider()
             preferences.savedProjects[index] = project
             persistPreferencesSilently()
         }
+    }
+
+    private nonisolated static func project(
+        _ project: SavedProject,
+        containsEquivalentProcess process: SavedProjectProcess
+    ) -> Bool {
+        let targetDir = PortHistoryItem.normalizeWorkingDirectory(process.workingDirectory)
+        let targetCmd = PortHistoryItem.normalizeCommand(process.command)
+        return project.processes.contains { existing in
+            PortHistoryItem.normalizeWorkingDirectory(existing.workingDirectory) == targetDir
+                && PortHistoryItem.normalizeCommand(existing.command) == targetCmd
+                && existing.port == process.port
+        }
+    }
+
+    public nonisolated static func processDefinition(from process: SystemProcess) -> SavedProjectProcess {
+        let cwd = PortHistoryItem.normalizeWorkingDirectory(process.workingDirectory) ?? ""
+        let cmd = PortHistoryItem.normalizeCommand(process.commandLine ?? process.executablePath) ?? ""
+        let trimmedName = process.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = process.listeningPorts.first
+        let name: String
+        if !trimmedName.isEmpty {
+            name = trimmedName
+        } else if let port {
+            name = "port-\(port)"
+        } else {
+            name = "pid-\(process.pid)"
+        }
+        return SavedProjectProcess(
+            name: name,
+            command: cmd,
+            workingDirectory: cwd,
+            port: port
+        )
+    }
+
+    public func resolvedProcessDefinition(forHostPID pid: Int32) -> SavedProjectProcess? {
+        let proc = allProcesses.first(where: { $0.pid == pid })
+        let matchingPort = hostPorts.first(where: { $0.pid == pid || $0.rootPID == pid })
+
+        if let proc {
+            if let matchingPort {
+                let overrideCmd = matchingPort.workspaceID.flatMap { preferences.restartCommand(forWorkspace: $0) }
+                let cmd = PortHistoryItem.normalizeCommand(
+                    overrideCmd ?? matchingPort.rootCommand ?? proc.commandLine ?? proc.executablePath
+                ) ?? ""
+                let cwd = PortHistoryItem.normalizeWorkingDirectory(
+                    matchingPort.workspaceID
+                        ?? matchingPort.rootWorkingDirectory
+                        ?? matchingPort.workingDirectory
+                        ?? proc.workingDirectory
+                ) ?? ""
+                let trimmedName = proc.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let port = proc.listeningPorts.first ?? matchingPort.port
+                return SavedProjectProcess(
+                    name: trimmedName.isEmpty ? matchingPort.processName : trimmedName,
+                    command: cmd,
+                    workingDirectory: cwd,
+                    port: port
+                )
+            }
+            return Self.processDefinition(from: proc)
+        }
+
+        if let matchingPort {
+            return Self.processDefinition(from: matchingPort)
+        }
+        return nil
+    }
+
+    @discardableResult
+    public func createSavedProject(fromHostProcesses processes: [SystemProcess], name: String? = nil) -> SavedProject {
+        var built: [SavedProjectProcess] = []
+        for proc in processes {
+            let candidate = resolvedProcessDefinition(forHostPID: proc.pid) ?? Self.processDefinition(from: proc)
+            let targetDir = PortHistoryItem.normalizeWorkingDirectory(candidate.workingDirectory)
+            let targetCmd = PortHistoryItem.normalizeCommand(candidate.command)
+            let duplicate = built.contains { existing in
+                PortHistoryItem.normalizeWorkingDirectory(existing.workingDirectory) == targetDir
+                    && PortHistoryItem.normalizeCommand(existing.command) == targetCmd
+                    && existing.port == candidate.port
+            }
+            if !duplicate {
+                built.append(candidate)
+            }
+        }
+
+        let explicitName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName: String
+        if let explicitName, !explicitName.isEmpty {
+            resolvedName = explicitName
+        } else if let firstDir = built.first(where: { !$0.workingDirectory.isEmpty })?.workingDirectory {
+            let folderName = URL(fileURLWithPath: firstDir).lastPathComponent
+            resolvedName = (folderName.isEmpty || folderName == "/")
+                ? (built.first?.name ?? "New Project")
+                : folderName
+        } else {
+            resolvedName = built.first?.name ?? "New Project"
+        }
+
+        return createSavedProject(name: resolvedName, processes: built)
+    }
+
+    public func addHostProcesses(_ processes: [SystemProcess], toProjectID projectID: UUID) {
+        guard let index = preferences.savedProjects.firstIndex(where: { $0.id == projectID }) else {
+            return
+        }
+        var project = preferences.savedProjects[index]
+        var addedAny = false
+        for proc in processes {
+            let candidate = resolvedProcessDefinition(forHostPID: proc.pid) ?? Self.processDefinition(from: proc)
+            if !Self.project(project, containsEquivalentProcess: candidate) {
+                project.processes.append(candidate)
+                addedAny = true
+            }
+        }
+        guard addedAny else { return }
+        project.updatedAt = dateProvider()
+        preferences.savedProjects[index] = project
+        persistPreferencesSilently()
+    }
+
+    public func moveSavedProcesses<S: Sequence>(
+        _ items: S,
+        toProjectID targetProjectID: UUID,
+        beforeProcessID: UUID? = nil
+    ) where S.Element == ConsoleSidebarItem {
+        guard preferences.savedProjects.contains(where: { $0.id == targetProjectID }) else {
+            return
+        }
+
+        var refsToMove: [(projectID: UUID, processID: UUID)] = []
+        var seenIDs = Set<UUID>()
+        for item in items {
+            guard let ref = item.savedProcessIDs,
+                  ref.projectID != targetProjectID,
+                  seenIDs.insert(ref.processID).inserted else {
+                continue
+            }
+            refsToMove.append(ref)
+        }
+        guard !refsToMove.isEmpty else { return }
+
+        let now = dateProvider()
+        var extracted: [SavedProjectProcess] = []
+        var movedPairs: [(oldProjectID: UUID, processID: UUID)] = []
+
+        for ref in refsToMove {
+            guard let srcIdx = preferences.savedProjects.firstIndex(where: { $0.id == ref.projectID }),
+                  let procIdx = preferences.savedProjects[srcIdx].processes.firstIndex(where: { $0.id == ref.processID }) else {
+                continue
+            }
+            let proc = preferences.savedProjects[srcIdx].processes.remove(at: procIdx)
+            preferences.savedProjects[srcIdx].updatedAt = now
+            extracted.append(proc)
+            movedPairs.append((oldProjectID: ref.projectID, processID: ref.processID))
+        }
+
+        guard !extracted.isEmpty,
+              let targetIdx = preferences.savedProjects.firstIndex(where: { $0.id == targetProjectID }) else {
+            return
+        }
+
+        var targetProject = preferences.savedProjects[targetIdx]
+        var toInsert: [SavedProjectProcess] = []
+        for proc in extracted where !Self.project(targetProject, containsEquivalentProcess: proc) {
+            toInsert.append(proc)
+        }
+
+        if let beforeProcessID,
+           let insertIdx = targetProject.processes.firstIndex(where: { $0.id == beforeProcessID }) {
+            targetProject.processes.insert(contentsOf: toInsert, at: insertIdx)
+        } else {
+            targetProject.processes.append(contentsOf: toInsert)
+        }
+        targetProject.updatedAt = now
+        preferences.savedProjects[targetIdx] = targetProject
+
+        var updatedSelection = selectedConsoleItems
+        var selectionChanged = false
+        for pair in movedPairs {
+            let oldItem = ConsoleSidebarItem.savedProcess(projectID: pair.oldProjectID, processID: pair.processID)
+            if updatedSelection.remove(oldItem) != nil {
+                if toInsert.contains(where: { $0.id == pair.processID }) {
+                    updatedSelection.insert(.savedProcess(projectID: targetProjectID, processID: pair.processID))
+                }
+                selectionChanged = true
+            }
+        }
+        if selectionChanged {
+            selectedConsoleItems = updatedSelection
+        }
+
+        persistPreferencesSilently()
+    }
+
+    public func reorderSavedProcess(
+        id processID: UUID,
+        inProjectID projectID: UUID,
+        beforeProcessID targetProcessID: UUID?
+    ) {
+        guard targetProcessID != processID,
+              let projectIdx = preferences.savedProjects.firstIndex(where: { $0.id == projectID }),
+              let sourceIdx = preferences.savedProjects[projectIdx].processes.firstIndex(where: { $0.id == processID }) else {
+            return
+        }
+
+        var project = preferences.savedProjects[projectIdx]
+        let moving = project.processes.remove(at: sourceIdx)
+
+        if let targetProcessID,
+           let destIdx = project.processes.firstIndex(where: { $0.id == targetProcessID }) {
+            project.processes.insert(moving, at: destIdx)
+        } else {
+            project.processes.append(moving)
+        }
+
+        project.updatedAt = dateProvider()
+        preferences.savedProjects[projectIdx] = project
+        persistPreferencesSilently()
+    }
+
+    public func removeSavedProcesses<S: Sequence>(_ items: S) where S.Element == ConsoleSidebarItem {
+        var idsByProject: [UUID: Set<UUID>] = [:]
+        for item in items {
+            if let ref = item.savedProcessIDs {
+                idsByProject[ref.projectID, default: []].insert(ref.processID)
+            }
+        }
+        guard !idsByProject.isEmpty else { return }
+
+        let now = dateProvider()
+        var didModify = false
+        for (projectID, processIDs) in idsByProject {
+            guard let idx = preferences.savedProjects.firstIndex(where: { $0.id == projectID }) else { continue }
+            let before = preferences.savedProjects[idx].processes.count
+            preferences.savedProjects[idx].processes.removeAll { processIDs.contains($0.id) }
+            if preferences.savedProjects[idx].processes.count != before {
+                preferences.savedProjects[idx].updatedAt = now
+                didModify = true
+            }
+        }
+        guard didModify else { return }
+
+        let remaining = selectedConsoleItems.filter { item in
+            guard let ref = item.savedProcessIDs else { return true }
+            return !(idsByProject[ref.projectID]?.contains(ref.processID) ?? false)
+        }
+        if remaining != selectedConsoleItems {
+            selectedConsoleItems = remaining
+        }
+        persistPreferencesSilently()
+    }
+
+    public func openCreateProjectEditor(fromHostProcesses processes: [SystemProcess]) {
+        var drafts: [SavedProjectProcessDraft] = []
+        var seen = Set<String>()
+        for proc in processes {
+            let def = resolvedProcessDefinition(forHostPID: proc.pid) ?? Self.processDefinition(from: proc)
+            let key = "\(def.workingDirectory)::\(def.port.map(String.init) ?? "")::\(def.command)"
+            if seen.insert(key).inserted {
+                drafts.append(SavedProjectProcessDraft(from: def))
+            }
+        }
+        var draft = SavedProjectEditorDraft()
+        if let firstDir = drafts.first(where: { !$0.workingDirectory.isEmpty })?.workingDirectory {
+            let folderName = URL(fileURLWithPath: firstDir).lastPathComponent
+            if !folderName.isEmpty && folderName != "/" {
+                draft.name = folderName
+            }
+        }
+        if !drafts.isEmpty {
+            draft.processes = drafts
+        }
+        activeSavedProjectDraft = draft
     }
 
     public nonisolated static func processDefinition(from port: ListeningPort) -> SavedProjectProcess {
@@ -1157,6 +1469,15 @@ public final class RuntimeStore {
     }
 
     public func openConsole(forSavedProcess process: SavedProjectProcess) {
+        if let project = preferences.savedProjects.first(where: { $0.processes.contains(where: { $0.id == process.id }) }) {
+            let groupID = RuntimeGroupID.savedProject(id: project.id)
+            if !isGroupExpanded(groupID, kind: .project) {
+                setGroupExpanded(groupID, true)
+            }
+            selectedConsoleItems = [.savedProcess(projectID: project.id, processID: process.id)]
+            openConsoleWindow()
+            return
+        }
         if let livePort = matchingLivePort(for: process) {
             openConsole(for: livePort)
         } else if let sup = matchingSupervisedProcess(for: process), let pid = sup.pid, pid > 0 {
@@ -1586,11 +1907,145 @@ public final class RuntimeStore {
         return false
     }
 
+    public var consoleSavedProjects: [SavedProjectProjection] {
+        let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return preferences.savedProjects.compactMap { project in
+            var processStates = project.processes.map { proc in
+                SavedProjectProcessRuntimeState(
+                    process: proc,
+                    livePort: matchingLivePort(for: proc),
+                    supervisedProcess: matchingSupervisedProcess(for: proc)
+                )
+            }
+            if !trimmed.isEmpty {
+                let projectMatches = project.name.lowercased().contains(trimmed)
+                if !projectMatches {
+                    processStates = processStates.filter { state in
+                        Self.savedProcessState(state, matchesQuery: trimmed)
+                    }
+                    guard !processStates.isEmpty else {
+                        return nil
+                    }
+                }
+            }
+            return SavedProjectProjection(project: project, processes: processStates)
+        }
+    }
+
+    public var ignoredProcessRules: [IgnoredProcessRule] {
+        preferences.ignoredProcessRules
+    }
+
+    public func isIgnored(_ process: SystemProcess) -> Bool {
+        preferences.ignoredProcessRules.contains { $0.matches(process) }
+    }
+
+    public func isIgnored(_ container: ConsoleSidebarContainerItem) -> Bool {
+        preferences.ignoredProcessRules.contains { $0.matches(container) }
+    }
+
+    public func matchingIgnoredRule(for process: SystemProcess) -> IgnoredProcessRule? {
+        preferences.ignoredProcessRules.first { $0.matches(process) }
+    }
+
+    public func matchingIgnoredRule(for container: ConsoleSidebarContainerItem) -> IgnoredProcessRule? {
+        preferences.ignoredProcessRules.first { $0.matches(container) }
+    }
+
+    public func isIgnored(_ item: ConsoleSidebarItem) -> Bool {
+        switch item {
+        case .savedProcess:
+            return false
+        case let .hostProcess(pid):
+            guard let proc = resolveHostProcess(pid: pid) else { return false }
+            return isIgnored(proc)
+        case let .container(_, projectName, serviceName):
+            return preferences.ignoredProcessRules.contains {
+                $0.matches(containerProjectName: projectName, serviceName: serviceName)
+            }
+        }
+    }
+
+    public func ignoreConsoleItems<S: Sequence>(_ items: S) where S.Element == ConsoleSidebarItem {
+        var newRules: [IgnoredProcessRule] = []
+        var existingIDs = Set(preferences.ignoredProcessRules.map(\.id))
+        var ignoredSidebarItems = Set<ConsoleSidebarItem>()
+
+        for item in items {
+            switch item {
+            case .savedProcess:
+                continue
+            case let .hostProcess(pid):
+                guard let proc = resolveHostProcess(pid: pid) else { continue }
+                let rule = IgnoredProcessRule.from(process: proc)
+                if existingIDs.insert(rule.id).inserted {
+                    newRules.append(rule)
+                }
+                ignoredSidebarItems.insert(item)
+            case let .container(_, projectName, serviceName):
+                let rule = IgnoredProcessRule.from(containerProjectName: projectName, serviceName: serviceName)
+                if existingIDs.insert(rule.id).inserted {
+                    newRules.append(rule)
+                }
+                ignoredSidebarItems.insert(item)
+            }
+        }
+
+        if !newRules.isEmpty {
+            preferences.ignoredProcessRules.append(contentsOf: newRules)
+            persistPreferencesSilently()
+        }
+
+        if !showIgnoredConsoleItems && !ignoredSidebarItems.isEmpty {
+            let remaining = selectedConsoleItems.subtracting(ignoredSidebarItems)
+            if remaining != selectedConsoleItems {
+                selectedConsoleItems = remaining
+            }
+        }
+    }
+
+    public func unignoreConsoleItems<S: Sequence>(_ items: S) where S.Element == ConsoleSidebarItem {
+        var ruleIDsToRemove = Set<String>()
+        for item in items {
+            switch item {
+            case .savedProcess:
+                continue
+            case let .hostProcess(pid):
+                if let proc = resolveHostProcess(pid: pid),
+                   let rule = matchingIgnoredRule(for: proc) {
+                    ruleIDsToRemove.insert(rule.id)
+                }
+            case let .container(_, projectName, serviceName):
+                for rule in preferences.ignoredProcessRules where rule.matches(containerProjectName: projectName, serviceName: serviceName) {
+                    ruleIDsToRemove.insert(rule.id)
+                }
+            }
+        }
+        guard !ruleIDsToRemove.isEmpty else { return }
+        preferences.ignoredProcessRules.removeAll { ruleIDsToRemove.contains($0.id) }
+        persistPreferencesSilently()
+    }
+
+    public func unignoreRule(id: String) {
+        let before = preferences.ignoredProcessRules.count
+        preferences.ignoredProcessRules.removeAll { $0.id == id }
+        guard preferences.ignoredProcessRules.count != before else { return }
+        persistPreferencesSilently()
+    }
+
+    public func clearAllIgnoredRules() {
+        guard !preferences.ignoredProcessRules.isEmpty else { return }
+        preferences.ignoredProcessRules.removeAll()
+        persistPreferencesSilently()
+    }
+
     public var consoleRuntimeLayout: (projects: [RuntimeGroup], other: [RuntimeGroup]) {
         let scoped = sortConsoleProcesses(scopedConsoleProcesses())
+        let visibleProcesses = showIgnoredConsoleItems ? scoped : scoped.filter { !isIgnored($0) }
+        let visibleContainers = showIgnoredConsoleItems ? allConsoleContainers : allConsoleContainers.filter { !isIgnored($0) }
         let base = buildRuntimeLayout(
-            processes: scoped,
-            containers: allConsoleContainers,
+            processes: visibleProcesses,
+            containers: visibleContainers,
             includePorts: false
         )
         let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1991,6 +2446,34 @@ public final class RuntimeStore {
         selectedConsoleTarget = target
     }
 
+    public func selectConsoleGroup(_ group: RuntimeGroup, additive: Bool = false) {
+        let groupItems = Set(group.consoleSidebarItems)
+        guard !groupItems.isEmpty else { return }
+
+        if additive {
+            if groupItems.isSubset(of: selectedConsoleItems) {
+                selectedConsoleItems.subtract(groupItems)
+            } else {
+                selectedConsoleItems.formUnion(groupItems)
+            }
+        } else {
+            selectedConsoleItems = groupItems
+        }
+    }
+
+    public func consoleGroupSelectionState(_ group: RuntimeGroup) -> ConsoleGroupSelectionState {
+        let groupItems = Set(group.consoleSidebarItems)
+        guard !groupItems.isEmpty else { return .none }
+        let selectedCount = groupItems.intersection(selectedConsoleItems).count
+        if selectedCount == 0 {
+            return .none
+        }
+        if selectedCount == groupItems.count {
+            return .all
+        }
+        return .partial
+    }
+
     public func openConsole(for target: ConsoleTarget) {
         expandGroup(containing: target)
         selectedConsoleTarget = target
@@ -2159,13 +2642,14 @@ public final class RuntimeStore {
 
     public var filteredConsoleProcesses: [SystemProcess] {
         let scoped = scopedConsoleProcesses()
+        let visible = showIgnoredConsoleItems ? scoped : scoped.filter { !isIgnored($0) }
         let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let queried = trimmed.isEmpty ? scoped : scoped.filter { Self.process($0, matchesQuery: trimmed) }
+        let queried = trimmed.isEmpty ? visible : visible.filter { Self.process($0, matchesQuery: trimmed) }
         return sortConsoleProcesses(queried)
     }
 
     public var filteredConsoleContainers: [ConsoleSidebarContainerItem] {
-        let items = allConsoleContainers
+        let items = showIgnoredConsoleItems ? allConsoleContainers : allConsoleContainers.filter { !isIgnored($0) }
         let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return items }
         return items.filter { Self.container($0, matchesQuery: trimmed) }
@@ -2187,8 +2671,22 @@ public final class RuntimeStore {
         }
     }
 
-    public var selectedConsoleProcess: SystemProcess? {
-        guard case let .hostProcess(pid) = selectedConsoleTarget else { return nil }
+    public var selectedSavedProcessState: (project: SavedProject, state: SavedProjectProcessRuntimeState)? {
+        guard selectedConsoleItems.count == 1,
+              case let .savedProcess(projectID, processID) = selectedConsoleItems.first,
+              let project = preferences.savedProjects.first(where: { $0.id == projectID }),
+              let proc = project.processes.first(where: { $0.id == processID }) else {
+            return nil
+        }
+        let state = SavedProjectProcessRuntimeState(
+            process: proc,
+            livePort: matchingLivePort(for: proc),
+            supervisedProcess: matchingSupervisedProcess(for: proc)
+        )
+        return (project: project, state: state)
+    }
+
+    public func resolveHostProcess(pid: Int32) -> SystemProcess? {
         if let found = allProcesses.first(where: { $0.pid == pid }) {
             return found
         }
@@ -2209,6 +2707,98 @@ public final class RuntimeStore {
             )
         }
         return nil
+    }
+
+    public var selectedConsoleProcess: SystemProcess? {
+        guard case let .hostProcess(pid) = selectedConsoleTarget else { return nil }
+        return resolveHostProcess(pid: pid)
+    }
+
+    private func resolveConsoleTarget(for item: ConsoleSidebarItem) -> ConsoleTarget? {
+        switch item {
+        case let .hostProcess(pid):
+            return .hostProcess(pid: pid)
+        case let .container(containerID, projectName, serviceName):
+            return .container(containerID: containerID, projectName: projectName, serviceName: serviceName)
+        case let .savedProcess(projectID, processID):
+            guard let project = preferences.savedProjects.first(where: { $0.id == projectID }),
+                  let proc = project.processes.first(where: { $0.id == processID }) else {
+                return nil
+            }
+            if let livePort = matchingLivePort(for: proc) {
+                if livePort.source == .composeService {
+                    return resolveContainerTarget(for: livePort)
+                }
+                if let sup = supervisedLog(for: livePort), let pid = sup.pid, pid > 0 {
+                    return .hostProcess(pid: pid)
+                }
+                if livePort.pid > 0 {
+                    return .hostProcess(pid: livePort.pid)
+                }
+            }
+            if let sup = matchingSupervisedProcess(for: proc),
+               sup.state == .running || sup.state == .starting,
+               let pid = sup.pid,
+               pid > 0 {
+                return .hostProcess(pid: pid)
+            }
+            return nil
+        }
+    }
+
+    private func syncSelectedConsoleTargetFromItems() {
+        let resolved: ConsoleTarget?
+        if selectedConsoleItems.count == 1, let single = selectedConsoleItems.first {
+            resolved = resolveConsoleTarget(for: single)
+        } else {
+            resolved = nil
+        }
+        isSyncingConsoleSelection = true
+        defer { isSyncingConsoleSelection = false }
+        selectedConsoleTarget = resolved
+    }
+
+    private func syncSingleSelectedSavedProcessTargetIfNeeded() {
+        guard selectedConsoleItems.count == 1,
+              let single = selectedConsoleItems.first,
+              case .savedProcess = single else {
+            return
+        }
+        let resolved = resolveConsoleTarget(for: single)
+        if resolved != selectedConsoleTarget {
+            isSyncingConsoleSelection = true
+            defer { isSyncingConsoleSelection = false }
+            selectedConsoleTarget = resolved
+        }
+    }
+
+    private func pruneStaleConsoleSelection(includeAllProcesses: Bool) {
+        guard includeAllProcesses, !selectedConsoleItems.isEmpty else { return }
+        let activeSupervisedPIDs = Set(
+            supervisedProcesses
+                .filter { $0.state == .running || $0.state == .starting }
+                .compactMap(\.pid)
+        )
+        let livePIDs = Set(allProcesses.map(\.pid))
+            .union(hostPorts.map(\.pid))
+            .union(activeSupervisedPIDs)
+        let liveContainerIDs = Set(allConsoleContainers.map(\.containerID))
+
+        let filtered = selectedConsoleItems.filter { item in
+            switch item {
+            case let .savedProcess(projectID, processID):
+                return preferences.savedProjects.contains { proj in
+                    proj.id == projectID && proj.processes.contains { $0.id == processID }
+                }
+            case let .hostProcess(pid):
+                return livePIDs.contains(pid)
+            case let .container(containerID, _, _):
+                return liveContainerIDs.contains(containerID)
+            }
+        }
+        if filtered != selectedConsoleItems {
+            selectedConsoleItems = filtered
+        }
     }
 
     public var selectedConsoleContainer: ConsoleSidebarContainerItem? {
@@ -2301,6 +2891,85 @@ public final class RuntimeStore {
             pgid: proc.pgid,
             port: proc.listeningPorts.first
         )
+        await refreshNow()
+    }
+
+    public func terminateHostProcesses<S: Sequence>(_ pids: S) async where S.Element == Int32 {
+        for pid in Set(pids) {
+            guard let proc = resolveHostProcess(pid: pid) else { continue }
+            _ = await supervisor.terminateTargets(
+                pid: proc.pid,
+                rootPID: proc.pid,
+                pgid: proc.pgid,
+                port: proc.listeningPorts.first
+            )
+        }
+        self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+        await refreshNow()
+    }
+
+    public func startSavedProcesses(_ refs: [(projectID: UUID, processID: UUID)]) async {
+        await ensureLogServiceCallbackConfigured()
+        await ensureSupervisorCallbackConfigured()
+
+        for ref in refs {
+            guard let project = preferences.savedProjects.first(where: { $0.id == ref.projectID }),
+                  let proc = project.processes.first(where: { $0.id == ref.processID }) else {
+                continue
+            }
+            let livePort = matchingLivePort(for: proc)
+            let supervised = matchingSupervisedProcess(for: proc)
+            let isRunning = livePort != nil || supervised?.state == .running || supervised?.state == .starting
+            guard !isRunning else { continue }
+            let trimmedCmd = proc.command.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedCmd.isEmpty, !proc.workingDirectory.isEmpty else { continue }
+            busySavedProcessIDs.insert(proc.id)
+            defer { busySavedProcessIDs.remove(proc.id) }
+            do {
+                _ = try await supervisor.launchSupervised(
+                    command: trimmedCmd,
+                    workingDirectory: proc.workingDirectory,
+                    port: proc.port
+                )
+            } catch {
+                lastErrorMessage = error.localizedDescription
+            }
+        }
+        self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        await refreshNow()
+    }
+
+    public func stopSavedProcesses(_ refs: [(projectID: UUID, processID: UUID)]) async {
+        var supervisedIDs: [String] = []
+        var externalPorts: [ListeningPort] = []
+
+        for ref in refs {
+            guard let project = preferences.savedProjects.first(where: { $0.id == ref.projectID }),
+                  let proc = project.processes.first(where: { $0.id == ref.processID }) else {
+                continue
+            }
+            if let sup = matchingSupervisedProcess(for: proc),
+               sup.state == .running || sup.state == .starting {
+                supervisedIDs.append(sup.id)
+            } else if let livePort = matchingLivePort(for: proc) {
+                externalPorts.append(livePort)
+            }
+        }
+
+        if !supervisedIDs.isEmpty {
+            _ = await supervisor.terminateSupervised(ids: supervisedIDs)
+        }
+        if !externalPorts.isEmpty {
+            await withTaskGroup(of: Void.self) { group in
+                for port in externalPorts {
+                    group.addTask {
+                        _ = await self.supervisor.terminate(port: port)
+                    }
+                }
+            }
+        }
+        self.supervisedProcesses = await supervisor.allSupervisedProcesses()
         await refreshNow()
     }
 

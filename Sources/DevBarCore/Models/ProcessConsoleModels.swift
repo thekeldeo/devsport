@@ -1,5 +1,7 @@
+import CoreTransferable
 import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
 public struct ProcessOpenFile: Codable, Equatable, Hashable, Sendable {
     public enum Kind: String, Codable, Equatable, Hashable, Sendable {
@@ -271,5 +273,189 @@ public enum ConsoleTarget: Codable, Equatable, Hashable, Identifiable, Sendable 
             return containerID
         }
         return nil
+    }
+
+    public var sidebarItem: ConsoleSidebarItem {
+        switch self {
+        case let .hostProcess(pid):
+            return .hostProcess(pid: pid)
+        case let .container(containerID, projectName, serviceName):
+            return .container(containerID: containerID, projectName: projectName, serviceName: serviceName)
+        }
+    }
+}
+
+/// Unified selection item in the Desktop App Console sidebar across Saved Projects, live host processes, and containers.
+public enum ConsoleSidebarItem: Codable, Equatable, Hashable, Identifiable, Sendable {
+    case savedProcess(projectID: UUID, processID: UUID)
+    case hostProcess(pid: Int32)
+    case container(containerID: String, projectName: String, serviceName: String)
+
+    public var id: String {
+        switch self {
+        case let .savedProcess(projectID, processID):
+            return "saved:\(projectID.uuidString):\(processID.uuidString)"
+        case let .hostProcess(pid):
+            return "pid:\(pid)"
+        case let .container(containerID, _, _):
+            return "container:\(containerID)"
+        }
+    }
+
+    public var consoleTarget: ConsoleTarget? {
+        switch self {
+        case .savedProcess:
+            return nil
+        case let .hostProcess(pid):
+            return .hostProcess(pid: pid)
+        case let .container(containerID, projectName, serviceName):
+            return .container(containerID: containerID, projectName: projectName, serviceName: serviceName)
+        }
+    }
+
+    public var savedProcessIDs: (projectID: UUID, processID: UUID)? {
+        if case let .savedProcess(projectID, processID) = self {
+            return (projectID, processID)
+        }
+        return nil
+    }
+
+    public var hostPID: Int32? {
+        if case let .hostProcess(pid) = self {
+            return pid
+        }
+        return nil
+    }
+}
+
+/// Transferable payload for in-app drag-and-drop of one or more sidebar items.
+public struct ConsoleDragPayload: Codable, Equatable, Hashable, Transferable, Sendable {
+    public var items: [ConsoleSidebarItem]
+
+    public init(items: [ConsoleSidebarItem]) {
+        self.items = items
+    }
+
+    public static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: .json)
+    }
+}
+
+/// Persistent rule for hiding live host processes or Docker containers from the Console sidebar without terminating them.
+public enum IgnoredProcessRule: Codable, Equatable, Hashable, Identifiable, Sendable {
+    case hostProcess(processName: String, commandLine: String?, workingDirectory: String?)
+    case container(projectName: String, serviceName: String)
+
+    public var id: String {
+        switch self {
+        case let .hostProcess(processName, commandLine, workingDirectory):
+            let name = Self.normalizeName(processName)
+            let dir = PortHistoryItem.normalizeWorkingDirectory(workingDirectory) ?? ""
+            let cmd = PortHistoryItem.normalizeCommand(commandLine) ?? ""
+            return "host::\(name)::\(dir)::\(cmd)"
+        case let .container(projectName, serviceName):
+            let proj = Self.normalizeName(projectName)
+            let svc = Self.normalizeName(serviceName)
+            return "container::\(proj)::\(svc)"
+        }
+    }
+
+    public var isContainer: Bool {
+        if case .container = self { return true }
+        return false
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case let .hostProcess(processName, _, _):
+            return Self.normalizeName(processName)
+        case let .container(projectName, serviceName):
+            return "\(Self.normalizeName(projectName)) / \(Self.normalizeName(serviceName))"
+        }
+    }
+
+    public var displaySubtitle: String? {
+        switch self {
+        case let .hostProcess(_, commandLine, workingDirectory):
+            let dir = PortHistoryItem.normalizeWorkingDirectory(workingDirectory)
+            let cmd = PortHistoryItem.normalizeCommand(commandLine)
+            let parts = [dir, cmd].compactMap { value -> String? in
+                guard let value, !value.isEmpty else { return nil }
+                return value
+            }
+            return parts.isEmpty ? "Matches process name only" : parts.joined(separator: " • ")
+        case .container:
+            return "Docker Compose container"
+        }
+    }
+
+    public static func from(process: SystemProcess) -> IgnoredProcessRule {
+        let name = normalizeName(process.name)
+        let cmd = PortHistoryItem.normalizeCommand(process.commandLine ?? process.executablePath)
+        let dir = PortHistoryItem.normalizeWorkingDirectory(process.workingDirectory)
+        return .hostProcess(processName: name, commandLine: cmd, workingDirectory: dir)
+    }
+
+    public static func from(containerProjectName: String, serviceName: String) -> IgnoredProcessRule {
+        .container(
+            projectName: normalizeName(containerProjectName),
+            serviceName: normalizeName(serviceName)
+        )
+    }
+
+    public func matches(_ process: SystemProcess) -> Bool {
+        matchesHostProcess(
+            name: process.name,
+            commandLine: process.commandLine ?? process.executablePath,
+            workingDirectory: process.workingDirectory
+        )
+    }
+
+    public func matchesHostProcess(
+        name: String,
+        commandLine: String?,
+        workingDirectory: String?
+    ) -> Bool {
+        switch self {
+        case let .hostProcess(ruleProcessName, ruleCommandLine, ruleWorkingDirectory):
+            let ruleName = Self.normalizeName(ruleProcessName)
+            let procName = Self.normalizeName(name)
+            guard !ruleName.isEmpty, ruleName == procName else {
+                return false
+            }
+
+            let ruleDir = PortHistoryItem.normalizeWorkingDirectory(ruleWorkingDirectory)
+            let ruleCmd = PortHistoryItem.normalizeCommand(ruleCommandLine)
+
+            // Only fall back to process-name-only matching when both workingDirectory and commandLine are empty.
+            if ruleDir == nil && ruleCmd == nil {
+                return true
+            }
+
+            let procDir = PortHistoryItem.normalizeWorkingDirectory(workingDirectory)
+            let procCmd = PortHistoryItem.normalizeCommand(commandLine)
+            return procDir == ruleDir && procCmd == ruleCmd
+
+        case .container:
+            return false
+        }
+    }
+
+    public func matches(containerProjectName: String, serviceName: String) -> Bool {
+        switch self {
+        case .hostProcess:
+            return false
+        case let .container(ruleProject, ruleService):
+            return Self.normalizeName(ruleProject) == Self.normalizeName(containerProjectName)
+                && Self.normalizeName(ruleService) == Self.normalizeName(serviceName)
+        }
+    }
+
+    public func matches(_ container: ConsoleSidebarContainerItem) -> Bool {
+        matches(containerProjectName: container.projectName, serviceName: container.serviceName)
+    }
+
+    public static func normalizeName(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

@@ -491,4 +491,224 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     store.selectConsoleTarget(.hostProcess(pid: 9200))
     #expect(store.isGroupExpanded(chromeGroupID, kind: .app) == true)
     #expect(store.selectedConsoleTarget == .hostProcess(pid: 9200))
+    #expect(store.selectedConsoleItems == [.hostProcess(pid: 9200)])
+}
+
+@MainActor
+@Test func runtimeStoreIgnoreConsoleItemsFiltersLayoutAndSyncsMultiSelection() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-ignore-console-\(UUID().uuidString)", isDirectory: true)
+    let projectDir = tempBase.appendingPathComponent("my-saas", isDirectory: true)
+    try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let canonicalProject = CanonicalPath.resolve(projectDir.path)
+    let probe = SpyConsolePortProbe()
+    let webProc = RawProcessInfo(
+        pid: 1001,
+        ppid: 1,
+        pgid: 1001,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: canonicalProject,
+        commandLine: "pnpm dev"
+    )
+    let workerProc = RawProcessInfo(
+        pid: 1002,
+        ppid: 1,
+        pgid: 1002,
+        uid: 501,
+        name: "python3",
+        executablePath: "/usr/bin/python3",
+        workingDirectory: canonicalProject,
+        commandLine: "python3 worker.py"
+    )
+    let finderProc = RawProcessInfo(
+        pid: 1003,
+        ppid: 1,
+        pgid: 1003,
+        uid: 501,
+        name: "Finder",
+        executablePath: "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
+    )
+
+    probe.listenerSamples = [
+        RawPortSample(port: 3000, process: webProc, cpuPercent: 4.0)
+    ]
+    probe.allProcessSamples = [
+        RawProcessSample(process: webProc, cpuPercent: 4.0),
+        RawProcessSample(process: workerProc, cpuPercent: 2.0),
+        RawProcessSample(process: finderProc, cpuPercent: 1.0)
+    ]
+
+    let prefsURL = tempBase.appendingPathComponent("prefs.json")
+    let prefsStore = PreferencesStore(jsonFileURL: prefsURL)
+    let store = RuntimeStore(
+        preferencesStore: prefsStore,
+        portProbe: probe,
+        currentUIDProvider: { 501 }
+    )
+    store.consoleScope = .all
+    store.setConsoleWindowOpen(true)
+    await store.applyComposeSnapshot(
+        stacks: [
+            ComposeStack(
+                projectName: "saas",
+                workingDirectory: canonicalProject,
+                status: .running,
+                services: [
+                    ComposeServiceInstance(containerID: "c-pg", serviceName: "postgres", state: "running", publishedPorts: [5432]),
+                    ComposeServiceInstance(containerID: "c-redis", serviceName: "redis", state: "running", publishedPorts: [6379])
+                ]
+            )
+        ],
+        ports: [],
+        daemonOnline: true
+    )
+
+    // 1. Multi-selection clears selectedConsoleTarget; single selection syncs it
+    store.selectedConsoleItems = [.hostProcess(pid: 1001)]
+    #expect(store.selectedConsoleTarget == .hostProcess(pid: 1001))
+
+    store.selectedConsoleItems = [.hostProcess(pid: 1001), .hostProcess(pid: 1002)]
+    #expect(store.selectedConsoleTarget == nil)
+
+    // 2. Ignore host process & container -> persisted and hidden from consoleRuntimeLayout
+    store.ignoreConsoleItems([
+        .hostProcess(pid: 1002),
+        .container(containerID: "c-redis", projectName: "saas", serviceName: "redis")
+    ])
+    #expect(store.ignoredProcessRules.count == 2)
+    #expect(store.selectedConsoleItems == [.hostProcess(pid: 1001)])
+
+    // Deduplication: ignoring same items again does not create duplicate rules
+    store.ignoreConsoleItems([.hostProcess(pid: 1002)])
+    #expect(store.ignoredProcessRules.count == 2)
+
+    let layoutFiltered = store.consoleRuntimeLayout
+    let projectPIDsFiltered = layoutFiltered.projects.flatMap { $0.processes.map(\.pid) }
+    let projectContainersFiltered = layoutFiltered.projects.flatMap { $0.containers.map(\.containerID) }
+    #expect(projectPIDsFiltered.contains(1001))
+    #expect(!projectPIDsFiltered.contains(1002))
+    #expect(projectContainersFiltered == ["c-pg"])
+
+    // 3. showIgnoredConsoleItems = true reveals ignored items
+    store.showIgnoredConsoleItems = true
+    let layoutRevealed = store.consoleRuntimeLayout
+    let projectPIDsRevealed = layoutRevealed.projects.flatMap { $0.processes.map(\.pid) }
+    let projectContainersRevealed = layoutRevealed.projects.flatMap { $0.containers.map(\.containerID) }
+    #expect(projectPIDsRevealed.contains(1002))
+    #expect(Set(projectContainersRevealed) == Set(["c-pg", "c-redis"]))
+
+    // 4. unignoreRule(id:) & clearAllIgnoredRules()
+    store.showIgnoredConsoleItems = false
+    let containerRule = try #require(store.ignoredProcessRules.first { $0.isContainer })
+    store.unignoreRule(id: containerRule.id)
+    #expect(store.ignoredProcessRules.count == 1)
+    #expect(Set(store.consoleRuntimeLayout.projects.flatMap { $0.containers.map(\.containerID) }) == Set(["c-pg", "c-redis"]))
+
+    store.clearAllIgnoredRules()
+    #expect(store.ignoredProcessRules.isEmpty)
+    #expect(store.consoleRuntimeLayout.projects.flatMap { $0.processes.map(\.pid) }.contains(1002))
+
+    // 5. Stopped saved process selection clears selectedConsoleTarget while keeping selectedConsoleItems
+    let stoppedProc = SavedProjectProcess(name: "docs", command: "npm run docs", workingDirectory: canonicalProject, port: 4321)
+    let savedProj = store.createSavedProject(name: "Docs", processes: [stoppedProc])
+    store.openConsole(forSavedProcess: stoppedProc)
+    #expect(store.selectedConsoleItems == [.savedProcess(projectID: savedProj.id, processID: stoppedProc.id)])
+    #expect(store.selectedConsoleTarget == nil)
+    #expect(store.selectedSavedProcessState?.state.process.id == stoppedProc.id)
+}
+
+@MainActor
+@Test func runtimeStoreSelectConsoleGroupAndSelectionState() {
+    let store = RuntimeStore(preferencesStore: InMemoryConsolePrefsStore())
+
+    let procA1 = SystemProcess(pid: 101, ppid: 1, pgid: 101, uid: 501, name: "node")
+    let procA2 = SystemProcess(pid: 102, ppid: 1, pgid: 102, uid: 501, name: "vite")
+    let containerA = ConsoleSidebarContainerItem(
+        containerID: "c-db",
+        projectName: "alpha",
+        serviceName: "db",
+        state: "running",
+        publishedPorts: [5432],
+        workingDirectory: "/tmp/alpha"
+    )
+    let groupA = RuntimeGroup(
+        id: .project(folderPath: "/tmp/alpha"),
+        kind: .project,
+        title: "alpha",
+        processes: [procA1, procA2],
+        containers: [containerA]
+    )
+    let expectedA: Set<ConsoleSidebarItem> = [
+        .hostProcess(pid: 101),
+        .hostProcess(pid: 102),
+        .container(containerID: "c-db", projectName: "alpha", serviceName: "db")
+    ]
+
+    let procB1 = SystemProcess(pid: 201, ppid: 1, pgid: 201, uid: 501, name: "Google Chrome")
+    let procB2 = SystemProcess(pid: 202, ppid: 201, pgid: 201, uid: 501, name: "Google Chrome Helper")
+    let groupB = RuntimeGroup(
+        id: .app(bundlePath: "/Applications/Google Chrome.app"),
+        kind: .app,
+        title: "Google Chrome",
+        processes: [procB1, procB2]
+    )
+    let expectedB: Set<ConsoleSidebarItem> = [
+        .hostProcess(pid: 201),
+        .hostProcess(pid: 202)
+    ]
+
+    let emptyGroup = RuntimeGroup(
+        id: .project(folderPath: "/tmp/empty"),
+        kind: .project,
+        title: "empty"
+    )
+
+    // Initial state: .none
+    #expect(store.consoleGroupSelectionState(groupA) == .none)
+    #expect(store.consoleGroupSelectionState(groupB) == .none)
+    #expect(store.consoleGroupSelectionState(emptyGroup) == .none)
+
+    // Partial selection state
+    store.selectedConsoleItems = [.hostProcess(pid: 101)]
+    #expect(store.consoleGroupSelectionState(groupA) == .partial)
+    #expect(store.consoleGroupSelectionState(groupB) == .none)
+    #expect(store.selectedConsoleTarget == .hostProcess(pid: 101))
+
+    // Plain select groupB replaces selection with groupB items and clears single target
+    store.selectConsoleGroup(groupB)
+    #expect(store.selectedConsoleItems == expectedB)
+    #expect(store.consoleGroupSelectionState(groupB) == .all)
+    #expect(store.consoleGroupSelectionState(groupA) == .none)
+    #expect(store.selectedConsoleTarget == nil)
+
+    // Empty group is a no-op (preserves existing selection)
+    store.selectConsoleGroup(emptyGroup)
+    #expect(store.selectedConsoleItems == expectedB)
+    store.selectConsoleGroup(emptyGroup, additive: true)
+    #expect(store.selectedConsoleItems == expectedB)
+    #expect(store.consoleGroupSelectionState(emptyGroup) == .none)
+
+    // Additive select on partial groupA unions all of groupA with groupB
+    store.selectedConsoleItems.insert(.hostProcess(pid: 101))
+    #expect(store.consoleGroupSelectionState(groupA) == .partial)
+    store.selectConsoleGroup(groupA, additive: true)
+    #expect(store.selectedConsoleItems == expectedA.union(expectedB))
+    #expect(store.consoleGroupSelectionState(groupA) == .all)
+    #expect(store.consoleGroupSelectionState(groupB) == .all)
+
+    // Additive Cmd-toggle on fully-selected groupA removes groupA items while keeping groupB
+    store.selectConsoleGroup(groupA, additive: true)
+    #expect(store.selectedConsoleItems == expectedB)
+    #expect(store.consoleGroupSelectionState(groupA) == .none)
+    #expect(store.consoleGroupSelectionState(groupB) == .all)
+
+    // Plain click on groupA replaces groupB with groupA
+    store.selectConsoleGroup(groupA, additive: false)
+    #expect(store.selectedConsoleItems == expectedA)
+    #expect(store.consoleGroupSelectionState(groupA) == .all)
+    #expect(store.consoleGroupSelectionState(groupB) == .none)
 }

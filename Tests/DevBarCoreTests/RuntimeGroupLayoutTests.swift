@@ -392,3 +392,90 @@ private final class InMemoryLayoutPrefsStore: PreferencesPersisting, @unchecked 
     store.consoleSearchQuery = ""
     #expect(store.effectiveExpansion(for: chromeByPID.id, kind: .app, hasMatches: true, queryActive: false) == false)
 }
+
+@Test func runtimeGroupConsoleSidebarItemsAndFlatteningPredicate() {
+    let proc1 = SystemProcess(pid: 101, ppid: 1, pgid: 101, uid: 501, name: "node")
+    let proc2 = SystemProcess(pid: 102, ppid: 1, pgid: 102, uid: 501, name: "vite")
+    let container1 = ConsoleSidebarContainerItem(
+        containerID: "c-db",
+        projectName: "saas",
+        serviceName: "db",
+        state: "running",
+        publishedPorts: [5432],
+        workingDirectory: "/tmp/saas"
+    )
+    let container2 = ConsoleSidebarContainerItem(
+        containerID: "c-redis",
+        projectName: "saas",
+        serviceName: "redis",
+        state: "running",
+        publishedPorts: [6379],
+        workingDirectory: "/tmp/saas"
+    )
+
+    let emptyGroup = RuntimeGroup(
+        id: .project(folderPath: "/tmp/empty"),
+        kind: .project,
+        title: "empty"
+    )
+    #expect(emptyGroup.consoleItemCount == 0)
+    #expect(emptyGroup.consoleSidebarItems.isEmpty)
+    #expect(emptyGroup.shouldFlattenInConsoleSidebar == false)
+
+    let singleProcessGroup = RuntimeGroup(
+        id: .project(folderPath: "/tmp/one-proc"),
+        kind: .project,
+        title: "one-proc",
+        processes: [proc1]
+    )
+    #expect(singleProcessGroup.consoleItemCount == 1)
+    #expect(singleProcessGroup.consoleSidebarItems == [.hostProcess(pid: 101)])
+    #expect(singleProcessGroup.shouldFlattenInConsoleSidebar == true)
+
+    let singleContainerGroup = RuntimeGroup(
+        id: .compose(projectName: "saas"),
+        kind: .compose,
+        title: "saas",
+        containers: [container1]
+    )
+    #expect(singleContainerGroup.consoleItemCount == 1)
+    #expect(singleContainerGroup.consoleSidebarItems == [.container(containerID: "c-db", projectName: "saas", serviceName: "db")])
+    #expect(singleContainerGroup.shouldFlattenInConsoleSidebar == true)
+
+    let multiProcessGroup = RuntimeGroup(
+        id: .appName("node"),
+        kind: .app,
+        title: "node",
+        processes: [proc1, proc2]
+    )
+    #expect(multiProcessGroup.consoleItemCount == 2)
+    #expect(multiProcessGroup.consoleSidebarItems == [.hostProcess(pid: 101), .hostProcess(pid: 102)])
+    #expect(multiProcessGroup.shouldFlattenInConsoleSidebar == false)
+
+    let multiContainerGroup = RuntimeGroup(
+        id: .compose(projectName: "saas"),
+        kind: .compose,
+        title: "saas",
+        containers: [container1, container2]
+    )
+    #expect(multiContainerGroup.consoleItemCount == 2)
+    #expect(multiContainerGroup.consoleSidebarItems == [
+        .container(containerID: "c-db", projectName: "saas", serviceName: "db"),
+        .container(containerID: "c-redis", projectName: "saas", serviceName: "redis")
+    ])
+    #expect(multiContainerGroup.shouldFlattenInConsoleSidebar == false)
+
+    let mixedGroup = RuntimeGroup(
+        id: .project(folderPath: "/tmp/saas"),
+        kind: .project,
+        title: "saas",
+        processes: [proc1],
+        containers: [container1]
+    )
+    #expect(mixedGroup.consoleItemCount == 2)
+    #expect(mixedGroup.consoleSidebarItems == [
+        .container(containerID: "c-db", projectName: "saas", serviceName: "db"),
+        .hostProcess(pid: 101)
+    ])
+    #expect(mixedGroup.shouldFlattenInConsoleSidebar == false)
+}
