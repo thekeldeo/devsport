@@ -142,11 +142,42 @@ int devbar_pid_snapshot(int32_t pid, devbar_proc_snapshot_t *out_snapshot) {
     return 0;
 }
 
-int devbar_pid_cmdline(int32_t pid, char *out_buf, int buf_size) {
-    if (pid <= 0 || out_buf == NULL || buf_size <= 1) {
+static void devbar_copy_env_if_match(
+    const char *entry,
+    size_t entry_len,
+    const char *key_eq,
+    size_t key_eq_len,
+    char *dst,
+    size_t dst_size
+) {
+    if (dst[0] == '\0' && entry_len >= key_eq_len && strncmp(entry, key_eq, key_eq_len) == 0) {
+        size_t val_len = entry_len - key_eq_len;
+        if (val_len >= dst_size) {
+            val_len = dst_size - 1;
+        }
+        memcpy(dst, entry + key_eq_len, val_len);
+        dst[val_len] = '\0';
+    }
+}
+
+int devbar_pid_cmdline_and_env(
+    int32_t pid,
+    char *out_buf,
+    int buf_size,
+    devbar_runner_env_t *out_env
+) {
+    if (pid <= 0 || (out_buf == NULL && out_env == NULL)) {
         return -1;
     }
-    out_buf[0] = '\0';
+    if (out_buf != NULL) {
+        if (buf_size <= 1) {
+            return -1;
+        }
+        out_buf[0] = '\0';
+    }
+    if (out_env != NULL) {
+        memset(out_env, 0, sizeof(*out_env));
+    }
 
     int mib[3] = {CTL_KERN, KERN_ARGMAX, 0};
     int argmax = 0;
@@ -191,28 +222,71 @@ int devbar_pid_cmdline(int32_t pid, char *out_buf, int buf_size) {
     while (pos < size && args_read < argc) {
         const char *arg = &procargs[pos];
         size_t arg_len = strnlen(arg, size - pos);
-        if (args_read > 0 && written + 1 < buf_size) {
-            out_buf[written++] = ' ';
-        }
-        int needs_quotes = (strchr(arg, ' ') != NULL || strchr(arg, '\t') != NULL);
-        if (needs_quotes && written + 1 < buf_size) {
-            out_buf[written++] = '"';
-        }
-        for (size_t k = 0; k < arg_len && written + 1 < buf_size; k++) {
-            if (needs_quotes && arg[k] == '"' && written + 2 < buf_size) {
-                out_buf[written++] = '\\';
+        if (out_buf != NULL) {
+            if (args_read > 0 && written + 1 < buf_size) {
+                out_buf[written++] = ' ';
             }
-            out_buf[written++] = arg[k];
-        }
-        if (needs_quotes && written + 1 < buf_size) {
-            out_buf[written++] = '"';
+            int needs_quotes = (strchr(arg, ' ') != NULL || strchr(arg, '\t') != NULL);
+            if (needs_quotes && written + 1 < buf_size) {
+                out_buf[written++] = '"';
+            }
+            for (size_t k = 0; k < arg_len && written + 1 < buf_size; k++) {
+                if (needs_quotes && arg[k] == '"' && written + 2 < buf_size) {
+                    out_buf[written++] = '\\';
+                }
+                out_buf[written++] = arg[k];
+            }
+            if (needs_quotes && written + 1 < buf_size) {
+                out_buf[written++] = '"';
+            }
         }
         pos += arg_len + 1;
         args_read++;
     }
-    out_buf[written] = '\0';
+    if (out_buf != NULL) {
+        out_buf[written] = '\0';
+    }
+
+    if (out_env != NULL) {
+        while (pos < size) {
+            if (procargs[pos] == '\0') {
+                break;
+            }
+            const char *entry = &procargs[pos];
+            size_t entry_len = strnlen(entry, size - pos);
+            devbar_copy_env_if_match(
+                entry, entry_len,
+                "npm_lifecycle_event=", sizeof("npm_lifecycle_event=") - 1,
+                out_env->npm_lifecycle_event, sizeof(out_env->npm_lifecycle_event)
+            );
+            devbar_copy_env_if_match(
+                entry, entry_len,
+                "npm_config_user_agent=", sizeof("npm_config_user_agent=") - 1,
+                out_env->npm_config_user_agent, sizeof(out_env->npm_config_user_agent)
+            );
+            devbar_copy_env_if_match(
+                entry, entry_len,
+                "npm_execpath=", sizeof("npm_execpath=") - 1,
+                out_env->npm_execpath, sizeof(out_env->npm_execpath)
+            );
+            devbar_copy_env_if_match(
+                entry, entry_len,
+                "npm_package_json=", sizeof("npm_package_json=") - 1,
+                out_env->npm_package_json, sizeof(out_env->npm_package_json)
+            );
+            pos += entry_len + 1;
+        }
+    }
+
     free(procargs);
-    return written > 0 ? 0 : -1;
+    return (out_buf == NULL || written > 0) ? 0 : -1;
+}
+
+int devbar_pid_cmdline(int32_t pid, char *out_buf, int buf_size) {
+    if (pid <= 0 || out_buf == NULL || buf_size <= 1) {
+        return -1;
+    }
+    return devbar_pid_cmdline_and_env(pid, out_buf, buf_size, NULL);
 }
 
 int devbar_pid_open_vnodes(int32_t pid, devbar_fd_vnode_t *out_entries, int max_entries) {

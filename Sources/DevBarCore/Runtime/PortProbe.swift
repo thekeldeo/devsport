@@ -2,6 +2,25 @@ import CProcSupport
 import Darwin
 import Foundation
 
+public struct RunnerEnvironment: Equatable, Sendable {
+    public var lifecycleEvent: String?
+    public var userAgent: String?
+    public var execPath: String?
+    public var packageJSONPath: String?
+
+    public init(
+        lifecycleEvent: String? = nil,
+        userAgent: String? = nil,
+        execPath: String? = nil,
+        packageJSONPath: String? = nil
+    ) {
+        self.lifecycleEvent = lifecycleEvent
+        self.userAgent = userAgent
+        self.execPath = execPath
+        self.packageJSONPath = packageJSONPath
+    }
+}
+
 public struct RawProcessInfo: Equatable, Sendable {
     public var pid: Int32
     public var ppid: Int32
@@ -13,6 +32,7 @@ public struct RawProcessInfo: Equatable, Sendable {
     public var commandLine: String?
     public var memoryBytes: UInt64
     public var totalCPUNanoseconds: UInt64
+    public var runnerEnvironment: RunnerEnvironment?
 
     public init(
         pid: Int32,
@@ -24,7 +44,8 @@ public struct RawProcessInfo: Equatable, Sendable {
         workingDirectory: String? = nil,
         commandLine: String? = nil,
         memoryBytes: UInt64 = 0,
-        totalCPUNanoseconds: UInt64 = 0
+        totalCPUNanoseconds: UInt64 = 0,
+        runnerEnvironment: RunnerEnvironment? = nil
     ) {
         self.pid = pid
         self.ppid = ppid
@@ -36,6 +57,7 @@ public struct RawProcessInfo: Equatable, Sendable {
         self.commandLine = commandLine
         self.memoryBytes = memoryBytes
         self.totalCPUNanoseconds = totalCPUNanoseconds
+        self.runnerEnvironment = runnerEnvironment
     }
 }
 
@@ -280,41 +302,55 @@ public final class PortProbe: PortProbing, @unchecked Sendable {
         return cpuPercent
     }
 
+    private static func decodeCString<T>(_ tuple: inout T, capacity: Int) -> String? {
+        withUnsafePointer(to: &tuple) {
+            $0.withMemoryRebound(to: CChar.self, capacity: capacity) {
+                let str = String(cString: $0)
+                return str.isEmpty ? nil : str
+            }
+        }
+    }
+
     public static func readProcessInfo(pid: Int32) -> RawProcessInfo? {
         var raw = devbar_proc_snapshot_t()
         guard devbar_pid_snapshot(pid, &raw) == 0 else {
             return nil
         }
 
-        let name = withUnsafePointer(to: &raw.name) {
-            $0.withMemoryRebound(to: CChar.self, capacity: 256) {
-                String(cString: $0)
-            }
-        }
-        let execPath = withUnsafePointer(to: &raw.path) {
-            $0.withMemoryRebound(to: CChar.self, capacity: 1024) {
-                let str = String(cString: $0)
-                return str.isEmpty ? nil : str
-            }
-        }
-        let cwd = withUnsafePointer(to: &raw.cwd) {
-            $0.withMemoryRebound(to: CChar.self, capacity: 1024) {
-                let str = String(cString: $0)
-                return str.isEmpty ? nil : CanonicalPath.resolve(str)
-            }
-        }
+        let name = decodeCString(&raw.name, capacity: 256) ?? ""
+        let execPath = decodeCString(&raw.path, capacity: 1024)
+        let cwd = decodeCString(&raw.cwd, capacity: 1024).map { CanonicalPath.resolve($0) }
 
         var cmdBuf = [CChar](repeating: 0, count: 8192)
+        var rawEnv = devbar_runner_env_t()
         let cmdLine: String?
-        if devbar_pid_cmdline(pid, &cmdBuf, Int32(cmdBuf.count)) == 0 {
+        let runnerEnvironment: RunnerEnvironment?
+        if devbar_pid_cmdline_and_env(pid, &cmdBuf, Int32(cmdBuf.count), &rawEnv) == 0 {
             let decoded = cmdBuf.withUnsafeBufferPointer { buf -> String in
                 guard let base = buf.baseAddress else { return "" }
                 return String(cString: base)
             }
             let str = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
             cmdLine = str.isEmpty ? nil : str
+
+            let lifecycleEvent = decodeCString(&rawEnv.npm_lifecycle_event, capacity: 256)
+            let userAgent = decodeCString(&rawEnv.npm_config_user_agent, capacity: 256)
+            let envExecPath = decodeCString(&rawEnv.npm_execpath, capacity: 1024)
+            let packageJSONPath = decodeCString(&rawEnv.npm_package_json, capacity: 1024)
+                .map { CanonicalPath.resolve($0) }
+            if lifecycleEvent != nil || userAgent != nil || envExecPath != nil || packageJSONPath != nil {
+                runnerEnvironment = RunnerEnvironment(
+                    lifecycleEvent: lifecycleEvent,
+                    userAgent: userAgent,
+                    execPath: envExecPath,
+                    packageJSONPath: packageJSONPath
+                )
+            } else {
+                runnerEnvironment = nil
+            }
         } else {
             cmdLine = nil
+            runnerEnvironment = nil
         }
 
         let fallbackName = execPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "pid-\(pid)"
@@ -329,7 +365,8 @@ public final class PortProbe: PortProbing, @unchecked Sendable {
             workingDirectory: cwd,
             commandLine: cmdLine,
             memoryBytes: raw.resident_bytes,
-            totalCPUNanoseconds: raw.total_cpu_ns
+            totalCPUNanoseconds: raw.total_cpu_ns,
+            runnerEnvironment: runnerEnvironment
         )
     }
 }

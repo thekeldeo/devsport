@@ -21,15 +21,10 @@ public struct ResolvedRootCommand: Equatable, Sendable {
 }
 
 public enum ProcessTreeResolver {
-    private static let boundaryNames: Set<String> = [
+    private static let hardBoundaryNames: Set<String> = [
         "launchd",
         "login",
         "sshd",
-        "zsh", "-zsh",
-        "bash", "-bash",
-        "fish", "-fish",
-        "sh", "-sh",
-        "nu", "pwsh",
         "tmux", "tmux: server", "screen",
         "terminal",
         "iterm2", "itermserver",
@@ -43,6 +38,37 @@ public enum ProcessTreeResolver {
         "zed",
         "xcode",
         "devbarapp"
+    ]
+
+    private static let shellNames: Set<String> = [
+        "zsh", "-zsh",
+        "bash", "-bash",
+        "fish", "-fish",
+        "sh", "-sh",
+        "dash", "-dash",
+        "ksh", "-ksh",
+        "nu", "pwsh"
+    ]
+
+    private static let packageManagerNames: Set<String> = [
+        "npm",
+        "npx",
+        "yarn",
+        "pnpm",
+        "bun"
+    ]
+
+    private static let nodeScriptManagerMap: [String: String] = [
+        "npm": "npm",
+        "npm-cli.js": "npm",
+        "npx": "npx",
+        "npx-cli.js": "npx",
+        "yarn": "yarn",
+        "yarn.js": "yarn",
+        "yarn.cjs": "yarn",
+        "pnpm": "pnpm",
+        "pnpm.cjs": "pnpm",
+        "pnpm.mjs": "pnpm"
     ]
 
     public static func resolveRoot(
@@ -62,16 +88,44 @@ public enum ProcessTreeResolver {
             guard let parent = lookup(parentPID) else {
                 break
             }
-            if isBoundaryProcess(parent, selfPID: selfPID) {
+            if isHardBoundaryProcess(parent, selfPID: selfPID) {
                 break
+            }
+            if isShellProcess(parent) {
+                guard isWalkableIntermediateSubshell(
+                    parent,
+                    selfPID: selfPID,
+                    visited: visited,
+                    lookup: lookup
+                ) else {
+                    break
+                }
             }
             visited.insert(parentPID)
             current = parent
         }
 
-        let resolvedCmd = current.commandLine ?? leaf.commandLine
-        let resolvedCwd = current.workingDirectory ?? leaf.workingDirectory
+        let rawCmd = current.commandLine ?? leaf.commandLine
+        var resolvedCmd = rawCmd.map(normalizeRunnerCommand)
+        var resolvedCwd = current.workingDirectory ?? leaf.workingDirectory
         let resolvedPGID = current.pgid > 0 ? current.pgid : leaf.pgid
+
+        if !isPackageManagerCommand(resolvedCmd),
+           let runnerEnv = firstValidRunnerEnvironment(current.runnerEnvironment, leaf.runnerEnvironment),
+           let event = runnerEnv.lifecycleEvent?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !event.isEmpty {
+            let manager = detectPackageManager(from: runnerEnv)
+            resolvedCmd = "\(manager) run \(event)"
+            if let pkgPath = runnerEnv.packageJSONPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !pkgPath.isEmpty {
+                let pkgDir = URL(fileURLWithPath: pkgPath).deletingLastPathComponent().path
+                if pkgDir.count > 1 && pkgDir.hasSuffix("/") {
+                    resolvedCwd = String(pkgDir.dropLast())
+                } else if !pkgDir.isEmpty {
+                    resolvedCwd = pkgDir
+                }
+            }
+        }
 
         return ResolvedRootCommand(
             rootPID: current.pid,
@@ -82,16 +136,46 @@ public enum ProcessTreeResolver {
     }
 
     public static func isBoundaryProcess(_ proc: RawProcessInfo, selfPID: Int32 = getpid()) -> Bool {
+        isHardBoundaryProcess(proc, selfPID: selfPID) || isShellProcess(proc)
+    }
+
+    /// Rewrites leading node-wrapped package-manager CLI invocations (e.g. `node .../npm-cli.js run dev`)
+    /// to their canonical CLI form (`npm run dev`), leaving plain `node` commands unchanged.
+    public static func normalizeRunnerCommand(_ command: String) -> String {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return command
+        }
+
+        guard let first = nextToken(in: trimmed, from: trimmed.startIndex),
+              isNodeExecutable(first.value),
+              let second = nextToken(in: trimmed, from: first.endIndex) else {
+            return command
+        }
+
+        let scriptBase = URL(fileURLWithPath: second.value).lastPathComponent.lowercased()
+        guard let canonicalCLI = nodeScriptManagerMap[scriptBase] else {
+            return command
+        }
+
+        let remainder = trimmed[second.endIndex...].drop(while: { $0 == " " || $0 == "\t" })
+        if remainder.isEmpty {
+            return canonicalCLI
+        }
+        return "\(canonicalCLI) \(remainder)"
+    }
+
+    private static func isHardBoundaryProcess(_ proc: RawProcessInfo, selfPID: Int32) -> Bool {
         if proc.pid <= 1 || proc.pid == selfPID {
             return true
         }
         let lowerName = proc.name.lowercased()
-        if boundaryNames.contains(lowerName) {
+        if hardBoundaryNames.contains(lowerName) {
             return true
         }
         if let execPath = proc.executablePath?.lowercased() {
             let base = URL(fileURLWithPath: execPath).lastPathComponent
-            if boundaryNames.contains(base) {
+            if hardBoundaryNames.contains(base) {
                 return true
             }
             // GUI app main binaries inside .app/Contents/MacOS act as process-tree boundaries
@@ -101,6 +185,193 @@ public enum ProcessTreeResolver {
             }
         }
         return false
+    }
+
+    private static func isShellProcess(_ proc: RawProcessInfo) -> Bool {
+        let lowerName = proc.name.lowercased()
+        if shellNames.contains(lowerName) {
+            return true
+        }
+        if let execPath = proc.executablePath?.lowercased() {
+            let base = URL(fileURLWithPath: execPath).lastPathComponent
+            if shellNames.contains(base) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isWalkableIntermediateSubshell(
+        _ proc: RawProcessInfo,
+        selfPID: Int32,
+        visited: Set<Int32>,
+        lookup: (Int32) -> RawProcessInfo?
+    ) -> Bool {
+        guard hasInlineScriptFlag(commandLine: proc.commandLine) else {
+            return false
+        }
+        let parentPID = proc.ppid
+        guard parentPID > 1 && parentPID != selfPID && !visited.contains(parentPID) else {
+            return false
+        }
+        guard let parent = lookup(parentPID) else {
+            return false
+        }
+        if isHardBoundaryProcess(parent, selfPID: selfPID) {
+            return false
+        }
+        if isShellProcess(parent) {
+            return isWalkableIntermediateSubshell(
+                parent,
+                selfPID: selfPID,
+                visited: visited.union([proc.pid]),
+                lookup: lookup
+            )
+        }
+        return true
+    }
+
+    private static func hasInlineScriptFlag(commandLine: String?) -> Bool {
+        guard let commandLine else {
+            return false
+        }
+        let trimmed = commandLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let first = nextToken(in: trimmed, from: trimmed.startIndex) else {
+            return false
+        }
+        var cursor = first.endIndex
+        while let token = nextToken(in: trimmed, from: cursor) {
+            cursor = token.endIndex
+            if token.value == "--" {
+                break
+            }
+            if token.value.hasPrefix("-") {
+                if !token.value.hasPrefix("--") && token.value.dropFirst().contains("c") {
+                    return true
+                }
+            } else {
+                // Stop scanning once a non-option positional argument (e.g., script path) is reached.
+                break
+            }
+        }
+        return false
+    }
+
+    private static func isNodeExecutable(_ token: String) -> Bool {
+        let base = URL(fileURLWithPath: token).lastPathComponent.lowercased()
+        if base == "node" || base == "nodejs" {
+            return true
+        }
+        if base.hasPrefix("node") {
+            let suffix = base.dropFirst(4)
+            return !suffix.isEmpty && suffix.allSatisfy { $0.isNumber || $0 == "." || $0 == "-" }
+        }
+        return false
+    }
+
+    private static func isPackageManagerCommand(_ command: String?) -> Bool {
+        guard let command else {
+            return false
+        }
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let first = nextToken(in: trimmed, from: trimmed.startIndex) else {
+            return false
+        }
+        let base = URL(fileURLWithPath: first.value).lastPathComponent.lowercased()
+        return packageManagerNames.contains(base)
+    }
+
+    private static func firstValidRunnerEnvironment(
+        _ primary: RunnerEnvironment?,
+        _ secondary: RunnerEnvironment?
+    ) -> RunnerEnvironment? {
+        for candidate in [primary, secondary] {
+            if let env = candidate,
+               let event = env.lifecycleEvent?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !event.isEmpty {
+                return env
+            }
+        }
+        return nil
+    }
+
+    private static func detectPackageManager(from env: RunnerEnvironment) -> String {
+        if let ua = env.userAgent?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !ua.isEmpty {
+            for manager in ["pnpm", "yarn", "bun", "npm"] {
+                if ua == manager || ua.hasPrefix("\(manager)/") {
+                    return manager
+                }
+            }
+        }
+        if let execPath = env.execPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !execPath.isEmpty {
+            let base = URL(fileURLWithPath: execPath).lastPathComponent.lowercased()
+            // Check "pnpm" before "npm" because "pnpm" contains "npm".
+            for manager in ["pnpm", "yarn", "bun", "npm"] {
+                if base.contains(manager) {
+                    return manager
+                }
+            }
+        }
+        return "npm"
+    }
+
+    private static func nextToken(
+        in text: String,
+        from start: String.Index
+    ) -> (value: String, endIndex: String.Index)? {
+        var idx = start
+        while idx < text.endIndex && (text[idx] == " " || text[idx] == "\t") {
+            idx = text.index(after: idx)
+        }
+        guard idx < text.endIndex else {
+            return nil
+        }
+
+        var result = ""
+        let firstChar = text[idx]
+        if firstChar == "\"" || firstChar == "'" {
+            let quote = firstChar
+            idx = text.index(after: idx)
+            while idx < text.endIndex {
+                let ch = text[idx]
+                if quote == "\"" && ch == "\\" {
+                    let next = text.index(after: idx)
+                    if next < text.endIndex {
+                        result.append(text[next])
+                        idx = text.index(after: next)
+                        continue
+                    }
+                }
+                if ch == quote {
+                    idx = text.index(after: idx)
+                    break
+                }
+                result.append(ch)
+                idx = text.index(after: idx)
+            }
+        } else {
+            while idx < text.endIndex {
+                let ch = text[idx]
+                if ch == " " || ch == "\t" {
+                    break
+                }
+                if ch == "\\" {
+                    let next = text.index(after: idx)
+                    if next < text.endIndex {
+                        result.append(text[next])
+                        idx = text.index(after: next)
+                        continue
+                    }
+                }
+                result.append(ch)
+                idx = text.index(after: idx)
+            }
+        }
+        return (result, idx)
     }
 }
 

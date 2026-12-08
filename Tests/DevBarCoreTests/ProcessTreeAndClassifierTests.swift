@@ -176,3 +176,495 @@ import Testing
     )
     #expect(PortClassifier.isDockerPort(hostNode) == false)
 }
+
+@Test func processTreeResolverWalksPastIntermediateSubshellsForNpmPnpmYarnAndBun() {
+    let interactiveShell = RawProcessInfo(
+        pid: 4000,
+        ppid: 3900,
+        pgid: 4000,
+        uid: 501,
+        name: "zsh",
+        executablePath: "/bin/zsh",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "-zsh"
+    )
+
+    // 1. npm run dev -> sh -c "next dev" -> node .../next dev
+    let npmParent = RawProcessInfo(
+        pid: 4100,
+        ppid: 4000,
+        pgid: 4100,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "/opt/homebrew/bin/node /opt/homebrew/lib/node_modules/npm/bin/npm-cli.js run dev"
+    )
+    let npmSubshell = RawProcessInfo(
+        pid: 4110,
+        ppid: 4100,
+        pgid: 4100,
+        uid: 501,
+        name: "sh",
+        executablePath: "/bin/sh",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "sh -c \"next dev\""
+    )
+    let npmLeaf = RawProcessInfo(
+        pid: 4120,
+        ppid: 4110,
+        pgid: 4100,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "/opt/homebrew/bin/node /Users/dev/app/node_modules/.bin/next dev"
+    )
+    let npmTable: [Int32: RawProcessInfo] = [
+        4000: interactiveShell,
+        4100: npmParent,
+        4110: npmSubshell,
+        4120: npmLeaf
+    ]
+    let npmRoot = ProcessTreeResolver.resolveRoot(for: npmLeaf, selfPID: 9999) { npmTable[$0] }
+    #expect(npmRoot.rootPID == 4100)
+    #expect(npmRoot.command == "npm run dev")
+    #expect(npmRoot.workingDirectory == "/Users/dev/app")
+
+    // 2. yarn via node .../yarn.js -> sh -c -> vite
+    let yarnParent = RawProcessInfo(
+        pid: 4200,
+        ppid: 4000,
+        pgid: 4200,
+        uid: 501,
+        name: "node",
+        executablePath: "/usr/local/bin/node",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "/usr/local/bin/node /Users/dev/.corepack/yarn.js dev"
+    )
+    let yarnSubshell = RawProcessInfo(
+        pid: 4210,
+        ppid: 4200,
+        pgid: 4200,
+        uid: 501,
+        name: "sh",
+        executablePath: "/bin/sh",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "/bin/sh -c \"vite --port 5173\""
+    )
+    let yarnLeaf = RawProcessInfo(
+        pid: 4220,
+        ppid: 4210,
+        pgid: 4200,
+        uid: 501,
+        name: "node",
+        executablePath: "/usr/local/bin/node",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "node /Users/dev/app/node_modules/.bin/vite --port 5173"
+    )
+    let yarnTable: [Int32: RawProcessInfo] = [
+        4000: interactiveShell,
+        4200: yarnParent,
+        4210: yarnSubshell,
+        4220: yarnLeaf
+    ]
+    let yarnRoot = ProcessTreeResolver.resolveRoot(for: yarnLeaf, selfPID: 9999) { yarnTable[$0] }
+    #expect(yarnRoot.rootPID == 4200)
+    #expect(yarnRoot.command == "yarn dev")
+
+    // 3. pnpm dev -> nested sh -c -> bash -c -> node
+    let pnpmParent = RawProcessInfo(
+        pid: 4300,
+        ppid: 4000,
+        pgid: 4300,
+        uid: 501,
+        name: "pnpm",
+        executablePath: "/opt/homebrew/bin/pnpm",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "pnpm dev"
+    )
+    let pnpmSh = RawProcessInfo(
+        pid: 4310,
+        ppid: 4300,
+        pgid: 4300,
+        uid: 501,
+        name: "sh",
+        executablePath: "/bin/sh",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "sh -c \"bash -c 'astro dev'\""
+    )
+    let pnpmBash = RawProcessInfo(
+        pid: 4315,
+        ppid: 4310,
+        pgid: 4300,
+        uid: 501,
+        name: "bash",
+        executablePath: "/bin/bash",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "bash -c \"astro dev\""
+    )
+    let pnpmLeaf = RawProcessInfo(
+        pid: 4320,
+        ppid: 4315,
+        pgid: 4300,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "node /Users/dev/app/node_modules/.bin/astro dev"
+    )
+    let pnpmTable: [Int32: RawProcessInfo] = [
+        4000: interactiveShell,
+        4300: pnpmParent,
+        4310: pnpmSh,
+        4315: pnpmBash,
+        4320: pnpmLeaf
+    ]
+    let pnpmRoot = ProcessTreeResolver.resolveRoot(for: pnpmLeaf, selfPID: 9999) { pnpmTable[$0] }
+    #expect(pnpmRoot.rootPID == 4300)
+    #expect(pnpmRoot.command == "pnpm dev")
+
+    // 4. bun run dev -> sh -c -> bun server
+    let bunParent = RawProcessInfo(
+        pid: 4400,
+        ppid: 4000,
+        pgid: 4400,
+        uid: 501,
+        name: "bun",
+        executablePath: "/opt/homebrew/bin/bun",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "bun run dev"
+    )
+    let bunSubshell = RawProcessInfo(
+        pid: 4410,
+        ppid: 4400,
+        pgid: 4400,
+        uid: 501,
+        name: "sh",
+        executablePath: "/bin/sh",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "sh -c \"bun --hot src/index.ts\""
+    )
+    let bunLeaf = RawProcessInfo(
+        pid: 4420,
+        ppid: 4410,
+        pgid: 4400,
+        uid: 501,
+        name: "bun",
+        executablePath: "/opt/homebrew/bin/bun",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "bun --hot src/index.ts"
+    )
+    let bunTable: [Int32: RawProcessInfo] = [
+        4000: interactiveShell,
+        4400: bunParent,
+        4410: bunSubshell,
+        4420: bunLeaf
+    ]
+    let bunRoot = ProcessTreeResolver.resolveRoot(for: bunLeaf, selfPID: 9999) { bunTable[$0] }
+    #expect(bunRoot.rootPID == 4400)
+    #expect(bunRoot.command == "bun run dev")
+}
+
+@Test func processTreeResolverStopsAtInteractiveAndBoundaryLaunchedShells() {
+    // 1. Boundary-launched: DevBarApp -> /bin/zsh -lc "pnpm dev" -> pnpm dev -> sh -c -> node
+    let devBarApp = RawProcessInfo(
+        pid: 3000,
+        ppid: 1,
+        pgid: 3000,
+        uid: 501,
+        name: "DevBarApp",
+        executablePath: "/Applications/DevBar.app/Contents/MacOS/DevBarApp",
+        workingDirectory: "/",
+        commandLine: "/Applications/DevBar.app/Contents/MacOS/DevBarApp"
+    )
+    let boundaryShell = RawProcessInfo(
+        pid: 4000,
+        ppid: 3000,
+        pgid: 4000,
+        uid: 501,
+        name: "zsh",
+        executablePath: "/bin/zsh",
+        workingDirectory: "/Users/dev/my-saas",
+        commandLine: "/bin/zsh -lc \"pnpm dev\""
+    )
+    let pnpmRoot = RawProcessInfo(
+        pid: 4100,
+        ppid: 4000,
+        pgid: 4000,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/my-saas",
+        commandLine: "pnpm dev"
+    )
+    let subshell = RawProcessInfo(
+        pid: 4110,
+        ppid: 4100,
+        pgid: 4000,
+        uid: 501,
+        name: "sh",
+        executablePath: "/bin/sh",
+        workingDirectory: "/Users/dev/my-saas",
+        commandLine: "sh -c \"next dev\""
+    )
+    let leaf = RawProcessInfo(
+        pid: 4120,
+        ppid: 4110,
+        pgid: 4000,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/my-saas",
+        commandLine: "node /Users/dev/my-saas/node_modules/.bin/next dev"
+    )
+    let boundaryTable: [Int32: RawProcessInfo] = [
+        3000: devBarApp,
+        4000: boundaryShell,
+        4100: pnpmRoot,
+        4110: subshell,
+        4120: leaf
+    ]
+    let resolvedFromBoundary = ProcessTreeResolver.resolveRoot(for: leaf, selfPID: 9999) {
+        boundaryTable[$0]
+    }
+    #expect(resolvedFromBoundary.rootPID == 4100)
+    #expect(resolvedFromBoundary.command == "pnpm dev")
+    #expect(resolvedFromBoundary.workingDirectory == "/Users/dev/my-saas")
+
+    // 2. Interactive -zsh spawning plain node server.js directly -> stops below -zsh and preserves node command
+    let interactiveShell = RawProcessInfo(
+        pid: 5000,
+        ppid: 4900,
+        pgid: 5000,
+        uid: 501,
+        name: "zsh",
+        executablePath: "/bin/zsh",
+        workingDirectory: "/Users/dev/api",
+        commandLine: "-zsh"
+    )
+    let plainNode = RawProcessInfo(
+        pid: 5100,
+        ppid: 5000,
+        pgid: 5100,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/api",
+        commandLine: "node server.js --port 3000"
+    )
+    let plainTable: [Int32: RawProcessInfo] = [
+        5000: interactiveShell,
+        5100: plainNode
+    ]
+    let resolvedPlain = ProcessTreeResolver.resolveRoot(for: plainNode, selfPID: 9999) {
+        plainTable[$0]
+    }
+    #expect(resolvedPlain.rootPID == 5100)
+    #expect(resolvedPlain.command == "node server.js --port 3000")
+    #expect(resolvedPlain.workingDirectory == "/Users/dev/api")
+}
+
+@Test func processTreeResolverNormalizesNodeWrappedPackageManagerCommands() {
+    #expect(
+        ProcessTreeResolver.normalizeRunnerCommand(
+            "/opt/homebrew/bin/node /opt/homebrew/lib/node_modules/npm/bin/npm-cli.js run dev"
+        ) == "npm run dev"
+    )
+    #expect(
+        ProcessTreeResolver.normalizeRunnerCommand(
+            "/usr/local/bin/node /Users/dev/.corepack/yarn.js dev"
+        ) == "yarn dev"
+    )
+    #expect(
+        ProcessTreeResolver.normalizeRunnerCommand(
+            "/usr/local/bin/node /Users/dev/.corepack/yarn.cjs start --port 4000"
+        ) == "yarn start --port 4000"
+    )
+    #expect(
+        ProcessTreeResolver.normalizeRunnerCommand(
+            "/opt/homebrew/bin/node /opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs --filter web dev"
+        ) == "pnpm --filter web dev"
+    )
+    #expect(
+        ProcessTreeResolver.normalizeRunnerCommand(
+            "/opt/homebrew/bin/node /opt/homebrew/lib/node_modules/npm/bin/npx-cli.js next dev"
+        ) == "npx next dev"
+    )
+    #expect(
+        ProcessTreeResolver.normalizeRunnerCommand(
+            "\"/Users/my user/bin/node\" \"/Users/my user/npm-cli.js\" run dev"
+        ) == "npm run dev"
+    )
+    #expect(
+        ProcessTreeResolver.normalizeRunnerCommand(
+            "node server.js --port 3000"
+        ) == "node server.js --port 3000"
+    )
+}
+
+@Test func processTreeResolverUsesRunnerEnvironmentFallbackAndRespectsPrecedence() {
+    // 1. Detached / reparented child retains npm_* environment -> reconstructs command & package directory
+    let detachedLeaf = RawProcessInfo(
+        pid: 6100,
+        ppid: 1,
+        pgid: 6100,
+        uid: 501,
+        name: "next-server",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/app/apps/web",
+        commandLine: "next-server (v15.0.0)",
+        runnerEnvironment: RunnerEnvironment(
+            lifecycleEvent: "dev",
+            userAgent: "pnpm/9.12.0 npm/? node/v22.11.0 darwin arm64",
+            execPath: "/opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs",
+            packageJSONPath: "/Users/dev/app/package.json"
+        )
+    )
+    let fallbackRoot = ProcessTreeResolver.resolveRoot(for: detachedLeaf, selfPID: 9999) { _ in nil }
+    #expect(fallbackRoot.rootPID == 6100)
+    #expect(fallbackRoot.command == "pnpm run dev")
+    #expect(fallbackRoot.workingDirectory == "/Users/dev/app")
+
+    // Bun via npm_execpath without user agent
+    let bunEnvLeaf = RawProcessInfo(
+        pid: 6101,
+        ppid: 1,
+        pgid: 6101,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/bun-app",
+        commandLine: "node dist/server.js",
+        runnerEnvironment: RunnerEnvironment(
+            lifecycleEvent: "start",
+            userAgent: nil,
+            execPath: "/opt/homebrew/bin/bun",
+            packageJSONPath: "/Users/dev/bun-app/package.json"
+        )
+    )
+    let bunFallback = ProcessTreeResolver.resolveRoot(for: bunEnvLeaf, selfPID: 9999) { _ in nil }
+    #expect(bunFallback.command == "bun run start")
+    #expect(bunFallback.workingDirectory == "/Users/dev/bun-app")
+
+    // 2. Live ancestor command takes precedence over RunnerEnvironment fallback
+    let interactiveShell = RawProcessInfo(
+        pid: 7000,
+        ppid: 6900,
+        pgid: 7000,
+        uid: 501,
+        name: "zsh",
+        executablePath: "/bin/zsh",
+        workingDirectory: "/Users/dev/monorepo",
+        commandLine: "-zsh"
+    )
+    let livePnpm = RawProcessInfo(
+        pid: 7100,
+        ppid: 7000,
+        pgid: 7100,
+        uid: 501,
+        name: "pnpm",
+        executablePath: "/opt/homebrew/bin/pnpm",
+        workingDirectory: "/Users/dev/monorepo",
+        commandLine: "pnpm --filter web dev"
+    )
+    let subshell = RawProcessInfo(
+        pid: 7110,
+        ppid: 7100,
+        pgid: 7100,
+        uid: 501,
+        name: "sh",
+        executablePath: "/bin/sh",
+        workingDirectory: "/Users/dev/monorepo/apps/web",
+        commandLine: "sh -c \"next dev\""
+    )
+    let webLeaf = RawProcessInfo(
+        pid: 7120,
+        ppid: 7110,
+        pgid: 7100,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/monorepo/apps/web",
+        commandLine: "next-router-worker",
+        runnerEnvironment: RunnerEnvironment(
+            lifecycleEvent: "dev",
+            userAgent: "pnpm/9.12.0 npm/? node/v22.11.0 darwin arm64",
+            execPath: "/opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs",
+            packageJSONPath: "/Users/dev/monorepo/apps/web/package.json"
+        )
+    )
+    let liveTable: [Int32: RawProcessInfo] = [
+        7000: interactiveShell,
+        7100: livePnpm,
+        7110: subshell,
+        7120: webLeaf
+    ]
+    let liveRoot = ProcessTreeResolver.resolveRoot(for: webLeaf, selfPID: 9999) { liveTable[$0] }
+    #expect(liveRoot.rootPID == 7100)
+    #expect(liveRoot.command == "pnpm --filter web dev")
+    #expect(liveRoot.workingDirectory == "/Users/dev/monorepo")
+
+    // 3. Workspace restart-command override takes highest precedence over both live root and fallback
+    let worktree = WorktreeEntry(path: "/Users/dev/monorepo", branch: "main", isMainWorktree: true)
+    let repo = WorkspaceRepo(rootPath: "/Users/dev/monorepo", worktrees: [worktree])
+    let match = WorkspaceMatch(repo: repo, worktree: worktree)
+    var prefs = AppPreferences()
+    prefs.setRestartCommand("pnpm --filter web dev --port 3001", forWorkspace: "/Users/dev/monorepo")
+
+    let built = PortClassifier.buildListeningPort(
+        from: RawPortSample(port: 3000, process: webLeaf, cpuPercent: 1.0),
+        root: liveRoot,
+        workspaceMatch: match,
+        preferences: prefs,
+        currentUID: 501
+    )
+    #expect(built.rootCommand == "pnpm --filter web dev --port 3001")
+    #expect(built.rootWorkingDirectory == "/Users/dev/monorepo")
+}
+
+@Test func portProbeExtractsNpmRunnerEnvironmentFromProcArgs2() async throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-runner-env-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let packageJSON = tempDir.appendingPathComponent("package.json")
+    try "{}".write(to: packageJSON, atomically: true, encoding: .utf8)
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    process.arguments = ["-u", "-c", "import time; print('READY', flush=True); time.sleep(30)"]
+    process.currentDirectoryURL = tempDir
+    var env = ProcessInfo.processInfo.environment
+    env["npm_lifecycle_event"] = "dev"
+    env["npm_config_user_agent"] = "pnpm/9.12.0 npm/? node/v22.11.0 darwin arm64"
+    env["npm_execpath"] = "/opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs"
+    env["npm_package_json"] = packageJSON.path
+    process.environment = env
+
+    let outPipe = Pipe()
+    process.standardOutput = outPipe
+    process.standardError = Pipe()
+    try process.run()
+    defer {
+        if process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+        }
+    }
+
+    var ready = ""
+    while !ready.contains("\n") {
+        let chunk = outPipe.fileHandleForReading.availableData
+        if chunk.isEmpty { break }
+        ready += String(data: chunk, encoding: .utf8) ?? ""
+    }
+
+    let info = try #require(PortProbe.readProcessInfo(pid: process.processIdentifier))
+    let runnerEnv = try #require(info.runnerEnvironment)
+    #expect(runnerEnv.lifecycleEvent == "dev")
+    #expect(runnerEnv.userAgent == "pnpm/9.12.0 npm/? node/v22.11.0 darwin arm64")
+    #expect(runnerEnv.execPath == "/opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs")
+    #expect(runnerEnv.packageJSONPath == CanonicalPath.resolve(packageJSON.path))
+}

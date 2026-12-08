@@ -34,10 +34,23 @@ typedef struct {
     char path[1024];
 } devbar_fd_vnode_t;
 
+typedef struct {
+    char npm_lifecycle_event[256];
+    char npm_config_user_agent[256];
+    char npm_execpath[1024];
+    char npm_package_json[1024];
+} devbar_runner_env_t;
+
 int devbar_list_pids(int32_t *buffer, int max_count);
 int devbar_pid_tcp_listeners(int32_t pid, devbar_tcp_listener_t *out_listeners, int max_listeners);
 int devbar_pid_snapshot(int32_t pid, devbar_proc_snapshot_t *out_snapshot);
 int devbar_pid_cmdline(int32_t pid, char *out_buf, int buf_size);
+int devbar_pid_cmdline_and_env(
+    int32_t pid,
+    char *out_buf,
+    int buf_size,
+    devbar_runner_env_t *out_env
+);
 int devbar_pid_open_vnodes(int32_t pid, devbar_fd_vnode_t *out_entries, int max_entries);
 int devbar_pid_is_alive(int32_t pid);
 int devbar_pgrp_has_alive(int32_t pgid);
