@@ -148,20 +148,24 @@ public struct SavedProjectProcessRuntimeState: Equatable, Identifiable, Sendable
     public var id: UUID { process.id }
     public let process: SavedProjectProcess
     public let livePort: ListeningPort?
+    public let liveProcess: SystemProcess?
     public let supervisedProcess: SupervisedProcess?
 
     public init(
         process: SavedProjectProcess,
         livePort: ListeningPort? = nil,
+        liveProcess: SystemProcess? = nil,
         supervisedProcess: SupervisedProcess? = nil
     ) {
         self.process = process
         self.livePort = livePort
+        self.liveProcess = liveProcess
         self.supervisedProcess = supervisedProcess
     }
 
     public var isRunning: Bool {
         livePort != nil
+            || liveProcess != nil
             || supervisedProcess?.state == .running
             || supervisedProcess?.state == .starting
     }
@@ -192,6 +196,10 @@ public struct SavedProjectProjection: Equatable, Identifiable, Sendable {
 
     public var totalCount: Int {
         processes.count
+    }
+
+    public var consoleSidebarItems: [ConsoleSidebarItem] {
+        processes.map { .savedProcess(projectID: project.id, processID: $0.process.id) }
     }
 }
 

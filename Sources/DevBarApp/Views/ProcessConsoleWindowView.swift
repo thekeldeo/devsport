@@ -123,16 +123,14 @@ struct ProcessConsoleWindowView: View {
 
                 if !savedProjects.isEmpty {
                     Section {
-                        EmptyView()
+                        ForEach(savedProjects) { projection in
+                            savedProjectRows(projection, queryActive: queryActive)
+                        }
                     } header: {
                         Text("Saved Projects")
                             .font(M3Typography.labelSmall)
                             .foregroundStyle(M3Color.onSurfaceVariant)
                             .textCase(.uppercase)
-                    }
-
-                    ForEach(savedProjects) { projection in
-                        savedProjectSection(projection, queryActive: queryActive)
                     }
                 }
 
@@ -161,6 +159,27 @@ struct ProcessConsoleWindowView: View {
                             .textCase(.uppercase)
                     }
                 }
+
+                if savedProjects.isEmpty && layout.projects.isEmpty && layout.other.isEmpty {
+                    VStack(spacing: M3Spacing.xs) {
+                        Image(systemName: queryActive ? "line.3.horizontal.decrease.circle" : "terminal")
+                            .font(.system(size: 20))
+                            .foregroundStyle(M3Color.onSurfaceVariant.opacity(0.65))
+                        Text(queryActive ? "No matching processes" : "No processes in \(store.consoleScope.displayName)")
+                            .font(M3Typography.labelMedium)
+                            .foregroundStyle(M3Color.onSurface)
+                        Text(queryActive
+                             ? "Try clearing the search query."
+                             : "Switch scope or create a Saved Project to get started.")
+                            .font(M3Typography.bodySmall)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, M3Spacing.lg)
+                    .padding(.horizontal, M3Spacing.sm)
+                    .listRowSeparator(.hidden)
+                }
             }
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
@@ -175,7 +194,8 @@ struct ProcessConsoleWindowView: View {
 
     // MARK: - Saved Projects Sidebar
 
-    private func savedProjectSection(_ projection: SavedProjectProjection, queryActive: Bool) -> some View {
+    @ViewBuilder
+    private func savedProjectRows(_ projection: SavedProjectProjection, queryActive: Bool) -> some View {
         let project = projection.project
         let isExpanded = store.effectiveExpansion(
             for: projection.groupID,
@@ -183,40 +203,56 @@ struct ProcessConsoleWindowView: View {
             hasMatches: !projection.processes.isEmpty,
             queryActive: queryActive
         )
+        let folderNames = Set(
+            projection.processes.compactMap { state -> String? in
+                let dir = state.process.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !dir.isEmpty else { return nil }
+                let last = URL(fileURLWithPath: dir).lastPathComponent
+                return (last.isEmpty || last == "/") ? nil : last
+            }
+        )
+        let showFolderLabel = folderNames.count > 1 || (
+            folderNames.count == 1
+                && folderNames.first?.caseInsensitiveCompare(project.name) != .orderedSame
+        )
 
-        return Section {
-            if isExpanded {
-                if projection.processes.isEmpty {
-                    Text("Drop processes here to add")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 4)
-                        .dropDestination(for: ConsoleDragPayload.self) { payloads, _ in
-                            handleDrop(payloads, ontoProjectID: project.id, beforeProcessID: nil)
-                        } isTargeted: { isTargeted in
-                            store.consoleDropTargetedProjectID = isTargeted ? project.id : (store.consoleDropTargetedProjectID == project.id ? nil : store.consoleDropTargetedProjectID)
-                        }
-                } else {
-                    ForEach(projection.processes) { state in
-                        let item = ConsoleSidebarItem.savedProcess(projectID: project.id, processID: state.process.id)
-                        savedProcessSidebarRow(project: project, state: state)
-                            .tag(item)
-                            .draggable(dragPayload(for: item))
-                            .dropDestination(for: ConsoleDragPayload.self) { payloads, _ in
-                                handleDrop(payloads, ontoProjectID: project.id, beforeProcessID: state.process.id)
-                            } isTargeted: { isTargeted in
-                                store.consoleDropTargetedProcessID = isTargeted
-                                    ? state.process.id
-                                    : (store.consoleDropTargetedProcessID == state.process.id ? nil : store.consoleDropTargetedProcessID)
-                            }
-                            .contextMenu {
-                                savedProcessContextMenu(for: item, project: project, state: state)
-                            }
+        savedProjectHeader(projection, isExpanded: isExpanded)
+
+        if isExpanded {
+            if projection.processes.isEmpty {
+                Text("Drop processes here to add")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 14)
+                    .padding(.vertical, 4)
+                    .dropDestination(for: ConsoleDragPayload.self) { payloads, _ in
+                        handleDrop(payloads, ontoProjectID: project.id, beforeProcessID: nil)
+                    } isTargeted: { isTargeted in
+                        store.consoleDropTargetedProjectID = isTargeted ? project.id : (store.consoleDropTargetedProjectID == project.id ? nil : store.consoleDropTargetedProjectID)
+                    }
+            } else {
+                ForEach(projection.processes) { state in
+                    let item = ConsoleSidebarItem.savedProcess(projectID: project.id, processID: state.process.id)
+                    savedProcessSidebarRow(
+                        project: project,
+                        state: state,
+                        showFolderLabel: showFolderLabel
+                    )
+                    .padding(.leading, 14)
+                    .tag(item)
+                    .draggable(dragPayload(for: item))
+                    .dropDestination(for: ConsoleDragPayload.self) { payloads, _ in
+                        handleDrop(payloads, ontoProjectID: project.id, beforeProcessID: state.process.id)
+                    } isTargeted: { isTargeted in
+                        store.consoleDropTargetedProcessID = isTargeted
+                            ? state.process.id
+                            : (store.consoleDropTargetedProcessID == state.process.id ? nil : store.consoleDropTargetedProcessID)
+                    }
+                    .contextMenu {
+                        savedProcessContextMenu(for: item, project: project, state: state)
                     }
                 }
             }
-        } header: {
-            savedProjectHeader(projection, isExpanded: isExpanded)
         }
     }
 
@@ -224,17 +260,56 @@ struct ProcessConsoleWindowView: View {
         let project = projection.project
         let isBusy = store.busySavedProjectIDs.contains(project.id)
         let isDropTarget = store.consoleDropTargetedProjectID == project.id
+        let selectionState = store.consoleSavedProjectSelectionState(projection)
+
+        let backgroundColor: Color = if isDropTarget {
+            M3Color.primaryContainer.opacity(0.6)
+        } else {
+            switch selectionState {
+            case .all:
+                M3Color.primaryContainer.opacity(0.65)
+            case .partial:
+                M3Color.primaryContainer.opacity(0.32)
+            case .none:
+                Color.clear
+            }
+        }
+        let borderColor: Color = if isDropTarget {
+            M3Color.primary
+        } else {
+            switch selectionState {
+            case .all:
+                M3Color.primary.opacity(0.75)
+            case .partial:
+                M3Color.primary.opacity(0.4)
+            case .none:
+                Color.clear
+            }
+        }
 
         return HStack(spacing: M3Spacing.xs) {
             Button {
                 store.toggleGroup(projection.groupID, kind: .project)
             } label: {
-                HStack(spacing: M3Spacing.xs) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(M3Color.onSurfaceVariant)
-                        .frame(width: 10)
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(M3Color.onSurfaceVariant)
+                    .frame(width: 14, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isExpanded ? "Collapse \(project.name)" : "Expand \(project.name)")
 
+            Button {
+                if projection.processes.isEmpty {
+                    store.toggleGroup(projection.groupID, kind: .project)
+                } else {
+                    let flags = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                    let additive = flags.contains(.command) || flags.contains(.shift)
+                    store.selectSavedProject(projection, additive: additive)
+                }
+            } label: {
+                HStack(spacing: M3Spacing.xs) {
                     Image(systemName: "square.stack.3d.up.fill")
                         .font(.caption2)
                         .foregroundStyle(M3Color.primary)
@@ -244,19 +319,24 @@ struct ProcessConsoleWindowView: View {
                         .foregroundStyle(M3Color.onSurface)
                         .lineLimit(1)
                         .truncationMode(.middle)
+
+                    Spacer(minLength: 4)
+
+                    M3Badge(
+                        text: "\(projection.runningCount)/\(projection.totalCount)",
+                        tone: projection.runningCount > 0 ? .success : .neutral,
+                        isMonospaced: true
+                    )
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(isExpanded ? "Collapse \(project.name)" : "Expand \(project.name)")
-
-            M3Badge(
-                text: "\(projection.runningCount)/\(projection.totalCount)",
-                tone: projection.runningCount > 0 ? .success : .neutral,
-                isMonospaced: true
+            .help(
+                projection.processes.isEmpty
+                    ? (isExpanded ? "Collapse \(project.name)" : "Expand \(project.name)")
+                    : "Select all \(projection.totalCount) process\(projection.totalCount == 1 ? "" : "es") in \(project.name) (Cmd/Shift-click to add or toggle)"
             )
-
-            Spacer(minLength: 4)
 
             if isBusy {
                 ProgressView()
@@ -286,10 +366,10 @@ struct ProcessConsoleWindowView: View {
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 3)
-        .background(isDropTarget ? M3Color.primaryContainer.opacity(0.6) : Color.clear)
+        .background(backgroundColor)
         .overlay(
             RoundedRectangle(cornerRadius: M3Shape.extraSmall)
-                .strokeBorder(isDropTarget ? M3Color.primary : Color.clear, lineWidth: 1.5)
+                .strokeBorder(borderColor, lineWidth: isDropTarget ? 1.5 : 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: M3Shape.extraSmall))
         .dropDestination(for: ConsoleDragPayload.self) { payloads, _ in
@@ -304,12 +384,32 @@ struct ProcessConsoleWindowView: View {
 
     private func savedProcessSidebarRow(
         project: SavedProject,
-        state: SavedProjectProcessRuntimeState
+        state: SavedProjectProcessRuntimeState,
+        showFolderLabel: Bool
     ) -> some View {
         let proc = state.process
-        let displayPort = state.livePort?.displayPort ?? proc.port.map { ":\($0)" } ?? "—"
+        let displayPort = state.livePort?.displayPort ?? proc.port.map { ":\($0)" }
         let abbreviatedDir = FolderRuntimeGroup.abbreviateHomePath(proc.workingDirectory)
+        let folderName: String = {
+            let trimmed = proc.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
+            let last = URL(fileURLWithPath: trimmed).lastPathComponent
+            return (last.isEmpty || last == "/") ? "" : last
+        }()
         let isDropTarget = store.consoleDropTargetedProcessID == proc.id
+        let metricsText: String? = {
+            guard state.isRunning else { return nil }
+            if let live = state.livePort, live.source == .hostProcess {
+                return "\(live.formattedCPU) • \(live.formattedMemory)"
+            }
+            if let liveProc = state.liveProcess {
+                return "\(liveProc.formattedCPU) • \(liveProc.formattedMemory)"
+            }
+            return nil
+        }()
+        let tooltipText = [proc.command, abbreviatedDir]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
 
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: M3Spacing.xs) {
@@ -323,30 +423,54 @@ struct ProcessConsoleWindowView: View {
                     .foregroundStyle(M3Color.onSurface)
                     .lineLimit(1)
 
-                if state.isRunning {
-                    if let live = state.livePort, live.source == .hostProcess {
-                        Text("\(live.formattedCPU) • \(live.formattedMemory)")
-                            .font(M3Typography.monoCaption)
-                            .foregroundStyle(M3Color.onSurfaceVariant)
-                    }
-                } else {
+                if !state.isRunning {
                     M3Badge(text: "Stopped", tone: .neutral)
                 }
 
                 Spacer(minLength: 4)
 
-                Text(displayPort)
-                    .font(M3Typography.monoBadge.weight(.semibold))
-                    .foregroundStyle(state.isRunning ? M3Color.primary : M3Color.onSurfaceVariant)
+                if let displayPort {
+                    Text(displayPort)
+                        .font(M3Typography.monoBadge.weight(.semibold))
+                        .foregroundStyle(state.isRunning ? M3Color.primary : M3Color.onSurfaceVariant)
+                } else if state.isRunning {
+                    Text("—")
+                        .font(M3Typography.monoBadge.weight(.semibold))
+                        .foregroundStyle(M3Color.onSurfaceVariant)
+                }
             }
 
-            Text(abbreviatedDir.isEmpty ? proc.command : "\(proc.command) • \(abbreviatedDir)")
-                .font(M3Typography.monoCaption)
-                .foregroundStyle(M3Color.onSurfaceVariant)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            if (showFolderLabel && !folderName.isEmpty) || !proc.command.isEmpty {
+                HStack(spacing: 4) {
+                    if showFolderLabel && !folderName.isEmpty {
+                        HStack(spacing: 3) {
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 9))
+                            Text(folderName)
+                                .font(M3Typography.labelSmall)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(M3Color.onSurfaceVariant)
+                    }
+
+                    if !proc.command.isEmpty {
+                        Text(proc.command)
+                            .font(M3Typography.monoCaption)
+                            .foregroundStyle(M3Color.onSurfaceVariant)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+            }
+
+            if let metricsText {
+                Text(metricsText)
+                    .font(M3Typography.monoCaption)
+                    .foregroundStyle(M3Color.onSurfaceVariant)
+            }
         }
         .padding(.vertical, 2)
+        .help(tooltipText)
         .overlay(alignment: .top) {
             if isDropTarget {
                 Rectangle()

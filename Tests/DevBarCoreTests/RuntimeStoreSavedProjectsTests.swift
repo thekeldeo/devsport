@@ -301,3 +301,176 @@ import Testing
     #expect(reloaded.savedProjects.first { $0.id == projA.id }?.processes.count == 2)
     #expect(reloaded.savedProjects.first { $0.id == projB.id }?.processes.map(\.id) == [procC.id])
 }
+
+private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable {
+    var listenerSamples: [RawPortSample] = []
+    var allProcessSamples: [RawProcessSample] = []
+
+    func scanListeners() -> [RawPortSample] { listenerSamples }
+
+    func inspectProcess(pid: Int32) -> RawProcessInfo? {
+        allProcessSamples.first { $0.process.pid == pid }?.process
+            ?? listenerSamples.first { $0.process.pid == pid }?.process
+    }
+
+    func scanAllProcesses() -> [RawProcessSample] { allProcessSamples }
+
+    func inspectOpenFiles(pid: Int32) -> [ProcessOpenFile] { [] }
+}
+
+@MainActor
+@Test func runtimeStoreSavedProjectDeduplicationPortlessMatchingAndSelectionHandoff() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-saved-dedup-\(UUID().uuidString)", isDirectory: true)
+    let webDir = tempBase.appendingPathComponent("web", isDirectory: true)
+    let workerDir = tempBase.appendingPathComponent("worker", isDirectory: true)
+    try FileManager.default.createDirectory(at: webDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: workerDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let probe = SavedProjectsTestPortProbe()
+    probe.listenerSamples = [
+        RawPortSample(
+            port: 3000,
+            process: RawProcessInfo(
+                pid: 2001,
+                ppid: 1,
+                pgid: 2001,
+                uid: 501,
+                name: "node",
+                workingDirectory: webDir.path,
+                commandLine: "pnpm dev"
+            ),
+            cpuPercent: 3.0
+        ),
+        RawPortSample(
+            port: 4000,
+            process: RawProcessInfo(
+                pid: 2002,
+                ppid: 1,
+                pgid: 2002,
+                uid: 501,
+                name: "admin",
+                workingDirectory: webDir.path,
+                commandLine: "pnpm admin"
+            ),
+            cpuPercent: 2.0
+        )
+    ]
+    probe.allProcessSamples = [
+        RawProcessSample(
+            process: RawProcessInfo(
+                pid: 2001,
+                ppid: 1,
+                pgid: 2001,
+                uid: 501,
+                name: "node",
+                workingDirectory: webDir.path,
+                commandLine: "pnpm dev"
+            ),
+            cpuPercent: 3.0
+        ),
+        RawProcessSample(
+            process: RawProcessInfo(
+                pid: 2002,
+                ppid: 1,
+                pgid: 2002,
+                uid: 501,
+                name: "admin",
+                workingDirectory: webDir.path,
+                commandLine: "pnpm admin"
+            ),
+            cpuPercent: 2.0
+        ),
+        // Portless external live process
+        RawProcessSample(
+            process: RawProcessInfo(
+                pid: 2003,
+                ppid: 1,
+                pgid: 2003,
+                uid: 501,
+                name: "python3",
+                workingDirectory: workerDir.path,
+                commandLine: "python3 worker.py"
+            ),
+            cpuPercent: 1.5
+        )
+    ]
+
+    let prefsURL = tempBase.appendingPathComponent("prefs.json")
+    let prefsStore = PreferencesStore(jsonFileURL: prefsURL)
+    let store = RuntimeStore(
+        preferencesStore: prefsStore,
+        portProbe: probe,
+        currentUIDProvider: { 501 }
+    )
+    store.setConsoleWindowOpen(true)
+    store.consoleScope = .all
+    await store.refreshNow()
+
+    // Before saving: webDir has 2 processes in projects, portless python3 (pid 2003) is in other
+    #expect(store.consoleRuntimeLayout.projects.count == 1)
+    let initialWebGroup = try #require(store.consoleRuntimeLayout.projects.first { $0.title == "web" })
+    #expect(initialWebGroup.processes.map(\.pid).sorted() == [2001, 2002])
+    #expect(initialWebGroup.shouldFlattenInConsoleSidebar == false)
+    #expect(store.consoleRuntimeLayout.other.flatMap(\.processes).contains { $0.pid == 2003 } == true)
+
+    // 1. Save one process from webDir (pid 2001) while it is selected -> transitions selection and leaves only 2002 in webDir (which now flattens)
+    let proc2001 = try #require(store.resolveHostProcess(pid: 2001))
+    store.selectedConsoleItems = [.hostProcess(pid: 2001)]
+    let savedWeb = store.createSavedProject(fromHostProcesses: [proc2001], name: "Web")
+    let saved2001ID = try #require(savedWeb.processes.first?.id)
+
+    #expect(store.selectedConsoleItems == [.savedProcess(projectID: savedWeb.id, processID: saved2001ID)])
+    #expect(store.consoleSavedProjects.first?.processes.first?.isRunning == true)
+
+    let webGroupAfterOne = try #require(store.consoleRuntimeLayout.projects.first { $0.title == "web" })
+    #expect(webGroupAfterOne.processes.map(\.pid) == [2002])
+    #expect(webGroupAfterOne.shouldFlattenInConsoleSidebar == true)
+
+    // 2. Add the remaining process in webDir (pid 2002) -> webDir disappears completely from consoleRuntimeLayout.projects
+    let proc2002 = try #require(store.resolveHostProcess(pid: 2002))
+    store.selectedConsoleItems = [.hostProcess(pid: 2002)]
+    store.addHostProcesses([proc2002], toProjectID: savedWeb.id)
+    let saved2002ID = try #require(store.savedProjects.first { $0.id == savedWeb.id }?.processes.last?.id)
+
+    #expect(store.selectedConsoleItems == [.savedProcess(projectID: savedWeb.id, processID: saved2002ID)])
+    #expect(store.consoleRuntimeLayout.projects.contains { $0.title == "web" } == false)
+
+    // 3. Save portless external live process (pid 2003) -> marked running in consoleSavedProjects, resolves ConsoleTarget.hostProcess(pid: 2003), omitted from consoleRuntimeLayout
+    let proc2003 = try #require(store.resolveHostProcess(pid: 2003))
+    let savedWorker = store.createSavedProject(fromHostProcesses: [proc2003], name: "Worker")
+    let saved2003ID = try #require(savedWorker.processes.first?.id)
+    let workerProjection = try #require(store.consoleSavedProjects.first { $0.project.id == savedWorker.id })
+    #expect(workerProjection.processes.first?.isRunning == true)
+    #expect(workerProjection.processes.first?.liveProcess?.pid == 2003)
+    #expect(store.consoleRuntimeLayout.other.flatMap(\.processes).contains { $0.pid == 2003 } == false)
+
+    store.selectedConsoleItems = [.savedProcess(projectID: savedWorker.id, processID: saved2003ID)]
+    #expect(store.selectedConsoleTarget == .hostProcess(pid: 2003))
+
+    // 4. selectSavedProject(_:additive:) and consoleSavedProjectSelectionState(_:)
+    let webProjection = try #require(store.consoleSavedProjects.first { $0.project.id == savedWeb.id })
+    store.selectSavedProject(webProjection)
+    #expect(store.consoleSavedProjectSelectionState(webProjection) == .all)
+    #expect(store.selectedConsoleItems == Set([
+        .savedProcess(projectID: savedWeb.id, processID: saved2001ID),
+        .savedProcess(projectID: savedWeb.id, processID: saved2002ID)
+    ]))
+
+    // Additive toggle off when .all -> .none
+    store.selectSavedProject(webProjection, additive: true)
+    #expect(store.consoleSavedProjectSelectionState(webProjection) == .none)
+
+    // Partial selection state
+    store.selectedConsoleItems = [.savedProcess(projectID: savedWeb.id, processID: saved2001ID)]
+    #expect(store.consoleSavedProjectSelectionState(webProjection) == .partial)
+
+    // 5. Removing a process or deleting a project restores live processes in consoleRuntimeLayout
+    store.removeSavedProcesses([.savedProcess(projectID: savedWeb.id, processID: saved2001ID)])
+    let webGroupAfterRemove = try #require(store.consoleRuntimeLayout.projects.first { $0.title == "web" })
+    #expect(webGroupAfterRemove.processes.map(\.pid) == [2001])
+
+    store.deleteSavedProject(id: savedWorker.id)
+    #expect(store.consoleRuntimeLayout.other.flatMap(\.processes).contains { $0.pid == 2003 } == true)
+}

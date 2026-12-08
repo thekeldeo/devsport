@@ -797,6 +797,7 @@ public final class RuntimeStore {
             updatedAt: now
         )
         preferences.savedProjects.append(project)
+        transitionHostSelectionToSavedProject(project)
         persistPreferencesSilently()
         return project
     }
@@ -957,7 +958,47 @@ public final class RuntimeStore {
         guard addedAny else { return }
         project.updatedAt = dateProvider()
         preferences.savedProjects[index] = project
+        transitionHostSelectionToSavedProject(project)
         persistPreferencesSilently()
+    }
+
+    private func transitionHostSelectionToSavedProject(_ project: SavedProject) {
+        let hasHostSelection = selectedConsoleItems.contains {
+            if case .hostProcess = $0 { return true }
+            return false
+        }
+        guard hasHostSelection else { return }
+
+        var updated = Set<ConsoleSidebarItem>()
+        var changed = false
+        for item in selectedConsoleItems {
+            guard case let .hostProcess(pid) = item,
+                  let hostProc = resolveHostProcess(pid: pid) else {
+                updated.insert(item)
+                continue
+            }
+            if let matchedProc = project.processes.first(where: { proc in
+                if let livePort = matchingLivePort(for: proc),
+                   livePort.source == .hostProcess,
+                   livePort.pid == pid || livePort.rootPID == pid {
+                    return true
+                }
+                if let sup = matchingSupervisedProcess(for: proc),
+                   sup.state == .running || sup.state == .starting,
+                   sup.pid == pid {
+                    return true
+                }
+                return Self.savedProcess(proc, matchesSystemProcess: hostProc)
+            }) {
+                updated.insert(.savedProcess(projectID: project.id, processID: matchedProc.id))
+                changed = true
+            } else {
+                updated.insert(item)
+            }
+        }
+        if changed {
+            selectedConsoleItems = updated
+        }
     }
 
     public func moveSavedProcesses<S: Sequence>(
@@ -1293,6 +1334,91 @@ public final class RuntimeStore {
         return false
     }
 
+    public nonisolated static func savedProcess(
+        _ process: SavedProjectProcess,
+        matchesSystemProcess sysProc: SystemProcess
+    ) -> Bool {
+        let procDir = PortHistoryItem.normalizeWorkingDirectory(process.workingDirectory)
+        let sysDir = PortHistoryItem.normalizeWorkingDirectory(sysProc.workingDirectory)
+        guard let procDir, let sysDir, procDir == sysDir else {
+            return false
+        }
+        if let expectedPort = process.port, sysProc.listeningPorts.contains(expectedPort) {
+            return true
+        }
+        if let procCmd = PortHistoryItem.normalizeCommand(process.command),
+           let sysCmd = PortHistoryItem.normalizeCommand(sysProc.commandLine ?? sysProc.executablePath),
+           procCmd == sysCmd {
+            return true
+        }
+        return false
+    }
+
+    public func matchingLiveProcess(for process: SavedProjectProcess) -> SystemProcess? {
+        if let livePort = matchingLivePort(for: process),
+           livePort.source == .hostProcess,
+           livePort.pid > 0,
+           let matched = allProcesses.first(where: { $0.pid == livePort.pid }) {
+            return matched
+        }
+        if let sup = matchingSupervisedProcess(for: process),
+           sup.state == .running || sup.state == .starting,
+           let pid = sup.pid,
+           pid > 0,
+           let matched = allProcesses.first(where: { $0.pid == pid }) {
+            return matched
+        }
+        let candidates = allProcesses.filter { Self.savedProcess(process, matchesSystemProcess: $0) }
+        guard !candidates.isEmpty else { return nil }
+        let procCmd = PortHistoryItem.normalizeCommand(process.command)
+        if let exactBoth = candidates.first(where: { candidate in
+            guard let expectedPort = process.port, candidate.listeningPorts.contains(expectedPort) else {
+                return false
+            }
+            return procCmd != nil
+                && PortHistoryItem.normalizeCommand(candidate.commandLine ?? candidate.executablePath) == procCmd
+        }) {
+            return exactBoth
+        }
+        if let portMatch = candidates.first(where: { candidate in
+            guard let expectedPort = process.port else { return false }
+            return candidate.listeningPorts.contains(expectedPort)
+        }) {
+            return portMatch
+        }
+        return candidates.first
+    }
+
+    private func savedProjectOwnedPIDs() -> Set<Int32> {
+        let allSaved = preferences.savedProjects.flatMap(\.processes)
+        guard !allSaved.isEmpty else { return [] }
+
+        var owned = Set<Int32>()
+        for saved in allSaved {
+            if let livePort = matchingLivePort(for: saved), livePort.source == .hostProcess {
+                if livePort.pid > 0 {
+                    owned.insert(livePort.pid)
+                }
+                if let rootPID = livePort.rootPID, rootPID > 0 {
+                    owned.insert(rootPID)
+                }
+            }
+            if let sup = matchingSupervisedProcess(for: saved),
+               sup.state == .running || sup.state == .starting,
+               let pid = sup.pid,
+               pid > 0 {
+                owned.insert(pid)
+            }
+        }
+
+        for proc in allProcesses where !owned.contains(proc.pid) {
+            if allSaved.contains(where: { Self.savedProcess($0, matchesSystemProcess: proc) }) {
+                owned.insert(proc.pid)
+            }
+        }
+        return owned
+    }
+
     public func matchingLivePort(for process: SavedProjectProcess) -> ListeningPort? {
         let candidates = allCombinedPorts.filter { Self.savedProcess(process, matchesPort: $0) }
         guard !candidates.isEmpty else { return nil }
@@ -1339,8 +1465,10 @@ public final class RuntimeStore {
 
         for process in project.processes {
             let livePort = matchingLivePort(for: process)
+            let liveProc = matchingLiveProcess(for: process)
             let supervised = matchingSupervisedProcess(for: process)
             let isAlreadyRunning = livePort != nil
+                || liveProc != nil
                 || supervised?.state == .running
                 || supervised?.state == .starting
             guard !isAlreadyRunning else { continue }
@@ -1372,6 +1500,7 @@ public final class RuntimeStore {
 
         var supervisedIDs: [String] = []
         var externalPorts: [ListeningPort] = []
+        var externalProcs: [SystemProcess] = []
 
         for process in project.processes {
             if let sup = matchingSupervisedProcess(for: process),
@@ -1379,6 +1508,8 @@ public final class RuntimeStore {
                 supervisedIDs.append(sup.id)
             } else if let livePort = matchingLivePort(for: process) {
                 externalPorts.append(livePort)
+            } else if let liveProc = matchingLiveProcess(for: process) {
+                externalProcs.append(liveProc)
             }
         }
 
@@ -1390,6 +1521,20 @@ public final class RuntimeStore {
                 for port in externalPorts {
                     group.addTask {
                         _ = await self.supervisor.terminate(port: port)
+                    }
+                }
+            }
+        }
+        if !externalProcs.isEmpty {
+            await withTaskGroup(of: Void.self) { group in
+                for proc in externalProcs {
+                    group.addTask {
+                        _ = await self.supervisor.terminateTargets(
+                            pid: proc.pid,
+                            rootPID: proc.pid,
+                            pgid: proc.pgid,
+                            port: proc.listeningPorts.first
+                        )
                     }
                 }
             }
@@ -1407,8 +1552,9 @@ public final class RuntimeStore {
         await ensureSupervisorCallbackConfigured()
 
         let livePort = matchingLivePort(for: process)
+        let liveProc = matchingLiveProcess(for: process)
         let supervised = matchingSupervisedProcess(for: process)
-        guard livePort == nil, supervised?.state != .running, supervised?.state != .starting else {
+        guard livePort == nil, liveProc == nil, supervised?.state != .running, supervised?.state != .starting else {
             return
         }
 
@@ -1435,6 +1581,13 @@ public final class RuntimeStore {
         } else if let sup = matchingSupervisedProcess(for: process),
                   sup.state == .running || sup.state == .starting {
             _ = await supervisor.terminateSupervised(id: sup.id)
+        } else if let liveProc = matchingLiveProcess(for: process) {
+            _ = await supervisor.terminateTargets(
+                pid: liveProc.pid,
+                rootPID: liveProc.pid,
+                pgid: liveProc.pgid,
+                port: liveProc.listeningPorts.first
+            )
         }
         self.supervisedProcesses = await supervisor.allSupervisedProcesses()
         await refreshNow()
@@ -1452,6 +1605,13 @@ public final class RuntimeStore {
         } else if let sup = matchingSupervisedProcess(for: process),
                   sup.state == .running || sup.state == .starting {
             _ = await supervisor.terminateSupervised(id: sup.id)
+        } else if let liveProc = matchingLiveProcess(for: process) {
+            _ = await supervisor.terminateTargets(
+                pid: liveProc.pid,
+                rootPID: liveProc.pid,
+                pgid: liveProc.pgid,
+                port: liveProc.listeningPorts.first
+            )
         }
 
         do {
@@ -1482,6 +1642,8 @@ public final class RuntimeStore {
             openConsole(for: livePort)
         } else if let sup = matchingSupervisedProcess(for: process), let pid = sup.pid, pid > 0 {
             openConsole(for: .hostProcess(pid: pid))
+        } else if let liveProc = matchingLiveProcess(for: process), liveProc.pid > 0 {
+            openConsole(for: .hostProcess(pid: liveProc.pid))
         } else {
             openConsoleWindow()
         }
@@ -1732,6 +1894,7 @@ public final class RuntimeStore {
                 SavedProjectProcessRuntimeState(
                     process: proc,
                     livePort: matchingLivePort(for: proc),
+                    liveProcess: matchingLiveProcess(for: proc),
                     supervisedProcess: matchingSupervisedProcess(for: proc)
                 )
             }
@@ -1914,6 +2077,7 @@ public final class RuntimeStore {
                 SavedProjectProcessRuntimeState(
                     process: proc,
                     livePort: matchingLivePort(for: proc),
+                    liveProcess: matchingLiveProcess(for: proc),
                     supervisedProcess: matchingSupervisedProcess(for: proc)
                 )
             }
@@ -2040,7 +2204,8 @@ public final class RuntimeStore {
     }
 
     public var consoleRuntimeLayout: (projects: [RuntimeGroup], other: [RuntimeGroup]) {
-        let scoped = sortConsoleProcesses(scopedConsoleProcesses())
+        let ownedPIDs = savedProjectOwnedPIDs()
+        let scoped = sortConsoleProcesses(scopedConsoleProcesses()).filter { !ownedPIDs.contains($0.pid) }
         let visibleProcesses = showIgnoredConsoleItems ? scoped : scoped.filter { !isIgnored($0) }
         let visibleContainers = showIgnoredConsoleItems ? allConsoleContainers : allConsoleContainers.filter { !isIgnored($0) }
         let base = buildRuntimeLayout(
@@ -2474,6 +2639,34 @@ public final class RuntimeStore {
         return .partial
     }
 
+    public func selectSavedProject(_ projection: SavedProjectProjection, additive: Bool = false) {
+        let projectItems = Set(projection.consoleSidebarItems)
+        guard !projectItems.isEmpty else { return }
+
+        if additive {
+            if projectItems.isSubset(of: selectedConsoleItems) {
+                selectedConsoleItems.subtract(projectItems)
+            } else {
+                selectedConsoleItems.formUnion(projectItems)
+            }
+        } else {
+            selectedConsoleItems = projectItems
+        }
+    }
+
+    public func consoleSavedProjectSelectionState(_ projection: SavedProjectProjection) -> ConsoleGroupSelectionState {
+        let projectItems = Set(projection.consoleSidebarItems)
+        guard !projectItems.isEmpty else { return .none }
+        let selectedCount = projectItems.intersection(selectedConsoleItems).count
+        if selectedCount == 0 {
+            return .none
+        }
+        if selectedCount == projectItems.count {
+            return .all
+        }
+        return .partial
+    }
+
     public func openConsole(for target: ConsoleTarget) {
         expandGroup(containing: target)
         selectedConsoleTarget = target
@@ -2681,6 +2874,7 @@ public final class RuntimeStore {
         let state = SavedProjectProcessRuntimeState(
             process: proc,
             livePort: matchingLivePort(for: proc),
+            liveProcess: matchingLiveProcess(for: proc),
             supervisedProcess: matchingSupervisedProcess(for: proc)
         )
         return (project: project, state: state)
@@ -2741,6 +2935,9 @@ public final class RuntimeStore {
                let pid = sup.pid,
                pid > 0 {
                 return .hostProcess(pid: pid)
+            }
+            if let liveProc = matchingLiveProcess(for: proc), liveProc.pid > 0 {
+                return .hostProcess(pid: liveProc.pid)
             }
             return nil
         }
@@ -2918,8 +3115,12 @@ public final class RuntimeStore {
                 continue
             }
             let livePort = matchingLivePort(for: proc)
+            let liveProc = matchingLiveProcess(for: proc)
             let supervised = matchingSupervisedProcess(for: proc)
-            let isRunning = livePort != nil || supervised?.state == .running || supervised?.state == .starting
+            let isRunning = livePort != nil
+                || liveProc != nil
+                || supervised?.state == .running
+                || supervised?.state == .starting
             guard !isRunning else { continue }
             let trimmedCmd = proc.command.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedCmd.isEmpty, !proc.workingDirectory.isEmpty else { continue }
@@ -2943,6 +3144,7 @@ public final class RuntimeStore {
     public func stopSavedProcesses(_ refs: [(projectID: UUID, processID: UUID)]) async {
         var supervisedIDs: [String] = []
         var externalPorts: [ListeningPort] = []
+        var externalProcs: [SystemProcess] = []
 
         for ref in refs {
             guard let project = preferences.savedProjects.first(where: { $0.id == ref.projectID }),
@@ -2954,6 +3156,8 @@ public final class RuntimeStore {
                 supervisedIDs.append(sup.id)
             } else if let livePort = matchingLivePort(for: proc) {
                 externalPorts.append(livePort)
+            } else if let liveProc = matchingLiveProcess(for: proc) {
+                externalProcs.append(liveProc)
             }
         }
 
@@ -2965,6 +3169,20 @@ public final class RuntimeStore {
                 for port in externalPorts {
                     group.addTask {
                         _ = await self.supervisor.terminate(port: port)
+                    }
+                }
+            }
+        }
+        if !externalProcs.isEmpty {
+            await withTaskGroup(of: Void.self) { group in
+                for proc in externalProcs {
+                    group.addTask {
+                        _ = await self.supervisor.terminateTargets(
+                            pid: proc.pid,
+                            rootPID: proc.pid,
+                            pgid: proc.pgid,
+                            port: proc.listeningPorts.first
+                        )
                     }
                 }
             }
