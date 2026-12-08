@@ -668,3 +668,111 @@ import Testing
     #expect(runnerEnv.execPath == "/opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs")
     #expect(runnerEnv.packageJSONPath == CanonicalPath.resolve(packageJSON.path))
 }
+
+@Test func processTreeResolverStopsAtMprocsBoundaryAndIgnoresNpxLifecycleSentinel() {
+    let zshShell = RawProcessInfo(
+        pid: 62738,
+        ppid: 62737,
+        pgid: 62738,
+        uid: 501,
+        name: "zsh",
+        executablePath: "/bin/zsh",
+        workingDirectory: "/Users/dev/acb-rest-api",
+        commandLine: "-zsh"
+    )
+    let mprocs = RawProcessInfo(
+        pid: 63355,
+        ppid: 62738,
+        pgid: 63355,
+        uid: 501,
+        name: "mprocs",
+        executablePath: "/opt/homebrew/bin/mprocs",
+        workingDirectory: "/Users/dev/acb-rest-api",
+        commandLine: "mprocs"
+    )
+    let nodemon = RawProcessInfo(
+        pid: 63358,
+        ppid: 63355,
+        pgid: 63358,
+        uid: 501,
+        name: "node",
+        executablePath: "/Users/dev/.nvm/versions/node/v18.20.8/bin/node",
+        workingDirectory: "/Users/dev/acb-rest-api",
+        commandLine: "node /Users/dev/acb-rest-api/node_modules/.bin/nodemon -- ./index.js"
+    )
+    let npmExec = RawProcessInfo(
+        pid: 63418,
+        ppid: 63358,
+        pgid: 63358,
+        uid: 501,
+        name: "npm exec @babel/node ./index.js",
+        executablePath: "/Users/dev/.nvm/versions/node/v18.20.8/bin/node",
+        workingDirectory: "/Users/dev/acb-rest-api",
+        commandLine: "npm exec @babel/node ./index.js"
+    )
+    let babelNode = RawProcessInfo(
+        pid: 63460,
+        ppid: 63418,
+        pgid: 63358,
+        uid: 501,
+        name: "node",
+        executablePath: "/Users/dev/.nvm/versions/node/v18.20.8/bin/node",
+        workingDirectory: "/Users/dev/acb-rest-api",
+        commandLine: "node /Users/dev/acb-rest-api/node_modules/.bin/babel-node ./index.js"
+    )
+    let leaf = RawProcessInfo(
+        pid: 63464,
+        ppid: 63460,
+        pgid: 63358,
+        uid: 501,
+        name: "node",
+        executablePath: "/Users/dev/.nvm/versions/node/v18.20.8/bin/node",
+        workingDirectory: "/Users/dev/acb-rest-api",
+        commandLine: "/Users/dev/.nvm/versions/node/v18.20.8/bin/node /Users/dev/acb-rest-api/node_modules/@babel/node/lib/_babel-node ./index.js",
+        runnerEnvironment: RunnerEnvironment(
+            lifecycleEvent: "npx",
+            userAgent: "npm/10.8.2",
+            execPath: "/Users/dev/.nvm/versions/node/v18.20.8/lib/node_modules/npm/bin/npm-cli.js",
+            packageJSONPath: "/Users/dev/acb-rest-api/package.json"
+        )
+    )
+
+    let table: [Int32: RawProcessInfo] = [
+        62738: zshShell,
+        63355: mprocs,
+        63358: nodemon,
+        63418: npmExec,
+        63460: babelNode,
+        63464: leaf
+    ]
+
+    let resolved = ProcessTreeResolver.resolveRoot(for: leaf, selfPID: 9999) {
+        table[$0]
+    }
+    #expect(resolved.rootPID == 63358)
+    #expect(resolved.command == "node /Users/dev/acb-rest-api/node_modules/.bin/nodemon -- ./index.js")
+    #expect(resolved.workingDirectory == "/Users/dev/acb-rest-api")
+}
+
+@Test func processTreeResolverDoesNotSynthesizeNpmRunNpxFromNpxLifecycleSentinel() {
+    let detachedLeaf = RawProcessInfo(
+        pid: 9100,
+        ppid: 1,
+        pgid: 9100,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/api",
+        commandLine: "node /Users/dev/api/node_modules/@babel/node/lib/_babel-node ./index.js",
+        runnerEnvironment: RunnerEnvironment(
+            lifecycleEvent: "npx",
+            userAgent: "npm/10.8.2",
+            execPath: "/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js",
+            packageJSONPath: "/Users/dev/api/package.json"
+        )
+    )
+
+    let resolved = ProcessTreeResolver.resolveRoot(for: detachedLeaf, selfPID: 9999) { _ in nil }
+    #expect(resolved.rootPID == 9100)
+    #expect(resolved.command == "node /Users/dev/api/node_modules/@babel/node/lib/_babel-node ./index.js")
+}

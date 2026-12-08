@@ -37,7 +37,16 @@ public enum ProcessTreeResolver {
         "code",
         "zed",
         "xcode",
-        "devbarapp"
+        "devbarapp",
+        "mprocs",
+        "overmind",
+        "foreman",
+        "hivemind",
+        "honcho",
+        "zellij",
+        "byobu",
+        "supervisord",
+        "pm2"
     ]
 
     private static let shellNames: Set<String> = [
@@ -290,7 +299,8 @@ public enum ProcessTreeResolver {
         for candidate in [primary, secondary] {
             if let env = candidate,
                let event = env.lifecycleEvent?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !event.isEmpty {
+               !event.isEmpty,
+               event.lowercased() != "npx" {
                 return env
             }
         }

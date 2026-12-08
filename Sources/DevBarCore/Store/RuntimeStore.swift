@@ -3015,6 +3015,15 @@ public final class RuntimeStore {
             }.first { $0.containerID == containerID }
     }
 
+    public var resolvedCommandForSelectedProcess: String? {
+        guard let proc = selectedConsoleProcess else { return nil }
+        if let matchingPort = hostPorts.first(where: { $0.pid == proc.pid || $0.rootPID == proc.pid }) {
+            let overrideCmd = matchingPort.workspaceID.flatMap { preferences.restartCommand(forWorkspace: $0) }
+            return overrideCmd ?? matchingPort.rootCommand ?? proc.commandLine ?? proc.executablePath
+        }
+        return proc.commandLine ?? proc.executablePath
+    }
+
     public var relaunchCandidateForSelectedProcess: RelaunchCandidate? {
         guard let proc = selectedConsoleProcess, !proc.isSupervised else { return nil }
         let currentUID = currentUIDProvider()

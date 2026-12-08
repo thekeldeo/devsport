@@ -1198,7 +1198,7 @@ struct ProcessConsoleWindowView: View {
                     }
                 }
 
-                if let commandOrPath = proc?.commandLine ?? proc?.executablePath {
+                if let commandOrPath = store.resolvedCommandForSelectedProcess {
                     Text(commandOrPath)
                         .font(M3Typography.monoBody)
                         .foregroundStyle(M3Color.onSurfaceVariant)
