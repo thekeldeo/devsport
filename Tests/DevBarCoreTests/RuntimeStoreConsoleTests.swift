@@ -762,3 +762,177 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     #expect(store.consoleGroupSelectionState(groupA) == .all)
     #expect(store.consoleGroupSelectionState(groupB) == .none)
 }
+
+@MainActor
+@Test func runtimeStoreMultiTargetStreamingMuteFindModeSelectionCopyAndAIHandoff() async throws {
+    let probe = SpyConsolePortProbe()
+    probe.allProcessSamples = [
+        RawProcessSample(
+            process: RawProcessInfo(
+                pid: 801,
+                ppid: 1,
+                pgid: 801,
+                uid: 501,
+                name: "api-server",
+                workingDirectory: "/tmp/api",
+                commandLine: "node api.js"
+            )
+        )
+    ]
+    let unified = MockConsoleUnifiedLogStreamer()
+    unified.recentByPID[801] = [
+        UnifiedLogEntryPayload(timestamp: Date(timeIntervalSince1970: 1_700_000_001), severity: .info, message: "api boot ok"),
+        UnifiedLogEntryPayload(timestamp: Date(timeIntervalSince1970: 1_700_000_002), severity: .error, message: "api timeout on db")
+    ]
+    let logService = ProcessLogService(
+        portProbe: probe,
+        unifiedLogStreamer: unified,
+        fileTailer: DiskFileLogTailer(),
+        flushInterval: 0.01
+    )
+
+    let savedProc = SavedProjectProcess(
+        name: "worker",
+        command: "echo 'worker retained line 1'; echo 'worker retained timeout 2'",
+        workingDirectory: "/tmp",
+        port: 4100
+    )
+    let savedProject = SavedProject(name: "Backend", processes: [savedProc])
+    var prefs = AppPreferences()
+    prefs.savedProjects = [savedProject]
+    prefs.preferredTerminalBundleID = "com.mitchellh.ghostty"
+
+    final class InMemoryPrefs: PreferencesPersisting, @unchecked Sendable {
+        var prefs: AppPreferences
+        init(_ prefs: AppPreferences) { self.prefs = prefs }
+        func load() -> AppPreferences { prefs }
+        func save(_ preferences: AppPreferences) throws { prefs = preferences }
+    }
+
+    final class SpyLauncher: ExternalToolLaunching, @unchecked Sendable {
+        var opened: [(String, String, String?)] = []
+        func discoverInstalledTools() -> [ExternalToolApp] {
+            [ExternalToolApp(name: "Ghostty", bundleIdentifier: "com.mitchellh.ghostty", appBundlePath: "/Applications/Ghostty.app", kind: .terminal)]
+        }
+        func openWorkspace(directoryPath: String, with tool: ExternalToolApp, command: String?) throws {
+            opened.append((directoryPath, tool.bundleIdentifier, command))
+        }
+        func revealInFinder(directoryPath: String) throws {}
+    }
+
+    let supervisor = ProcessSupervisor(portProbe: probe, shellPathOverride: "/bin/zsh", shellFlag: "-lc")
+    let launcher = SpyLauncher()
+    let store = RuntimeStore(
+        preferencesStore: InMemoryPrefs(prefs),
+        portProbe: probe,
+        supervisor: supervisor,
+        processLogService: logService,
+        toolLauncher: launcher,
+        currentUIDProvider: { 501 },
+        aiCLIDiscoverer: {
+            [InstalledAIAgentCLI(cli: .claude, executablePath: "/opt/homebrew/bin/claude")]
+        }
+    )
+
+    store.setConsoleWindowOpen(true)
+    await store.startSavedProcesses([(projectID: savedProject.id, processID: savedProc.id)])
+    for _ in 0..<60 {
+        let sups = await supervisor.allSupervisedProcesses()
+        if let first = sups.first, first.state == .exited, first.logLines.count >= 2 {
+            break
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+    }
+    await store.refreshNow()
+
+    // Multi-select live host process 801 + stopped saved process with retained logs
+    let savedItem = ConsoleSidebarItem.savedProcess(projectID: savedProject.id, processID: savedProc.id)
+    let hostItem = ConsoleSidebarItem.hostProcess(pid: 801)
+    store.selectedConsoleItems = [hostItem, savedItem]
+
+    for _ in 0..<50 {
+        if store.logSession.entries.count >= 4 { break }
+        try await Task.sleep(nanoseconds: 25_000_000)
+    }
+
+    #expect(store.selectedLogTargets.count == 2)
+    #expect(store.logSession.entries.count == 4)
+    #expect(store.filteredConsoleLogEntries.count == 4)
+
+    // Muting savedItem hides its retained entries without deselecting
+    store.toggleMutedLogTarget(savedItem.id)
+    #expect(store.isLogTargetMuted(savedItem.id))
+    #expect(store.filteredConsoleLogEntries.count == 2)
+    #expect(store.filteredConsoleLogEntries.allSatisfy { $0.targetID == "pid:801" })
+
+    // Unmuting restores them
+    store.toggleMutedLogTarget(savedItem.id)
+    #expect(store.filteredConsoleLogEntries.count == 4)
+
+    // Filter mode vs Find mode
+    store.logSearchQuery = "timeout"
+    store.logSearchMode = .filter
+    #expect(store.filteredConsoleLogEntries.count == 2)
+
+    store.logSearchMode = .find
+    #expect(store.filteredConsoleLogEntries.count == 4)
+
+    let firstLoc = store.stepSearchMatch(delta: 0)
+    let secondLoc = store.stepSearchMatch(delta: 1)
+    #expect(firstLoc != nil)
+    #expect(secondLoc != nil)
+    #expect(firstLoc != secondLoc)
+
+    // Multi-row selection (Click + Shift-click + Cmd-click) & granular copy
+    let visible = store.filteredConsoleLogEntries
+    store.selectLogEntry(visible[0].sequence)
+    store.selectLogEntry(visible[2].sequence, isShiftPressed: true)
+    #expect(store.selectedLogEntryIDs == Set(visible[0...2].map(\.sequence)))
+
+    store.selectLogEntry(visible[1].sequence, isCommandPressed: true)
+    #expect(!store.selectedLogEntryIDs.contains(visible[1].sequence))
+    #expect(store.selectedLogEntryIDs.count == 2)
+
+    let selectedCopy = store.formattedSelectedLogsForClipboard()
+    #expect(selectedCopy.components(separatedBy: "\n").count == 2)
+    #expect(selectedCopy.contains("[api-server]") || selectedCopy.contains("[worker]"))
+
+    let errorsCopy = store.formattedErrorLogsForClipboard()
+    #expect(errorsCopy.contains("api timeout on db"))
+    #expect(!errorsCopy.contains("api boot ok"))
+
+    let last1Copy = store.formattedLastLinesForClipboard(count: 1)
+    #expect(last1Copy.components(separatedBy: "\n").count == 1)
+
+    let rawCopy = store.formattedRawMessagesForClipboard()
+    #expect(rawCopy.components(separatedBy: "\n").count == 4)
+    #expect(!rawCopy.contains("[Error]"))
+
+    // Structured toggle
+    store.toggleExpandedStructuredLogEntry(visible[0].sequence)
+    #expect(store.expandedStructuredLogEntryIDs.contains(visible[0].sequence))
+    store.toggleExpandedStructuredLogEntry(visible[0].sequence)
+    #expect(!store.expandedStructuredLogEntryIDs.contains(visible[0].sequence))
+
+    // AI copy & launch
+    var copiedAI = ""
+    let markdown = store.copyLogsForAI(clipboardWriter: { copiedAI = $0 })
+    #expect(copiedAI == markdown)
+    #expect(markdown.contains("# DevBar Log Context"))
+    #expect(markdown.contains("Selected Rows (2)"))
+
+    let launchResult = store.launchAIAgent(
+        InstalledAIAgentCLI(cli: .claude, executablePath: "/opt/homebrew/bin/claude"),
+        clipboardWriter: { _ in }
+    )
+    if case let .launched(cli, terminalName, filePath) = launchResult {
+        #expect(cli == .claude)
+        #expect(terminalName == "Ghostty")
+        #expect(FileManager.default.fileExists(atPath: filePath))
+        try? FileManager.default.removeItem(atPath: filePath)
+    } else {
+        Issue.record("Expected AI launch to succeed, got \(launchResult)")
+    }
+    #expect(launcher.opened.count == 1)
+    #expect(store.aiExportStatusMessage?.contains("Claude Code") == true)
+}

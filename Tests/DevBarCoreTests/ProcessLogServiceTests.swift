@@ -268,3 +268,189 @@ private actor SnapshotCollector {
 
     await service.stop()
 }
+
+@Test func processLogServiceStreamsMultiTargetInterleavedLogsRetainedEntriesAndCancelsCleanly() async throws {
+    let probe = StubLogPortProbe(openFilesByPID: [:])
+    let unified = MockUnifiedLogStreamer()
+    unified.recentByPID[401] = (
+        [
+            UnifiedLogEntryPayload(timestamp: Date(), severity: .info, message: "api-backfill")
+        ],
+        nil
+    )
+    unified.recentByPID[402] = ([], nil)
+
+    let dockerRunner = MockDockerStreamRunner()
+    dockerRunner.lines = ["db-ready"]
+
+    let service = ProcessLogService(
+        portProbe: probe,
+        unifiedLogStreamer: unified,
+        fileTailer: DiskFileLogTailer(),
+        dockerRunner: dockerRunner,
+        flushInterval: 0.01
+    )
+
+    let collector = SnapshotCollector()
+    await service.setOnUpdate { snap in
+        Task { await collector.update(snap) }
+    }
+
+    var supRing = LogRingBuffer(capacity: SupervisedProcess.defaultLogCapacity)
+    supRing.append("worker-sup-1")
+    let supProc = SupervisedProcess(
+        port: 4002,
+        workspacePath: "/tmp/worker",
+        command: "node worker.js",
+        pid: 402,
+        pgid: 402,
+        state: .running,
+        logBuffer: supRing
+    )
+
+    let targetAPI = ProcessLogTargetDescriptor(
+        target: .hostProcess(pid: 401),
+        targetID: "pid:401",
+        serviceLabel: "api",
+        colorIndex: 0
+    )
+    let targetWorker = ProcessLogTargetDescriptor(
+        target: .hostProcess(pid: 402),
+        targetID: "pid:402",
+        serviceLabel: "worker",
+        colorIndex: 1
+    )
+    let targetDB = ProcessLogTargetDescriptor(
+        target: .container(containerID: "c-pg", projectName: "stack", serviceName: "postgres"),
+        targetID: "container:c-pg",
+        serviceLabel: "postgres",
+        colorIndex: 2
+    )
+    let targetStopped = ProcessLogTargetDescriptor(
+        target: nil,
+        targetID: "saved:stopped",
+        serviceLabel: "migrator",
+        colorIndex: 3
+    )
+
+    let retained = [
+        LogEntry(
+            sequence: 0,
+            timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+            source: .supervised,
+            severity: .default,
+            message: "migrator-retained-1",
+            targetID: "saved:stopped",
+            serviceLabel: "migrator",
+            serviceColorIndex: 3
+        )
+    ]
+
+    await service.selectTargets(
+        [targetAPI, targetWorker, targetDB, targetStopped],
+        supervisedProcesses: [supProc],
+        retainedEntries: retained
+    )
+
+    for _ in 0..<40 {
+        if unified.hasContinuation(forPID: 401) && unified.hasContinuation(forPID: 402) { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
+
+    unified.emit(
+        .entry(UnifiedLogEntryPayload(timestamp: Date(), severity: .error, message: "api-live-err")),
+        forPID: 401
+    )
+
+    var updatedRing = supRing
+    updatedRing.append("worker-sup-2")
+    var updatedSup = supProc
+    updatedSup.logBuffer = updatedRing
+    await service.notifySupervisedProcesses([updatedSup])
+
+    for _ in 0..<50 {
+        let snap = await collector.latest
+        let msgs = snap.entries.map(\.message)
+        if msgs.contains("api-backfill")
+            && msgs.contains("api-live-err")
+            && msgs.contains("worker-sup-1")
+            && msgs.contains("worker-sup-2")
+            && msgs.contains("db-ready")
+            && msgs.contains("migrator-retained-1") {
+            break
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+    }
+
+    let snap = await collector.latest
+    #expect(snap.target == nil)
+    #expect(snap.targets.count == 4)
+    #expect(snap.isStreaming)
+    #expect(snap.entries.first { $0.message == "api-live-err" }?.targetID == "pid:401")
+    #expect(snap.entries.first { $0.message == "api-live-err" }?.serviceLabel == "api")
+    #expect(snap.entries.first { $0.message == "api-live-err" }?.serviceColorIndex == 0)
+    #expect(snap.entries.first { $0.message == "worker-sup-2" }?.targetID == "pid:402")
+    #expect(snap.entries.first { $0.message == "worker-sup-2" }?.serviceColorIndex == 1)
+    #expect(snap.entries.first { $0.message == "db-ready" }?.targetID == "container:c-pg")
+    #expect(snap.entries.first { $0.message == "db-ready" }?.serviceColorIndex == 2)
+    #expect(snap.entries.first { $0.message == "migrator-retained-1" }?.targetID == "saved:stopped")
+    #expect(snap.entries.first { $0.message == "migrator-retained-1" }?.serviceColorIndex == 3)
+
+    // Switch targets -> previous streams cancel cleanly and stale events are ignored
+    await service.selectTargets([])
+    unified.emit(
+        .entry(UnifiedLogEntryPayload(timestamp: Date(), severity: .fault, message: "stale-after-clear")),
+        forPID: 401
+    )
+    try await Task.sleep(nanoseconds: 30_000_000)
+
+    let clearedSnap = await collector.latest
+    #expect(clearedSnap.entries.isEmpty)
+    #expect(!clearedSnap.isStreaming)
+    #expect(unified.cancelledPIDs.contains(401))
+    #expect(unified.cancelledPIDs.contains(402))
+
+    await service.stop()
+}
+
+@Test func processLogServiceEnforces10000CapInMultiTargetMode() async throws {
+    let probe = StubLogPortProbe(openFilesByPID: [:])
+    let unified = MockUnifiedLogStreamer()
+    let batchA = (1...6_000).map { idx in
+        UnifiedLogEntryPayload(timestamp: Date(), severity: .info, message: "a-\(idx)")
+    }
+    let batchB = (1...6_000).map { idx in
+        UnifiedLogEntryPayload(timestamp: Date(), severity: .info, message: "b-\(idx)")
+    }
+    unified.recentByPID[501] = (batchA, nil)
+    unified.recentByPID[502] = (batchB, nil)
+
+    let service = ProcessLogService(
+        portProbe: probe,
+        unifiedLogStreamer: unified,
+        fileTailer: DiskFileLogTailer(),
+        dockerRunner: MockDockerStreamRunner(),
+        flushInterval: 0.01
+    )
+
+    let collector = SnapshotCollector()
+    await service.setOnUpdate { snap in
+        Task { await collector.update(snap) }
+    }
+
+    await service.selectTargets([
+        ProcessLogTargetDescriptor(target: .hostProcess(pid: 501), serviceLabel: "svc-a", colorIndex: 0),
+        ProcessLogTargetDescriptor(target: .hostProcess(pid: 502), serviceLabel: "svc-b", colorIndex: 1)
+    ])
+
+    for _ in 0..<50 {
+        if await collector.latest.entries.count == 10_000 { break }
+        try await Task.sleep(nanoseconds: 25_000_000)
+    }
+
+    let snap = await collector.latest
+    #expect(ProcessLogService.multiTargetMaxEntries == 10_000)
+    #expect(snap.entries.count == 10_000)
+
+    await service.stop()
+}

@@ -1,0 +1,193 @@
+import Foundation
+import Testing
+@testable import DevBarCore
+
+private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendable {
+    private let lock = NSLock()
+    var installedTools: [ExternalToolApp] = []
+    var openedWorkspaces: [(directoryPath: String, bundleID: String, command: String?)] = []
+
+    func discoverInstalledTools() -> [ExternalToolApp] {
+        lock.withLock { installedTools }
+    }
+
+    func openWorkspace(directoryPath: String, with tool: ExternalToolApp, command: String?) throws {
+        lock.withLock {
+            openedWorkspaces.append((directoryPath, tool.bundleIdentifier, command))
+        }
+    }
+
+    func revealInFinder(directoryPath: String) throws {}
+}
+
+@Test func aiLogExportServiceFormatsMarkdownBundleWithSelectionOr500Cap() {
+    let services = [
+        AILogServiceMetadata(
+            name: "api",
+            targetIdentifier: "PID 1234",
+            command: "pnpm dev",
+            workingDirectory: "/Users/dev/app/api",
+            ports: [3000]
+        ),
+        AILogServiceMetadata(
+            name: "postgres",
+            targetIdentifier: "Container c-pg",
+            command: nil,
+            workingDirectory: "/Users/dev/app",
+            ports: [5432]
+        )
+    ]
+
+    let entries = (1...600).map { idx in
+        LogEntry(
+            sequence: UInt64(idx),
+            timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(idx)),
+            source: .supervised,
+            severity: idx == 599 ? .error : .info,
+            message: "line-\(idx)",
+            targetID: "pid:1234",
+            serviceLabel: "api",
+            serviceColorIndex: 0
+        )
+    }
+
+    // 1. Unselected -> capped to last 500 with truncation notice
+    let cappedContext = AILogExportContext(
+        services: services,
+        filters: AILogFilterSummary(
+            searchQuery: "err",
+            searchMode: .find,
+            sourceFilter: .all,
+            minimumSeverity: .info,
+            mutedServiceLabels: ["postgres"]
+        ),
+        visibleEntries: entries,
+        selectedEntryIDs: []
+    )
+
+    let cappedMarkdown = AILogExportService.formatMarkdownBundle(cappedContext)
+    #expect(cappedMarkdown.contains("### api"))
+    #expect(cappedMarkdown.contains("PID 1234"))
+    #expect(cappedMarkdown.contains("`pnpm dev`"))
+    #expect(cappedMarkdown.contains("`/Users/dev/app/api`"))
+    #expect(cappedMarkdown.contains(":3000"))
+    #expect(cappedMarkdown.contains("Muted Services: postgres"))
+    #expect(cappedMarkdown.contains("500 of 600"))
+    #expect(cappedMarkdown.contains("line-101"))
+    #expect(!cappedMarkdown.contains("line-100\n"))
+    #expect(cappedMarkdown.contains("line-600"))
+
+    // 2. Selected rows -> only selected rows exported without truncation notice
+    let selectedContext = AILogExportContext(
+        services: [services[0]],
+        visibleEntries: entries,
+        selectedEntryIDs: [5, 599]
+    )
+    let selectedMarkdown = AILogExportService.formatMarkdownBundle(selectedContext)
+    #expect(selectedMarkdown.contains("Selected Rows (2)"))
+    #expect(selectedMarkdown.contains("line-5"))
+    #expect(selectedMarkdown.contains("line-599"))
+    #expect(!selectedMarkdown.contains("line-600"))
+    #expect(!selectedMarkdown.contains("truncated"))
+}
+
+@Test func aiLogExportServiceWrites0600TempFileAndDiscoversCLIs() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-ai-export-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let fileURL = try AILogExportService.writeTempMarkdownFile("# Log Bundle", in: tempDir)
+    let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+    let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+    #expect(perms == 0o600)
+
+    let executablePaths: Set<String> = [
+        "/opt/homebrew/bin/claude",
+        "/Users/tester/.local/bin/codex",
+        "/usr/local/bin/opencode"
+    ]
+    let discovered = AILogExportService.discoverInstalledCLIs(
+        pathEnvironment: "/usr/bin:/bin",
+        homeDirectory: "/Users/tester",
+        isExecutable: { executablePaths.contains($0) }
+    )
+    #expect(discovered.map(\.cli) == [.claude, .codex, .opencode])
+    #expect(discovered.first?.executablePath == "/opt/homebrew/bin/claude")
+}
+
+@Test func aiLogExportServiceLaunchesSupportedTerminalAndFallsBackForUnsupportedTerminal() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-ai-launch-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let launcher = SpyAIToolLauncher()
+    launcher.installedTools = [
+        ExternalToolApp(
+            name: "Ghostty",
+            bundleIdentifier: "com.mitchellh.ghostty",
+            appBundlePath: "/Applications/Ghostty.app",
+            kind: .terminal
+        ),
+        ExternalToolApp(
+            name: "Warp",
+            bundleIdentifier: "dev.warp.Warp-Stable",
+            appBundlePath: "/Applications/Warp.app",
+            kind: .terminal
+        )
+    ]
+
+    let agent = InstalledAIAgentCLI(cli: .claude, executablePath: "/opt/homebrew/bin/claude")
+    let context = AILogExportContext(
+        services: [
+            AILogServiceMetadata(
+                name: "web",
+                targetIdentifier: "PID 777",
+                workingDirectory: "/Users/dev/web"
+            )
+        ],
+        visibleEntries: [
+            LogEntry(sequence: 1, source: .supervised, severity: .error, message: "boom")
+        ]
+    )
+
+    var clipboardText: String?
+    let launchResult = AILogExportService.launch(
+        agent: agent,
+        context: context,
+        preferredTerminalBundleID: "com.mitchellh.ghostty",
+        toolLauncher: launcher,
+        tempDirectory: tempDir,
+        clipboardWriter: { clipboardText = $0 }
+    )
+
+    guard case let .launched(cli, terminalName, filePath) = launchResult else {
+        Issue.record("Expected launch to succeed, got \(launchResult)")
+        return
+    }
+    #expect(cli == .claude)
+    #expect(terminalName == "Ghostty")
+    #expect(FileManager.default.fileExists(atPath: filePath))
+    #expect(launcher.openedWorkspaces.count == 1)
+    #expect(launcher.openedWorkspaces.first?.directoryPath == "/Users/dev/web")
+    #expect(launcher.openedWorkspaces.first?.command?.contains("/opt/homebrew/bin/claude") == true)
+    #expect(launcher.openedWorkspaces.first?.command?.contains(filePath) == true)
+    #expect(clipboardText == nil)
+
+    // Unsupported terminal -> copies Markdown bundle to clipboard and returns fallback notice
+    let fallbackResult = AILogExportService.launch(
+        agent: agent,
+        context: context,
+        preferredTerminalBundleID: "dev.warp.Warp-Stable",
+        toolLauncher: launcher,
+        tempDirectory: tempDir,
+        clipboardWriter: { clipboardText = $0 }
+    )
+    guard case let .copiedFallback(reason, _) = fallbackResult else {
+        Issue.record("Expected fallback for Warp, got \(fallbackResult)")
+        return
+    }
+    #expect(reason.contains("Warp"))
+    #expect(clipboardText?.contains("# DevBar Log Context") == true)
+}

@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import Observation
@@ -212,17 +213,15 @@ public final class RuntimeStore {
 
     public var selectedConsoleTarget: ConsoleTarget? {
         didSet {
-            if selectedConsoleTarget != oldValue {
-                handleConsoleTargetChanged(selectedConsoleTarget)
-            }
             guard !isSyncingConsoleSelection else { return }
             isSyncingConsoleSelection = true
-            defer { isSyncingConsoleSelection = false }
             if let target = selectedConsoleTarget {
                 selectedConsoleItems = [target.sidebarItem]
             } else {
                 selectedConsoleItems = []
             }
+            isSyncingConsoleSelection = false
+            syncLogTargetsIfNeeded(resetUIState: selectedConsoleTarget != oldValue)
         }
     }
     public var consoleTab: RuntimeTab = .dev
@@ -233,15 +232,37 @@ public final class RuntimeStore {
     public var consoleDropTargetedProcessID: UUID? = nil
 
     public private(set) var logSession: ProcessLogSessionSnapshot = ProcessLogSessionSnapshot()
-    public var logSearchQuery: String = ""
+    public var logSearchQuery: String = "" {
+        didSet {
+            if logSearchQuery != oldValue {
+                activeSearchMatchIndex = 0
+            }
+        }
+    }
+    public var logSearchMode: LogSearchMode = .filter {
+        didSet {
+            if logSearchMode != oldValue {
+                activeSearchMatchIndex = 0
+            }
+        }
+    }
     public var logSourceFilter: LogSourceFilter = .all
     public var minimumLogSeverity: LogSeverity = .debug
     public var isLogTailPaused: Bool = false
+    public var mutedLogTargetIDs: Set<String> = []
+    public var selectedLogEntryIDs: Set<UInt64> = []
+    public var lastSelectedLogEntryID: UInt64? = nil
+    public var expandedStructuredLogEntryIDs: Set<UInt64> = []
+    public var activeSearchMatchIndex: Int = 0
+    public var searchScrollTargetSequence: UInt64? = nil
+    public var searchScrollRequestToken: Int = 0
+    public var aiExportStatusMessage: String? = nil
 
     public var onOpenConsoleWindow: (@MainActor () -> Void)?
 
     public private(set) var preferences: AppPreferences
     public private(set) var installedTools: [ExternalToolApp] = []
+    public private(set) var installedAICLIs: [InstalledAIAgentCLI] = []
 
     public let featureFlags: DevBarFeatureFlags
     public let preferencesStore: any PreferencesPersisting
@@ -254,6 +275,7 @@ public final class RuntimeStore {
     public let loginItemManager: any LoginItemManaging
     private let currentUIDProvider: @Sendable () -> UInt32
     private let dateProvider: @Sendable () -> Date
+    private let aiCLIDiscoverer: @Sendable () -> [InstalledAIAgentCLI]
 
     private var pollLoopTask: Task<Void, Never>?
     private var logTargetTask: Task<Void, Never>?
@@ -261,6 +283,9 @@ public final class RuntimeStore {
     private var supervisorCallbackConfigured = false
     private var lastPersistedHistoryDates: [String: Date] = [:]
     private var hasPendingHistoryPersistence = false
+    @ObservationIgnored private var lastDispatchedLogTargets: [ProcessLogTargetDescriptor] = []
+    @ObservationIgnored private var lastDispatchedRetainedCount: Int = 0
+    @ObservationIgnored private let structuredLogCache = RuntimeStoreStructuredLogCache()
 
     public init(
         featureFlags: DevBarFeatureFlags = .default,
@@ -275,7 +300,8 @@ public final class RuntimeStore {
         currentUIDProvider: @escaping @Sendable () -> UInt32 = { getuid() },
         openPollInterval: TimeInterval = RuntimeStore.defaultOpenPollInterval,
         closedPollInterval: TimeInterval = RuntimeStore.defaultClosedPollInterval,
-        dateProvider: @escaping @Sendable () -> Date = { Date() }
+        dateProvider: @escaping @Sendable () -> Date = { Date() },
+        aiCLIDiscoverer: @escaping @Sendable () -> [InstalledAIAgentCLI] = { AILogExportService.discoverInstalledCLIs() }
     ) {
         self.featureFlags = featureFlags
         self.preferencesStore = preferencesStore
@@ -296,6 +322,7 @@ public final class RuntimeStore {
         self.loginItemManager = loginItemManager
         self.currentUIDProvider = currentUIDProvider
         self.dateProvider = dateProvider
+        self.aiCLIDiscoverer = aiCLIDiscoverer
         self.openPollInterval = max(0.05, openPollInterval)
         self.closedPollInterval = max(0.10, closedPollInterval)
         self.currentPollInterval = max(0.10, closedPollInterval)
@@ -305,6 +332,7 @@ public final class RuntimeStore {
             uniqueKeysWithValues: loadedPreferences.portHistory.map { ($0.id, $0.lastSeenAt) }
         )
         self.installedTools = toolLauncher.discoverInstalledTools()
+        self.installedAICLIs = aiCLIDiscoverer()
     }
 
     // MARK: - Lifecycle & Adaptive Polling
@@ -381,12 +409,15 @@ public final class RuntimeStore {
         updatePollingAfterUIVisibilityChange(wasActive: wasActive, becameOpenNow: isOpen && !wasConsoleOpen)
 
         if isOpen && !wasConsoleOpen {
-            if let target = selectedConsoleTarget, logSession.target != target || !logSession.isStreaming {
-                handleConsoleTargetChanged(target)
+            let currentTargets = selectedLogTargets
+            if !currentTargets.isEmpty && (logSession.targets != currentTargets || !logSession.isStreaming) {
+                syncLogTargetsIfNeeded(force: true, resetUIState: false)
             }
         } else if !isOpen && wasConsoleOpen {
             logTargetTask?.cancel()
             logTargetTask = nil
+            lastDispatchedLogTargets = []
+            lastDispatchedRetainedCount = 0
             Task { [processLogService] in
                 await processLogService.stop()
             }
@@ -486,7 +517,7 @@ public final class RuntimeStore {
         self.hostPorts = resolvedPorts
         recordPortHistory(for: allCombinedPorts, at: dateProvider())
         pruneStaleConsoleSelection(includeAllProcesses: includeAllProcesses)
-        syncSingleSelectedSavedProcessTargetIfNeeded()
+        syncSavedProcessTargetsIfNeeded()
         self.refreshCount += 1
     }
 
@@ -541,6 +572,11 @@ public final class RuntimeStore {
 
     public func refreshInstalledTools() {
         installedTools = toolLauncher.discoverInstalledTools()
+        installedAICLIs = aiCLIDiscoverer()
+    }
+
+    public func refreshInstalledAICLIs() {
+        installedAICLIs = aiCLIDiscoverer()
     }
 
     public func openInFinder(folderPath: String) {
@@ -2897,17 +2933,110 @@ public final class RuntimeStore {
     public var filteredConsoleLogEntries: [LogEntry] {
         let trimmed = logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return logSession.entries.filter { entry in
+            if let targetID = entry.targetID, mutedLogTargetIDs.contains(targetID) {
+                return false
+            }
             guard entry.severity >= minimumLogSeverity else { return false }
             if case let .specific(expectedSource) = logSourceFilter, entry.source != expectedSource {
                 return false
             }
-            guard !trimmed.isEmpty else { return true }
+            guard logSearchMode == .filter, !trimmed.isEmpty else { return true }
             if entry.message.lowercased().contains(trimmed) { return true }
             if let sub = entry.subsystem, sub.lowercased().contains(trimmed) { return true }
             if let cat = entry.category, cat.lowercased().contains(trimmed) { return true }
             if entry.source.displayName.lowercased().contains(trimmed) { return true }
+            if let svc = entry.serviceLabel, svc.lowercased().contains(trimmed) { return true }
             return false
         }
+    }
+
+    public var selectedLogTargets: [ProcessLogTargetDescriptor] {
+        resolveSelectedLogTargetsAndRetainedEntries().targets
+    }
+
+    public func toggleMutedLogTarget(_ targetID: String) {
+        if mutedLogTargetIDs.contains(targetID) {
+            mutedLogTargetIDs.remove(targetID)
+        } else {
+            mutedLogTargetIDs.insert(targetID)
+        }
+        activeSearchMatchIndex = 0
+    }
+
+    public func isLogTargetMuted(_ targetID: String) -> Bool {
+        mutedLogTargetIDs.contains(targetID)
+    }
+
+    public func toggleExpandedStructuredLogEntry(_ sequence: UInt64) {
+        if expandedStructuredLogEntryIDs.contains(sequence) {
+            expandedStructuredLogEntryIDs.remove(sequence)
+        } else {
+            expandedStructuredLogEntryIDs.insert(sequence)
+        }
+    }
+
+    public func selectLogEntry(
+        _ sequence: UInt64,
+        isCommandPressed: Bool = false,
+        isShiftPressed: Bool = false
+    ) {
+        if isShiftPressed, let anchor = lastSelectedLogEntryID {
+            let visible = filteredConsoleLogEntries
+            if let anchorIdx = visible.firstIndex(where: { $0.sequence == anchor }),
+               let clickedIdx = visible.firstIndex(where: { $0.sequence == sequence }) {
+                let lower = min(anchorIdx, clickedIdx)
+                let upper = max(anchorIdx, clickedIdx)
+                let rangeIDs = Set(visible[lower...upper].map(\.sequence))
+                if isCommandPressed {
+                    selectedLogEntryIDs.formUnion(rangeIDs)
+                } else {
+                    selectedLogEntryIDs = rangeIDs
+                }
+                return
+            }
+        }
+
+        if isCommandPressed {
+            if selectedLogEntryIDs.contains(sequence) {
+                selectedLogEntryIDs.remove(sequence)
+            } else {
+                selectedLogEntryIDs.insert(sequence)
+            }
+            lastSelectedLogEntryID = sequence
+        } else {
+            selectedLogEntryIDs = [sequence]
+            lastSelectedLogEntryID = sequence
+        }
+    }
+
+    public func clearLogEntrySelection() {
+        selectedLogEntryIDs.removeAll()
+        lastSelectedLogEntryID = nil
+    }
+
+    public func parsedStructuredContent(for entry: LogEntry) -> ParsedStructuredLogContent? {
+        structuredLogCache.parse(entry)
+    }
+
+    public func stepSearchMatch(
+        delta: Int,
+        expandedStructuredPayloads: [UInt64: String] = [:]
+    ) -> LogSearchMatchLocation? {
+        let index = LogSearchHighlighter.buildMatchIndex(
+            entries: filteredConsoleLogEntries,
+            query: logSearchQuery,
+            expandedStructuredPayloads: expandedStructuredPayloads
+        )
+        guard index.totalCount > 0 else {
+            activeSearchMatchIndex = 0
+            searchScrollTargetSequence = nil
+            return nil
+        }
+        activeSearchMatchIndex = index.wrappedIndex(from: activeSearchMatchIndex, delta: delta)
+        let loc = index.activeLocation(at: activeSearchMatchIndex)
+        searchScrollTargetSequence = loc?.entrySequence
+        searchScrollRequestToken &+= 1
+        return loc
     }
 
     public var selectedSavedProcessState: (project: SavedProject, state: SavedProjectProcessRuntimeState)? {
@@ -2996,23 +3125,113 @@ public final class RuntimeStore {
         } else {
             resolved = nil
         }
+        let targetChanged = resolved != selectedConsoleTarget
         isSyncingConsoleSelection = true
-        defer { isSyncingConsoleSelection = false }
         selectedConsoleTarget = resolved
+        isSyncingConsoleSelection = false
+        syncLogTargetsIfNeeded(resetUIState: targetChanged || selectedConsoleItems.count != 1)
     }
 
-    private func syncSingleSelectedSavedProcessTargetIfNeeded() {
-        guard selectedConsoleItems.count == 1,
-              let single = selectedConsoleItems.first,
-              case .savedProcess = single else {
-            return
+    private func syncSavedProcessTargetsIfNeeded() {
+        guard !selectedConsoleItems.isEmpty else { return }
+        if selectedConsoleItems.count == 1,
+           let single = selectedConsoleItems.first,
+           case .savedProcess = single {
+            let resolved = resolveConsoleTarget(for: single)
+            if resolved != selectedConsoleTarget {
+                isSyncingConsoleSelection = true
+                selectedConsoleTarget = resolved
+                isSyncingConsoleSelection = false
+            }
         }
-        let resolved = resolveConsoleTarget(for: single)
-        if resolved != selectedConsoleTarget {
-            isSyncingConsoleSelection = true
-            defer { isSyncingConsoleSelection = false }
-            selectedConsoleTarget = resolved
+        syncLogTargetsIfNeeded(resetUIState: false)
+    }
+
+    private func resolveSelectedLogTargetsAndRetainedEntries() -> (
+        targets: [ProcessLogTargetDescriptor],
+        retainedEntries: [LogEntry]
+    ) {
+        let sortedItems = selectedConsoleItems.sorted { $0.id < $1.id }
+        var targets: [ProcessLogTargetDescriptor] = []
+        var retainedEntries: [LogEntry] = []
+        var seenTargetIDs = Set<String>()
+
+        for item in sortedItems {
+            let colorIndex = targets.count
+            switch item {
+            case let .hostProcess(pid):
+                let target = ConsoleTarget.hostProcess(pid: pid)
+                guard seenTargetIDs.insert(target.id).inserted else { continue }
+                let label = resolveHostProcess(pid: pid)?.name ?? "PID \(pid)"
+                targets.append(
+                    ProcessLogTargetDescriptor(
+                        target: target,
+                        targetID: target.id,
+                        serviceLabel: label,
+                        colorIndex: colorIndex
+                    )
+                )
+
+            case let .container(containerID, projectName, serviceName):
+                let target = ConsoleTarget.container(
+                    containerID: containerID,
+                    projectName: projectName,
+                    serviceName: serviceName
+                )
+                guard seenTargetIDs.insert(target.id).inserted else { continue }
+                targets.append(
+                    ProcessLogTargetDescriptor(
+                        target: target,
+                        targetID: target.id,
+                        serviceLabel: serviceName,
+                        colorIndex: colorIndex
+                    )
+                )
+
+            case let .savedProcess(projectID, processID):
+                guard let project = preferences.savedProjects.first(where: { $0.id == projectID }),
+                      let proc = project.processes.first(where: { $0.id == processID }) else {
+                    continue
+                }
+                if let resolvedTarget = resolveConsoleTarget(for: item) {
+                    guard seenTargetIDs.insert(resolvedTarget.id).inserted else { continue }
+                    targets.append(
+                        ProcessLogTargetDescriptor(
+                            target: resolvedTarget,
+                            targetID: resolvedTarget.id,
+                            serviceLabel: proc.name,
+                            colorIndex: colorIndex
+                        )
+                    )
+                } else if let sup = matchingSupervisedProcess(for: proc), !sup.logLines.isEmpty {
+                    guard seenTargetIDs.insert(item.id).inserted else { continue }
+                    targets.append(
+                        ProcessLogTargetDescriptor(
+                            target: nil,
+                            targetID: item.id,
+                            serviceLabel: proc.name,
+                            colorIndex: colorIndex
+                        )
+                    )
+                    for line in sup.logLines {
+                        retainedEntries.append(
+                            LogEntry(
+                                sequence: 0,
+                                timestamp: sup.startedAt,
+                                source: .supervised,
+                                severity: .default,
+                                message: line,
+                                targetID: item.id,
+                                serviceLabel: proc.name,
+                                serviceColorIndex: colorIndex
+                            )
+                        )
+                    }
+                }
+            }
         }
+
+        return (targets, retainedEntries)
     }
 
     private func pruneStaleConsoleSelection(includeAllProcesses: Bool) {
@@ -3246,13 +3465,175 @@ public final class RuntimeStore {
         await refreshNow()
     }
 
+    public func formattedSingleLogLine(_ entry: LogEntry) -> String {
+        formatLogEntriesForClipboard([entry], includeMetadata: true)
+    }
+
+    public func formattedSelectedLogsForClipboard() -> String {
+        let selected = filteredConsoleLogEntries.filter { selectedLogEntryIDs.contains($0.sequence) }
+        return formatLogEntriesForClipboard(selected, includeMetadata: true)
+    }
+
     public func formattedVisibleLogsForClipboard() -> String {
+        formatLogEntriesForClipboard(filteredConsoleLogEntries, includeMetadata: true)
+    }
+
+    public func formattedLastLinesForClipboard(count: Int = 100) -> String {
+        let slice = Array(filteredConsoleLogEntries.suffix(max(0, count)))
+        return formatLogEntriesForClipboard(slice, includeMetadata: true)
+    }
+
+    public func formattedErrorLogsForClipboard() -> String {
+        let errors = filteredConsoleLogEntries.filter { $0.severity >= .error }
+        return formatLogEntriesForClipboard(errors, includeMetadata: true)
+    }
+
+    public func formattedRawMessagesForClipboard(useSelectionIfPresent: Bool = false) -> String {
+        let targetEntries: [LogEntry]
+        if useSelectionIfPresent && !selectedLogEntryIDs.isEmpty {
+            targetEntries = filteredConsoleLogEntries.filter { selectedLogEntryIDs.contains($0.sequence) }
+        } else {
+            targetEntries = filteredConsoleLogEntries
+        }
+        return formatLogEntriesForClipboard(targetEntries, includeMetadata: false)
+    }
+
+    private func formatLogEntriesForClipboard(_ entries: [LogEntry], includeMetadata: Bool) -> String {
+        guard includeMetadata else {
+            return entries.map(\.message).joined(separator: "\n")
+        }
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "HH:mm:ss.SSS"
-        return filteredConsoleLogEntries.map { entry in
+        let includeServiceBadge = selectedLogTargets.count > 1
+        return entries.map { entry in
             let ts = formatter.string(from: entry.timestamp)
-            return "[\(ts)] [\(entry.source.shortBadgeLabel)] [\(entry.severity.displayName)] \(entry.message)"
+            let svc = (includeServiceBadge ? entry.serviceLabel.map { " [\($0)]" } : nil) ?? ""
+            return "[\(ts)]\(svc) [\(entry.source.shortBadgeLabel)] [\(entry.severity.displayName)] \(entry.message)"
         }.joined(separator: "\n")
+    }
+
+    public func buildAILogExportContext(entrySequenceOverride: UInt64? = nil) -> AILogExportContext {
+        let targets = selectedLogTargets
+        let services: [AILogServiceMetadata] = targets.map { descriptor in
+            if let target = descriptor.target {
+                switch target {
+                case let .hostProcess(pid):
+                    let proc = resolveHostProcess(pid: pid)
+                    let matchingPort = hostPorts.first(where: { $0.pid == pid || $0.rootPID == pid })
+                    let cmd = matchingPort?.rootCommand ?? proc?.commandLine ?? proc?.executablePath
+                    let cwd = matchingPort?.rootWorkingDirectory ?? matchingPort?.workingDirectory ?? proc?.workingDirectory
+                    return AILogServiceMetadata(
+                        name: descriptor.serviceLabel,
+                        targetIdentifier: "PID \(pid)",
+                        command: cmd,
+                        workingDirectory: cwd,
+                        ports: proc?.listeningPorts ?? []
+                    )
+                case let .container(containerID, projectName, serviceName):
+                    let container = allConsoleContainers.first { $0.containerID == containerID }
+                    let stack = activeComposeStacks.first { $0.projectName == projectName }
+                    return AILogServiceMetadata(
+                        name: "\(projectName)/\(serviceName)",
+                        targetIdentifier: "Container \(containerID)",
+                        command: nil,
+                        workingDirectory: container?.workingDirectory ?? stack?.workingDirectory,
+                        ports: container?.publishedPorts ?? []
+                    )
+                }
+            } else {
+                // Stopped saved process with retained logs
+                var savedCmd: String?
+                var savedCwd: String?
+                var savedPorts: [UInt16] = []
+                for project in preferences.savedProjects {
+                    if let proc = project.processes.first(where: {
+                        ConsoleSidebarItem.savedProcess(projectID: project.id, processID: $0.id).id == descriptor.targetID
+                    }) {
+                        savedCmd = proc.command
+                        savedCwd = proc.workingDirectory
+                        if let port = proc.port {
+                            savedPorts = [port]
+                        }
+                        break
+                    }
+                }
+                return AILogServiceMetadata(
+                    name: descriptor.serviceLabel,
+                    targetIdentifier: "Saved (Retained Logs)",
+                    command: savedCmd,
+                    workingDirectory: savedCwd,
+                    ports: savedPorts
+                )
+            }
+        }
+
+        let mutedLabels = targets
+            .filter { mutedLogTargetIDs.contains($0.targetID) }
+            .map(\.serviceLabel)
+
+        let filterSummary = AILogFilterSummary(
+            searchQuery: logSearchQuery,
+            searchMode: logSearchMode,
+            sourceFilter: logSourceFilter,
+            minimumSeverity: minimumLogSeverity,
+            mutedServiceLabels: mutedLabels
+        )
+
+        return AILogExportContext(
+            services: services,
+            filters: filterSummary,
+            visibleEntries: filteredConsoleLogEntries,
+            selectedEntryIDs: entrySequenceOverride.map { [$0] } ?? selectedLogEntryIDs,
+            exportedAt: dateProvider()
+        )
+    }
+
+    @discardableResult
+    public func copyLogsForAI(
+        entrySequenceOverride: UInt64? = nil,
+        clipboardWriter: ((String) -> Void)? = nil
+    ) -> String {
+        let context = buildAILogExportContext(entrySequenceOverride: entrySequenceOverride)
+        let markdown = AILogExportService.formatMarkdownBundle(context)
+        if let clipboardWriter {
+            clipboardWriter(markdown)
+        } else {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(markdown, forType: .string)
+        }
+        aiExportStatusMessage = "Copied AI log context bundle to clipboard."
+        return markdown
+    }
+
+    @discardableResult
+    public func launchAIAgent(
+        _ agent: InstalledAIAgentCLI,
+        entrySequenceOverride: UInt64? = nil,
+        clipboardWriter: ((String) -> Void)? = nil
+    ) -> AILogLaunchResult {
+        let context = buildAILogExportContext(entrySequenceOverride: entrySequenceOverride)
+        let writer = clipboardWriter ?? { text in
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+        }
+        let result = AILogExportService.launch(
+            agent: agent,
+            context: context,
+            preferredTerminalBundleID: preferences.preferredTerminalBundleID,
+            toolLauncher: toolLauncher,
+            installedTools: installedTools,
+            clipboardWriter: writer
+        )
+        switch result {
+        case let .launched(cli, terminalName, _):
+            aiExportStatusMessage = "Launched \(cli.displayName) in \(terminalName)."
+        case let .copiedFallback(reason, _):
+            aiExportStatusMessage = reason
+        }
+        return result
     }
 
     private func resolveContainerTarget(for port: ListeningPort) -> ConsoleTarget? {
@@ -3285,16 +3666,41 @@ public final class RuntimeStore {
         return nil
     }
 
-    private func handleConsoleTargetChanged(_ target: ConsoleTarget?) {
-        logSourceFilter = .all
-        isLogTailPaused = false
+    private func syncLogTargetsIfNeeded(force: Bool = false, resetUIState: Bool = true) {
+        let resolved = resolveSelectedLogTargetsAndRetainedEntries()
+        let activeIDSet = Set(resolved.targets.map(\.targetID))
+        mutedLogTargetIDs.formIntersection(activeIDSet)
+
+        if !force && resolved.targets == lastDispatchedLogTargets && resolved.retainedEntries.count == lastDispatchedRetainedCount {
+            return
+        }
+
+        lastDispatchedLogTargets = resolved.targets
+        lastDispatchedRetainedCount = resolved.retainedEntries.count
+
+        if resetUIState {
+            logSourceFilter = .all
+            isLogTailPaused = false
+            selectedLogEntryIDs.removeAll()
+            lastSelectedLogEntryID = nil
+            expandedStructuredLogEntryIDs.removeAll()
+            activeSearchMatchIndex = 0
+            aiExportStatusMessage = nil
+        }
+
         logTargetTask?.cancel()
         let procsSnapshot = self.supervisedProcesses
+        let targetsSnapshot = resolved.targets
+        let retainedSnapshot = resolved.retainedEntries
         logTargetTask = Task { [weak self] in
             guard let self else { return }
             await self.ensureLogServiceCallbackConfigured()
             guard !Task.isCancelled else { return }
-            await self.processLogService.selectTarget(target, supervisedProcesses: procsSnapshot)
+            await self.processLogService.selectTargets(
+                targetsSnapshot,
+                supervisedProcesses: procsSnapshot,
+                retainedEntries: retainedSnapshot
+            )
         }
     }
 
@@ -3304,7 +3710,9 @@ public final class RuntimeStore {
         await processLogService.setOnUpdate { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.selectedConsoleTarget == snapshot.target || snapshot.target == nil {
+                let currentIDs = self.selectedLogTargets.map(\.targetID)
+                let snapshotIDs = snapshot.targets.map(\.targetID)
+                if currentIDs == snapshotIDs || (currentIDs.isEmpty && snapshotIDs.isEmpty) {
                     self.logSession = snapshot
                 }
             }
@@ -3340,5 +3748,22 @@ public final class RuntimeStore {
                 await self.refreshNow()
             }
         }
+    }
+}
+
+private final class RuntimeStoreStructuredLogCache: @unchecked Sendable {
+    private var entries: [UInt64: ParsedStructuredLogContent?] = [:]
+    private let maxCapacity = 12_000
+
+    func parse(_ entry: LogEntry) -> ParsedStructuredLogContent? {
+        if let cached = entries[entry.sequence] {
+            return cached
+        }
+        if entries.count >= maxCapacity {
+            entries.removeAll(keepingCapacity: true)
+        }
+        let parsed = LogStructuredContentParser.parse(entry.message)
+        entries[entry.sequence] = parsed
+        return parsed
     }
 }

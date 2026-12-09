@@ -2,6 +2,7 @@ import Foundation
 
 public struct ProcessLogSessionSnapshot: Equatable, Sendable {
     public var target: ConsoleTarget?
+    public var targets: [ProcessLogTargetDescriptor]
     public var entries: [LogEntry]
     public var activeSources: [LogSourceKind]
     public var statusMessages: [String]
@@ -11,6 +12,7 @@ public struct ProcessLogSessionSnapshot: Equatable, Sendable {
 
     public init(
         target: ConsoleTarget? = nil,
+        targets: [ProcessLogTargetDescriptor] = [],
         entries: [LogEntry] = [],
         activeSources: [LogSourceKind] = [],
         statusMessages: [String] = [],
@@ -19,6 +21,7 @@ public struct ProcessLogSessionSnapshot: Equatable, Sendable {
         isStreaming: Bool = false
     ) {
         self.target = target
+        self.targets = targets
         self.entries = entries
         self.activeSources = activeSources
         self.statusMessages = statusMessages
@@ -30,6 +33,7 @@ public struct ProcessLogSessionSnapshot: Equatable, Sendable {
 
 public actor ProcessLogService {
     public static let defaultMaxEntries = 5_000
+    public static let multiTargetMaxEntries = 10_000
     public static let defaultFlushInterval: TimeInterval = 0.075
 
     private let portProbe: any PortProbing
@@ -43,6 +47,7 @@ public actor ProcessLogService {
     private var onUpdateHandler: (@Sendable (ProcessLogSessionSnapshot) -> Void)?
 
     private var currentTarget: ConsoleTarget?
+    private var currentTargets: [ProcessLogTargetDescriptor] = []
     private var sessionToken = UUID()
     private var nextSequence: UInt64 = 1
 
@@ -54,11 +59,19 @@ public actor ProcessLogService {
     private var attachedTTYPath: String?
     private var isStreaming: Bool = false
 
-    private var trackedSupervisedID: String?
-    private var trackedSupervisedTotalAppended: UInt64 = 0
+    private var trackedSupervisedByTargetID: [String: (supervisedID: String, totalAppended: UInt64)] = [:]
+    private var activeDockerTargetIDs: Set<String> = []
+    private var hasHostStreamTargets: Bool = false
 
     private var activeTasks: [Task<Void, Never>] = []
     private var flushTask: Task<Void, Never>?
+
+    private var effectiveMaxEntries: Int {
+        if currentTargets.count > 1 && maxEntries == Self.defaultMaxEntries {
+            return Self.multiTargetMaxEntries
+        }
+        return maxEntries
+    }
 
     public init(
         portProbe: any PortProbing = PortProbe(),
@@ -85,6 +98,7 @@ public actor ProcessLogService {
     public func currentSnapshot() -> ProcessLogSessionSnapshot {
         ProcessLogSessionSnapshot(
             target: currentTarget,
+            targets: currentTargets,
             entries: entries,
             activeSources: activeSources,
             statusMessages: statusMessages,
@@ -98,86 +112,178 @@ public actor ProcessLogService {
         _ target: ConsoleTarget?,
         supervisedProcesses: [SupervisedProcess] = []
     ) async {
+        guard let target else {
+            await selectTargets([], supervisedProcesses: supervisedProcesses)
+            return
+        }
+        let descriptor = ProcessLogTargetDescriptor(
+            target: target,
+            targetID: target.id,
+            serviceLabel: Self.defaultServiceLabel(for: target),
+            colorIndex: 0
+        )
+        await selectTargets([descriptor], supervisedProcesses: supervisedProcesses)
+    }
+
+    public func selectTargets(
+        _ targets: [ProcessLogTargetDescriptor],
+        supervisedProcesses: [SupervisedProcess] = [],
+        retainedEntries: [LogEntry] = []
+    ) async {
         cancelActiveStreams()
         sessionToken = UUID()
         let token = sessionToken
 
-        currentTarget = target
+        currentTargets = targets
+        currentTarget = targets.count == 1 ? targets.first?.target : nil
         entries.removeAll(keepingCapacity: false)
         pendingEntries.removeAll(keepingCapacity: false)
         activeSources.removeAll(keepingCapacity: false)
         statusMessages.removeAll(keepingCapacity: false)
         streamInspection = nil
         attachedTTYPath = nil
-        trackedSupervisedID = nil
-        trackedSupervisedTotalAppended = 0
+        trackedSupervisedByTargetID.removeAll(keepingCapacity: false)
+        activeDockerTargetIDs.removeAll(keepingCapacity: false)
+        hasHostStreamTargets = false
 
-        guard let target else {
+        let hasLiveTargets = targets.contains { $0.target != nil }
+        guard !targets.isEmpty || !retainedEntries.isEmpty else {
             isStreaming = false
             publishSnapshot()
             return
         }
 
-        isStreaming = true
-        publishSnapshot()
+        isStreaming = hasLiveTargets
 
-        switch target {
-        case let .hostProcess(pid):
+        if !retainedEntries.isEmpty {
+            let mappedRetained = retainedEntries.map { entry in
+                if !activeSources.contains(entry.source) {
+                    activeSources.append(entry.source)
+                }
+                return makeEntry(
+                    timestamp: entry.timestamp,
+                    source: entry.source,
+                    severity: entry.severity,
+                    subsystem: entry.subsystem,
+                    category: entry.category,
+                    message: entry.message,
+                    targetID: entry.targetID,
+                    serviceLabel: entry.serviceLabel,
+                    serviceColorIndex: entry.serviceColorIndex
+                )
+            }
+            enqueueEntries(mappedRetained, flushImmediately: true)
+        } else {
+            publishSnapshot()
+        }
+
+        let isSingleTarget = targets.count == 1
+        var hostDescriptors: [(pid: Int32, descriptor: ProcessLogTargetDescriptor)] = []
+
+        for descriptor in targets {
+            guard let target = descriptor.target else { continue }
+            switch target {
+            case let .hostProcess(pid):
+                hasHostStreamTargets = true
+                hostDescriptors.append((pid: pid, descriptor: descriptor))
+
+            case let .container(containerID, projectName, serviceName):
+                activeDockerTargetIDs.insert(descriptor.targetID)
+                startDockerContainerStream(
+                    containerID: containerID,
+                    projectName: projectName,
+                    serviceName: serviceName,
+                    descriptor: descriptor,
+                    token: token
+                )
+            }
+        }
+
+        if hostDescriptors.count == 1, let first = hostDescriptors.first {
             await startHostProcessStreams(
-                pid: pid,
+                pid: first.pid,
+                descriptor: first.descriptor,
                 token: token,
-                providedSupervised: supervisedProcesses
+                providedSupervised: supervisedProcesses,
+                isSingleTarget: isSingleTarget
             )
-
-        case let .container(containerID, projectName, serviceName):
-            startDockerContainerStream(
-                containerID: containerID,
-                projectName: projectName,
-                serviceName: serviceName,
-                token: token
-            )
+        } else if hostDescriptors.count > 1 {
+            await withTaskGroup(of: Void.self) { group in
+                for item in hostDescriptors {
+                    group.addTask {
+                        await self.startHostProcessStreams(
+                            pid: item.pid,
+                            descriptor: item.descriptor,
+                            token: token,
+                            providedSupervised: supervisedProcesses,
+                            isSingleTarget: false
+                        )
+                    }
+                }
+            }
         }
     }
 
     public func notifySupervisedProcesses(_ processes: [SupervisedProcess]) {
-        guard case let .hostProcess(pid) = currentTarget else { return }
+        guard !currentTargets.isEmpty else { return }
 
-        let matched: SupervisedProcess?
-        if let trackedID = trackedSupervisedID {
-            matched = processes.first { $0.id == trackedID }
-        } else {
-            matched = processes.first { $0.pid == pid }
-        }
-        guard let proc = matched else { return }
+        for descriptor in currentTargets {
+            guard case let .hostProcess(pid) = descriptor.target else { continue }
 
-        if trackedSupervisedID == nil {
-            trackedSupervisedID = proc.id
-            trackedSupervisedTotalAppended = proc.logBuffer.totalAppendedCount
-            attachedTTYPath = nil
-            if !activeSources.contains(.supervised) {
-                activeSources.insert(.supervised, at: 0)
-            }
-            let seeded = proc.logLines.map { line in
-                makeEntry(source: .supervised, severity: .default, message: line)
-            }
-            if !seeded.isEmpty {
-                enqueueEntries(seeded, flushImmediately: true)
+            let tracked = trackedSupervisedByTargetID[descriptor.targetID]
+            let matched: SupervisedProcess?
+            if let tracked {
+                matched = processes.first { $0.id == tracked.supervisedID }
             } else {
-                publishSnapshot()
+                matched = processes.first { $0.pid == pid }
             }
-            return
-        }
+            guard let proc = matched else { continue }
 
-        let currentTotal = proc.logBuffer.totalAppendedCount
-        if currentTotal > trackedSupervisedTotalAppended {
-            let delta = Int(min(UInt64(proc.logLines.count), currentTotal - trackedSupervisedTotalAppended))
-            trackedSupervisedTotalAppended = currentTotal
-            if delta > 0 {
-                let newLines = Array(proc.logLines.suffix(delta))
-                let newEntries = newLines.map { line in
-                    makeEntry(source: .supervised, severity: .default, message: line)
+            if tracked == nil {
+                trackedSupervisedByTargetID[descriptor.targetID] = (
+                    supervisedID: proc.id,
+                    totalAppended: proc.logBuffer.totalAppendedCount
+                )
+                if currentTargets.count == 1 {
+                    attachedTTYPath = nil
                 }
-                enqueueEntries(newEntries)
+                appendActiveSource(.supervised, atStart: true)
+                let seeded = proc.logLines.map { line in
+                    makeEntry(
+                        source: .supervised,
+                        severity: .default,
+                        message: line,
+                        descriptor: descriptor
+                    )
+                }
+                if !seeded.isEmpty {
+                    enqueueEntries(seeded, flushImmediately: true)
+                } else {
+                    publishSnapshot()
+                }
+                continue
+            }
+
+            guard let currentTracked = trackedSupervisedByTargetID[descriptor.targetID] else { continue }
+            let currentTotal = proc.logBuffer.totalAppendedCount
+            if currentTotal > currentTracked.totalAppended {
+                let delta = Int(min(UInt64(proc.logLines.count), currentTotal - currentTracked.totalAppended))
+                trackedSupervisedByTargetID[descriptor.targetID] = (
+                    supervisedID: currentTracked.supervisedID,
+                    totalAppended: currentTotal
+                )
+                if delta > 0 {
+                    let newLines = Array(proc.logLines.suffix(delta))
+                    let newEntries = newLines.map { line in
+                        makeEntry(
+                            source: .supervised,
+                            severity: .default,
+                            message: line,
+                            descriptor: descriptor
+                        )
+                    }
+                    enqueueEntries(newEntries)
+                }
             }
         }
     }
@@ -192,14 +298,16 @@ public actor ProcessLogService {
         cancelActiveStreams()
         sessionToken = UUID()
         currentTarget = nil
+        currentTargets.removeAll(keepingCapacity: false)
         entries.removeAll(keepingCapacity: false)
         pendingEntries.removeAll(keepingCapacity: false)
         activeSources.removeAll(keepingCapacity: false)
         statusMessages.removeAll(keepingCapacity: false)
         streamInspection = nil
         attachedTTYPath = nil
-        trackedSupervisedID = nil
-        trackedSupervisedTotalAppended = 0
+        trackedSupervisedByTargetID.removeAll(keepingCapacity: false)
+        activeDockerTargetIDs.removeAll(keepingCapacity: false)
+        hasHostStreamTargets = false
         isStreaming = false
         publishSnapshot()
     }
@@ -208,8 +316,10 @@ public actor ProcessLogService {
 
     private func startHostProcessStreams(
         pid: Int32,
+        descriptor: ProcessLogTargetDescriptor,
         token: UUID,
-        providedSupervised: [SupervisedProcess]
+        providedSupervised: [SupervisedProcess],
+        isSingleTarget: Bool
     ) async {
         let probe = self.portProbe
         let openFiles = await Task.detached(priority: .utility) {
@@ -219,7 +329,9 @@ public actor ProcessLogService {
         guard self.sessionToken == token, !Task.isCancelled else { return }
 
         let inspection = ProcessLogDescriptorInspection.inspect(openFiles: openFiles)
-        self.streamInspection = inspection
+        if isSingleTarget {
+            self.streamInspection = inspection
+        }
 
         var matchedSupervised = providedSupervised.first { $0.pid == pid }
         if matchedSupervised == nil, let supervisor {
@@ -229,43 +341,69 @@ public actor ProcessLogService {
         }
 
         if let proc = matchedSupervised {
-            trackedSupervisedID = proc.id
-            trackedSupervisedTotalAppended = proc.logBuffer.totalAppendedCount
-            attachedTTYPath = nil
-            activeSources.append(.supervised)
+            trackedSupervisedByTargetID[descriptor.targetID] = (
+                supervisedID: proc.id,
+                totalAppended: proc.logBuffer.totalAppendedCount
+            )
+            if isSingleTarget {
+                attachedTTYPath = nil
+            }
+            appendActiveSource(.supervised)
             let seeded = proc.logLines.map { line in
-                makeEntry(source: .supervised, severity: .default, message: line)
+                makeEntry(
+                    source: .supervised,
+                    severity: .default,
+                    message: line,
+                    descriptor: descriptor
+                )
             }
             if !seeded.isEmpty {
                 enqueueEntries(seeded, flushImmediately: true)
             }
-        } else {
+        } else if isSingleTarget {
             attachedTTYPath = inspection.attachedTTYPath
         }
 
         for path in inspection.readableLogFilePaths {
             let source = LogSourceKind.file(path: path)
-            activeSources.append(source)
+            appendActiveSource(source)
             let tailer = self.fileTailer
             let task = Task { [weak self] in
                 for await event in tailer.tailFile(path: path) {
                     if Task.isCancelled { break }
-                    await self?.handleFileTailEvent(event, source: source, token: token)
+                    await self?.handleFileTailEvent(
+                        event,
+                        source: source,
+                        descriptor: descriptor,
+                        token: token
+                    )
                 }
             }
             activeTasks.append(task)
         }
 
-        activeSources.append(.unifiedLog)
+        appendActiveSource(.unifiedLog)
         let streamer = self.unifiedLogStreamer
         let unifiedTask = Task { [weak self] in
             let recent = await streamer.fetchRecentEntries(pid: pid, lastWindow: "2m")
             if Task.isCancelled { return }
-            await self?.handleUnifiedBackfill(recent.entries, statusNote: recent.statusNote, token: token)
+            await self?.handleUnifiedBackfill(
+                recent.entries,
+                statusNote: recent.statusNote,
+                descriptor: descriptor,
+                isSingleTarget: isSingleTarget,
+                token: token
+            )
 
             for await event in streamer.streamLiveEntries(pid: pid) {
                 if Task.isCancelled { break }
-                await self?.handleUnifiedLiveEvent(event, pid: pid, token: token)
+                await self?.handleUnifiedLiveEvent(
+                    event,
+                    pid: pid,
+                    descriptor: descriptor,
+                    isSingleTarget: isSingleTarget,
+                    token: token
+                )
             }
         }
         activeTasks.append(unifiedTask)
@@ -277,15 +415,19 @@ public actor ProcessLogService {
         containerID: String,
         projectName: String,
         serviceName: String,
+        descriptor: ProcessLogTargetDescriptor,
         token: UUID
     ) {
-        activeSources.append(.docker)
+        appendActiveSource(.docker)
         let runner = self.dockerRunner
+        let isSingleTarget = currentTargets.count == 1
         let task = Task { [weak self] in
             guard let dockerPath = runner.resolveDockerExecutable() else {
                 await self?.handleDockerStatus(
                     "Docker CLI was not found on this Mac.",
                     finished: true,
+                    descriptor: descriptor,
+                    isSingleTarget: isSingleTarget,
                     token: token
                 )
                 return
@@ -302,17 +444,26 @@ public actor ProcessLogService {
                         line,
                         projectName: projectName,
                         serviceName: serviceName,
+                        descriptor: descriptor,
                         token: token
                     )
                 }
                 if !Task.isCancelled {
-                    await self?.handleDockerStatus(nil, finished: true, token: token)
+                    await self?.handleDockerStatus(
+                        nil,
+                        finished: true,
+                        descriptor: descriptor,
+                        isSingleTarget: isSingleTarget,
+                        token: token
+                    )
                 }
             } catch {
                 if !Task.isCancelled {
                     await self?.handleDockerStatus(
                         "Container log stream unavailable: \(error.localizedDescription)",
                         finished: true,
+                        descriptor: descriptor,
+                        isSingleTarget: isSingleTarget,
                         token: token
                     )
                 }
@@ -324,14 +475,21 @@ public actor ProcessLogService {
 
     // MARK: - Event Handlers
 
-    private func handleFileTailEvent(_ event: FileLogTailEvent, source: LogSourceKind, token: UUID) {
+    private func handleFileTailEvent(
+        _ event: FileLogTailEvent,
+        source: LogSourceKind,
+        descriptor: ProcessLogTargetDescriptor,
+        token: UUID
+    ) {
         guard self.sessionToken == token else { return }
         switch event {
         case let .lines(lines):
-            let newEntries = lines.map { makeEntry(source: source, severity: .default, message: $0) }
+            let newEntries = lines.map {
+                makeEntry(source: source, severity: .default, message: $0, descriptor: descriptor)
+            }
             enqueueEntries(newEntries)
         case let .status(note):
-            appendStatusMessage(note)
+            appendStatusMessage(note, descriptor: descriptor)
             publishSnapshot()
         }
     }
@@ -339,6 +497,8 @@ public actor ProcessLogService {
     private func handleUnifiedBackfill(
         _ payloads: [UnifiedLogEntryPayload],
         statusNote: String?,
+        descriptor: ProcessLogTargetDescriptor,
+        isSingleTarget: Bool,
         token: UUID
     ) {
         guard self.sessionToken == token else { return }
@@ -350,13 +510,16 @@ public actor ProcessLogService {
                     severity: payload.severity,
                     subsystem: payload.subsystem,
                     category: payload.category,
-                    message: payload.message
+                    message: payload.message,
+                    descriptor: descriptor
                 )
             }
             enqueueEntries(mapped, flushImmediately: true)
         }
         if let statusNote, !statusNote.isEmpty {
-            appendStatusMessage(statusNote)
+            if isSingleTarget {
+                appendStatusMessage(statusNote)
+            }
             publishSnapshot()
         }
     }
@@ -364,6 +527,8 @@ public actor ProcessLogService {
     private func handleUnifiedLiveEvent(
         _ event: UnifiedLogStreamEvent,
         pid: Int32,
+        descriptor: ProcessLogTargetDescriptor,
+        isSingleTarget: Bool,
         token: UUID
     ) {
         guard self.sessionToken == token else { return }
@@ -377,11 +542,12 @@ public actor ProcessLogService {
                 severity: payload.severity,
                 subsystem: payload.subsystem,
                 category: payload.category,
-                message: payload.message
+                message: payload.message,
+                descriptor: descriptor
             )
             enqueueEntries([entry])
         case let .status(note):
-            appendStatusMessage(note)
+            appendStatusMessage(note, descriptor: isSingleTarget ? nil : descriptor)
             publishSnapshot()
         }
     }
@@ -390,6 +556,7 @@ public actor ProcessLogService {
         _ line: String,
         projectName: String,
         serviceName: String,
+        descriptor: ProcessLogTargetDescriptor,
         token: UUID
     ) {
         guard self.sessionToken == token else { return }
@@ -398,19 +565,29 @@ public actor ProcessLogService {
             severity: .default,
             subsystem: projectName,
             category: serviceName,
-            message: line
+            message: line,
+            descriptor: descriptor
         )
         enqueueEntries([entry])
     }
 
-    private func handleDockerStatus(_ message: String?, finished: Bool, token: UUID) {
+    private func handleDockerStatus(
+        _ message: String?,
+        finished: Bool,
+        descriptor: ProcessLogTargetDescriptor,
+        isSingleTarget: Bool,
+        token: UUID
+    ) {
         guard self.sessionToken == token else { return }
         if let message, !message.isEmpty {
-            appendStatusMessage(message)
+            appendStatusMessage(message, descriptor: isSingleTarget ? nil : descriptor)
         }
         if finished {
+            activeDockerTargetIDs.remove(descriptor.targetID)
             flushPendingEntries(forcePublish: true)
-            isStreaming = false
+            if activeDockerTargetIDs.isEmpty && !hasHostStreamTargets {
+                isStreaming = false
+            }
         }
         publishSnapshot()
     }
@@ -423,7 +600,32 @@ public actor ProcessLogService {
         severity: LogSeverity,
         subsystem: String? = nil,
         category: String? = nil,
-        message: String
+        message: String,
+        descriptor: ProcessLogTargetDescriptor
+    ) -> LogEntry {
+        makeEntry(
+            timestamp: timestamp,
+            source: source,
+            severity: severity,
+            subsystem: subsystem,
+            category: category,
+            message: message,
+            targetID: descriptor.targetID,
+            serviceLabel: descriptor.serviceLabel,
+            serviceColorIndex: descriptor.colorIndex
+        )
+    }
+
+    private func makeEntry(
+        timestamp: Date = Date(),
+        source: LogSourceKind,
+        severity: LogSeverity,
+        subsystem: String? = nil,
+        category: String? = nil,
+        message: String,
+        targetID: String? = nil,
+        serviceLabel: String? = nil,
+        serviceColorIndex: Int? = nil
     ) -> LogEntry {
         let seq = nextSequence
         nextSequence &+= 1
@@ -434,7 +636,10 @@ public actor ProcessLogService {
             severity: severity,
             subsystem: subsystem,
             category: category,
-            message: message
+            message: message,
+            targetID: targetID,
+            serviceLabel: serviceLabel,
+            serviceColorIndex: serviceColorIndex
         )
     }
 
@@ -473,16 +678,38 @@ public actor ProcessLogService {
         }
         entries.append(contentsOf: pendingEntries)
         pendingEntries.removeAll(keepingCapacity: true)
-        if entries.count > maxEntries {
-            entries.removeFirst(entries.count - maxEntries)
+        let cap = effectiveMaxEntries
+        if entries.count > cap {
+            entries.removeFirst(entries.count - cap)
         }
         publishSnapshot()
     }
 
-    private func appendStatusMessage(_ message: String) {
+    private func appendActiveSource(_ source: LogSourceKind, atStart: Bool = false) {
+        guard !activeSources.contains(source) else { return }
+        if atStart {
+            activeSources.insert(source, at: 0)
+        } else {
+            activeSources.append(source)
+        }
+    }
+
+    private func appendStatusMessage(_ message: String, descriptor: ProcessLogTargetDescriptor? = nil) {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !statusMessages.contains(trimmed) else { return }
-        statusMessages.append(trimmed)
+        guard !trimmed.isEmpty else { return }
+        let effectiveDescriptor = currentTargets.count > 1 ? descriptor : nil
+        let formatted = effectiveDescriptor.map { "[\($0.serviceLabel)] \(trimmed)" } ?? trimmed
+        guard !statusMessages.contains(formatted) else { return }
+        statusMessages.append(formatted)
+    }
+
+    private static func defaultServiceLabel(for target: ConsoleTarget) -> String {
+        switch target {
+        case let .hostProcess(pid):
+            return "PID \(pid)"
+        case let .container(_, _, serviceName):
+            return serviceName
+        }
     }
 
     private func cancelActiveStreams() {

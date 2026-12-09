@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct ProcessConsoleWindowView: View {
     @Bindable var store: RuntimeStore
     @Environment(\.openWindow) private var openWindow
+    @FocusState private var isLogStreamFocused: Bool
 
     private static let timestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -813,6 +814,12 @@ struct ProcessConsoleWindowView: View {
                         .padding(.top, M3Spacing.sm)
                 }
 
+                if let aiStatus = store.aiExportStatusMessage {
+                    aiExportStatusBanner(aiStatus)
+                        .padding(.horizontal, M3Spacing.md)
+                        .padding(.top, M3Spacing.sm)
+                }
+
                 filterToolbar
                     .padding(.horizontal, M3Spacing.md)
                     .padding(.vertical, M3Spacing.sm)
@@ -976,26 +983,24 @@ struct ProcessConsoleWindowView: View {
 
     private func multiSelectionDetailView(items: Set<ConsoleSidebarItem>) -> some View {
         let summary = SelectionSummary(items: items, store: store)
+        let logTargets = store.selectedLogTargets
 
-        return VStack(alignment: .leading, spacing: M3Spacing.lg) {
-            VStack(alignment: .leading, spacing: M3Spacing.xs) {
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: M3Spacing.sm) {
                 HStack(spacing: M3Spacing.sm) {
                     Image(systemName: "checklist")
-                        .font(.title2)
+                        .font(.title3)
                         .foregroundStyle(M3Color.primary)
                     Text("\(items.count) Items Selected")
-                        .font(M3Typography.titleLarge)
+                        .font(M3Typography.titleMedium)
                         .foregroundStyle(M3Color.onSurface)
-                    Spacer()
-                }
 
-                HStack(spacing: M3Spacing.xs) {
                     if !summary.savedEntries.isEmpty {
                         M3Badge(text: "\(summary.savedEntries.count) saved", tone: .primary)
                     }
                     if !summary.hostProcesses.isEmpty {
                         M3Badge(
-                            text: "\(summary.hostProcesses.count) live process\(summary.hostProcesses.count == 1 ? "" : "es")",
+                            text: "\(summary.hostProcesses.count) live",
                             tone: .success
                         )
                     }
@@ -1005,158 +1010,160 @@ struct ProcessConsoleWindowView: View {
                             tone: .tertiary
                         )
                     }
-                }
-            }
 
-            M3Divider()
+                    Spacer()
 
-            VStack(alignment: .leading, spacing: M3Spacing.md) {
-                if !summary.hostProcesses.isEmpty {
-                    HStack(spacing: M3Spacing.sm) {
-                        Button {
-                            store.openCreateProjectEditor(fromHostProcesses: summary.hostProcesses)
-                        } label: {
-                            Label("Create Project from Selection...", systemImage: "folder.badge.plus")
-                        }
-                        .m3Button(.filled, density: .small)
-
-                        if !store.savedProjects.isEmpty {
-                            Menu {
-                                ForEach(store.savedProjects) { project in
-                                    Button(project.name) {
-                                        store.addHostProcesses(summary.hostProcesses, toProjectID: project.id)
-                                    }
-                                }
-                            } label: {
-                                M3MenuPillLabel(title: "Add to Project", variant: .tonal, density: .small)
+                    HStack(spacing: M3Spacing.xs) {
+                        if !summary.stoppedSavedRefs.isEmpty {
+                            Button("Start") {
+                                Task { await store.startSavedProcesses(summary.stoppedSavedRefs) }
                             }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
+                            .m3Button(.filled, density: .mini)
                         }
-                    }
-                }
-
-                HStack(spacing: M3Spacing.sm) {
-                    if !summary.stoppedSavedRefs.isEmpty {
-                        Button("Start") {
-                            Task { await store.startSavedProcesses(summary.stoppedSavedRefs) }
-                        }
-                        .m3Button(.filled, density: .small)
-                    }
-
-                    if !summary.runningSavedRefs.isEmpty {
-                        Button("Stop") {
-                            Task { await store.stopSavedProcesses(summary.runningSavedRefs) }
-                        }
-                        .m3Button(.outlined, density: .small)
-                    }
-
-                    if !summary.terminableHostPIDs.isEmpty {
-                        Button("Terminate") {
-                            Task { await store.terminateHostProcesses(summary.terminableHostPIDs) }
-                        }
-                        .m3Button(.destructiveTonal, density: .small)
-                    }
-
-                    if !summary.savedRefs.isEmpty {
-                        if store.savedProjects.count > 1 {
-                            Menu {
-                                ForEach(store.savedProjects) { project in
-                                    Button(project.name) {
-                                        store.moveSavedProcesses(items, toProjectID: project.id)
-                                    }
-                                }
-                            } label: {
-                                M3MenuPillLabel(title: "Move to Project", variant: .outlined, density: .small)
+                        if !summary.runningSavedRefs.isEmpty {
+                            Button("Stop") {
+                                Task { await store.stopSavedProcesses(summary.runningSavedRefs) }
                             }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
+                            .m3Button(.outlined, density: .mini)
                         }
+                        if !summary.terminableHostPIDs.isEmpty {
+                            Button("Terminate") {
+                                Task { await store.terminateHostProcesses(summary.terminableHostPIDs) }
+                            }
+                            .m3Button(.destructiveTonal, density: .mini)
+                        }
+                        if !summary.hostProcesses.isEmpty {
+                            Button {
+                                store.openCreateProjectEditor(fromHostProcesses: summary.hostProcesses)
+                            } label: {
+                                Label("Save Project...", systemImage: "folder.badge.plus")
+                            }
+                            .m3Button(.tonal, density: .mini)
 
-                        Button("Remove from Project") {
-                            store.removeSavedProcesses(items)
+                            if !store.savedProjects.isEmpty {
+                                Menu {
+                                    ForEach(store.savedProjects) { project in
+                                        Button(project.name) {
+                                            store.addHostProcesses(summary.hostProcesses, toProjectID: project.id)
+                                        }
+                                    }
+                                } label: {
+                                    M3MenuPillLabel(title: "Add to Project", variant: .outlined, density: .mini)
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                            }
                         }
-                        .m3Button(.destructiveTonal, density: .small)
+                        if !summary.savedRefs.isEmpty {
+                            if store.savedProjects.count > 1 {
+                                Menu {
+                                    ForEach(store.savedProjects) { project in
+                                        Button(project.name) {
+                                            store.moveSavedProcesses(items, toProjectID: project.id)
+                                        }
+                                    }
+                                } label: {
+                                    M3MenuPillLabel(title: "Move", variant: .outlined, density: .mini)
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                            }
+                            Button("Remove") {
+                                store.removeSavedProcesses(items)
+                            }
+                            .m3Button(.destructiveTonal, density: .mini)
+                        }
+                        if summary.hasIgnorableLiveItems {
+                            Button("Ignore") {
+                                store.ignoreConsoleItems(items)
+                            }
+                            .m3Button(.outlined, density: .mini)
+                        }
+                        if summary.hasIgnoredLiveItems {
+                            Button("Un-ignore") {
+                                store.unignoreConsoleItems(items)
+                            }
+                            .m3Button(.outlined, density: .mini)
+                        }
                     }
+                }
 
-                    if summary.hasIgnorableLiveItems {
-                        Button("Ignore") {
-                            store.ignoreConsoleItems(items)
+                if !logTargets.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: M3Spacing.xs) {
+                            ForEach(logTargets) { descriptor in
+                                serviceMuteChip(descriptor)
+                            }
                         }
-                        .m3Button(.outlined, density: .small)
-                    }
-
-                    if summary.hasIgnoredLiveItems {
-                        Button("Un-ignore") {
-                            store.unignoreConsoleItems(items)
-                        }
-                        .m3Button(.outlined, density: .small)
                     }
                 }
             }
-
-            M3Divider()
-
-            List {
-                ForEach(summary.savedEntries, id: \.item) { entry in
-                    HStack(spacing: M3Spacing.sm) {
-                        Image(systemName: "square.stack.3d.up.fill")
-                            .foregroundStyle(M3Color.primary)
-                        Text(entry.process.name)
-                            .font(M3Typography.bodyMedium.weight(.medium))
-                            .foregroundStyle(M3Color.onSurface)
-                        Text(entry.project.name)
-                            .font(M3Typography.bodySmall)
-                            .foregroundStyle(M3Color.onSurfaceVariant)
-                        Spacer()
-                        M3Badge(
-                            text: entry.isRunning ? "Running" : "Stopped",
-                            tone: entry.isRunning ? .success : .neutral
-                        )
-                    }
-                }
-                ForEach(summary.hostProcesses) { proc in
-                    HStack(spacing: M3Spacing.sm) {
-                        Image(systemName: "terminal")
-                            .foregroundStyle(M3Color.success)
-                        Text(proc.name)
-                            .font(M3Typography.bodyMedium.weight(.medium))
-                            .foregroundStyle(M3Color.onSurface)
-                        Text("PID \(proc.pid)")
-                            .font(M3Typography.monoCaption)
-                            .foregroundStyle(M3Color.onSurfaceVariant)
-                        Spacer()
-                        if let dir = proc.workingDirectory, !dir.isEmpty {
-                            Text(FolderRuntimeGroup.abbreviateHomePath(dir))
-                                .font(M3Typography.monoCaption)
-                                .foregroundStyle(M3Color.onSurfaceVariant)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                    }
-                }
-                ForEach(summary.containers) { container in
-                    HStack(spacing: M3Spacing.sm) {
-                        Image(systemName: "shippingbox.fill")
-                            .foregroundStyle(M3Color.tertiary)
-                        Text("\(container.projectName) / \(container.serviceName)")
-                            .font(M3Typography.bodyMedium.weight(.medium))
-                            .foregroundStyle(M3Color.onSurface)
-                        Spacer()
-                        M3Badge(text: container.state, tone: .tertiary)
-                    }
-                }
-            }
-            .scrollContentBackground(.hidden)
+            .padding(M3Spacing.md)
             .background(M3Color.surfaceContainerLow)
-            .overlay(
-                RoundedRectangle(cornerRadius: M3Shape.medium)
-                    .strokeBorder(M3Color.outlineVariant.opacity(0.45), lineWidth: 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: M3Shape.medium))
+
+            M3Divider()
+
+            if !store.logSession.statusMessages.isEmpty {
+                statusMessagesBanner
+                    .padding(.horizontal, M3Spacing.md)
+                    .padding(.top, M3Spacing.sm)
+            }
+
+            if let aiStatus = store.aiExportStatusMessage {
+                aiExportStatusBanner(aiStatus)
+                    .padding(.horizontal, M3Spacing.md)
+                    .padding(.top, M3Spacing.sm)
+            }
+
+            filterToolbar
+                .padding(.horizontal, M3Spacing.md)
+                .padding(.vertical, M3Spacing.sm)
+                .background(M3Color.surfaceContainer)
+
+            M3Divider()
+
+            if logTargets.isEmpty && store.logSession.entries.isEmpty {
+                ContentUnavailableView(
+                    "No Active Log Streams",
+                    systemImage: "checklist",
+                    description: Text("The selected saved processes are currently stopped with no retained logs. Click Start above to stream their output here.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                logStreamViewer
+            }
         }
-        .padding(M3Spacing.lg)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func serviceMuteChip(_ descriptor: ProcessLogTargetDescriptor) -> some View {
+        let isMuted = store.isLogTargetMuted(descriptor.targetID)
+        let color = serviceToneColor(for: descriptor.colorIndex)
+        return Button {
+            store.toggleMutedLogTarget(descriptor.targetID)
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(isMuted ? M3Color.outline : color)
+                    .frame(width: 7, height: 7)
+                Text(descriptor.serviceLabel)
+                    .font(M3Typography.labelMedium)
+                    .strikethrough(isMuted)
+                Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.system(size: 9))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(isMuted ? M3Color.surfaceContainerHigh : color.opacity(0.14))
+            .foregroundStyle(isMuted ? M3Color.onSurfaceVariant : M3Color.onSurface)
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(isMuted ? M3Color.outlineVariant : color.opacity(0.45), lineWidth: 1)
+            )
+            .opacity(isMuted ? 0.65 : 1.0)
+        }
+        .buttonStyle(.plain)
+        .help(isMuted ? "Unmute \(descriptor.serviceLabel) logs" : "Mute \(descriptor.serviceLabel) logs")
     }
 
     @ViewBuilder
@@ -1318,62 +1325,216 @@ struct ProcessConsoleWindowView: View {
         .m3Card(elevation: .low, padding: M3Spacing.sm, cornerRadius: M3Shape.small)
     }
 
+    private func aiExportStatusBanner(_ message: String) -> some View {
+        M3Banner(
+            tone: .primary,
+            systemImage: "sparkles",
+            message: message,
+            trailingAction: {
+                Button {
+                    store.aiExportStatusMessage = nil
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .m3Button(.icon, density: .mini)
+                .help("Dismiss")
+            }
+        )
+    }
+
+    private var currentExpandedPayloads: [UInt64: String] {
+        var payloads: [UInt64: String] = [:]
+        for seq in store.expandedStructuredLogEntryIDs {
+            if let entry = store.logSession.entries.first(where: { $0.sequence == seq }),
+               let parsed = store.parsedStructuredContent(for: entry) {
+                payloads[seq] = parsed.formattedPayload
+            }
+        }
+        return payloads
+    }
+
     private var filterToolbar: some View {
-        HStack(spacing: M3Spacing.sm) {
-            M3SearchField(
-                placeholder: "Filter log messages, subsystem, category...",
-                text: $store.logSearchQuery
+        let visibleEntries = store.filteredConsoleLogEntries
+        let trimmedQuery = store.logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expandedPayloads = trimmedQuery.isEmpty ? [:] : currentExpandedPayloads
+        let searchIndex = trimmedQuery.isEmpty
+            ? LogSearchIndex()
+            : LogSearchHighlighter.buildMatchIndex(
+                entries: visibleEntries,
+                query: store.logSearchQuery,
+                expandedStructuredPayloads: expandedPayloads
             )
 
-            Picker("Source", selection: $store.logSourceFilter) {
-                Text("All Sources").tag(LogSourceFilter.all)
-                ForEach(store.logSession.activeSources, id: \.self) { source in
-                    Text(source.displayName).tag(LogSourceFilter.specific(source))
-                }
-            }
-            .frame(width: 145)
-
-            Picker("Severity", selection: $store.minimumLogSeverity) {
-                ForEach(LogSeverity.allCases, id: \.self) { sev in
-                    Text(sev == .debug ? "All (Debug+)" : "\(sev.displayName)+").tag(sev)
-                }
-            }
-            .frame(width: 130)
-
-            Button {
-                store.isLogTailPaused.toggle()
-            } label: {
-                Label(
-                    store.isLogTailPaused ? "Resume" : "Pause",
-                    systemImage: store.isLogTailPaused ? "play.fill" : "pause.fill"
+        return VStack(alignment: .leading, spacing: M3Spacing.xs) {
+            HStack(spacing: M3Spacing.xs) {
+                M3SearchField(
+                    placeholder: store.logSearchMode == .filter
+                        ? "Filter log messages, subsystem, category..."
+                        : "Find in logs (keeps context)...",
+                    text: $store.logSearchQuery
                 )
-            }
-            .m3Button(store.isLogTailPaused ? .filled : .tonal, density: .small)
-            .help(store.isLogTailPaused ? "Resume auto-scrolling to latest entries" : "Pause auto-scrolling while inspecting earlier lines")
 
-            Button {
-                let text = store.formattedVisibleLogsForClipboard()
-                let pasteboard = NSPasteboard.general
-                pasteboard.clearContents()
-                pasteboard.setString(text, forType: .string)
-            } label: {
-                Label("Copy", systemImage: "doc.on.doc")
-            }
-            .m3Button(.outlined, density: .small)
-            .disabled(store.filteredConsoleLogEntries.isEmpty)
+                M3SegmentedControl(
+                    options: Array(LogSearchMode.allCases),
+                    selection: $store.logSearchMode,
+                    title: \.displayName
+                )
+                .frame(width: 118)
 
-            Button {
-                store.clearConsoleLogs()
-            } label: {
-                Label("Clear", systemImage: "trash")
+                if !trimmedQuery.isEmpty {
+                    let countLabel: String = {
+                        if searchIndex.totalCount == 0 {
+                            return "0 matches"
+                        }
+                        let clamped = ((store.activeSearchMatchIndex % searchIndex.totalCount) + searchIndex.totalCount) % searchIndex.totalCount
+                        return "\(clamped + 1)/\(searchIndex.totalCount)"
+                    }()
+
+                    Text(countLabel)
+                        .font(M3Typography.monoCaption)
+                        .foregroundStyle(searchIndex.totalCount > 0 ? M3Color.onSurface : M3Color.error)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(M3Color.surfaceContainerHigh)
+                        .clipShape(RoundedRectangle(cornerRadius: M3Shape.extraSmall))
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    Button {
+                        _ = store.stepSearchMatch(delta: -1, expandedStructuredPayloads: expandedPayloads)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                    }
+                    .m3Button(.icon, density: .mini)
+                    .disabled(searchIndex.totalCount == 0)
+                    .help("Previous match")
+
+                    Button {
+                        _ = store.stepSearchMatch(delta: 1, expandedStructuredPayloads: expandedPayloads)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                    }
+                    .m3Button(.icon, density: .mini)
+                    .disabled(searchIndex.totalCount == 0)
+                    .help("Next match")
+                }
+
+                Picker("Source", selection: $store.logSourceFilter) {
+                    Text("All Sources").tag(LogSourceFilter.all)
+                    ForEach(store.logSession.activeSources, id: \.self) { source in
+                        Text(source.displayName).tag(LogSourceFilter.specific(source))
+                    }
+                }
+                .frame(width: 130)
+
+                Picker("Severity", selection: $store.minimumLogSeverity) {
+                    ForEach(LogSeverity.allCases, id: \.self) { sev in
+                        Text(sev == .debug ? "All (Debug+)" : "\(sev.displayName)+").tag(sev)
+                    }
+                }
+                .frame(width: 118)
+
+                Button {
+                    store.isLogTailPaused.toggle()
+                } label: {
+                    Label(
+                        store.isLogTailPaused ? "Resume" : "Pause",
+                        systemImage: store.isLogTailPaused ? "play.fill" : "pause.fill"
+                    )
+                }
+                .m3Button(store.isLogTailPaused ? .filled : .tonal, density: .small)
+                .help(store.isLogTailPaused ? "Resume auto-scrolling to latest entries" : "Pause auto-scrolling while inspecting earlier lines")
+
+                Menu {
+                    Button("Copy Selected (\(store.selectedLogEntryIDs.count))") {
+                        copyToPasteboard(store.formattedSelectedLogsForClipboard())
+                    }
+                    .disabled(store.selectedLogEntryIDs.isEmpty)
+
+                    Button("Copy Visible") {
+                        copyToPasteboard(store.formattedVisibleLogsForClipboard())
+                    }
+                    .disabled(visibleEntries.isEmpty)
+
+                    Button("Copy Last 100 Lines") {
+                        copyToPasteboard(store.formattedLastLinesForClipboard(count: 100))
+                    }
+                    .disabled(visibleEntries.isEmpty)
+
+                    Button("Copy Errors Only") {
+                        copyToPasteboard(store.formattedErrorLogsForClipboard())
+                    }
+                    .disabled(!visibleEntries.contains(where: { $0.severity >= .error }))
+
+                    Button("Copy Raw Messages") {
+                        copyToPasteboard(store.formattedRawMessagesForClipboard())
+                    }
+                    .disabled(visibleEntries.isEmpty)
+                } label: {
+                    M3MenuPillLabel(title: "Copy", systemImage: "doc.on.doc", variant: .outlined, density: .small)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(visibleEntries.isEmpty)
+
+                Menu {
+                    Button {
+                        _ = store.copyLogsForAI()
+                    } label: {
+                        Label("Copy for AI", systemImage: "doc.on.clipboard")
+                    }
+                    .disabled(visibleEntries.isEmpty && store.selectedLogTargets.isEmpty)
+
+                    Divider()
+
+                    if store.installedAICLIs.isEmpty {
+                        Button("No AI CLI detected (claude, codex, gemini, opencode)") {}
+                            .disabled(true)
+                    } else {
+                        ForEach(store.installedAICLIs) { agent in
+                            Button {
+                                _ = store.launchAIAgent(agent)
+                            } label: {
+                                Label("Open in \(agent.cli.displayName)", systemImage: "terminal")
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    Button("Refresh AI CLIs") {
+                        store.refreshInstalledAICLIs()
+                    }
+                } label: {
+                    M3MenuPillLabel(title: "AI", systemImage: "sparkles", variant: .tonal, density: .small)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                Button {
+                    store.clearConsoleLogs()
+                    store.clearLogEntrySelection()
+                } label: {
+                    Label("Clear", systemImage: "trash")
+                }
+                .m3Button(.outlined, density: .small)
+                .disabled(store.logSession.entries.isEmpty)
             }
-            .m3Button(.outlined, density: .small)
-            .disabled(store.logSession.entries.isEmpty)
         }
     }
 
     private var logStreamViewer: some View {
         let entries = store.filteredConsoleLogEntries
+        let trimmedQuery = store.logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expandedPayloads = trimmedQuery.isEmpty ? [:] : currentExpandedPayloads
+        let searchIndex = trimmedQuery.isEmpty
+            ? LogSearchIndex()
+            : LogSearchHighlighter.buildMatchIndex(
+                entries: entries,
+                query: store.logSearchQuery,
+                expandedStructuredPayloads: expandedPayloads
+            )
+        let showServiceBadge = store.selectedLogTargets.count > 1
+
         return ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 if entries.isEmpty {
@@ -1389,8 +1550,12 @@ struct ProcessConsoleWindowView: View {
                 } else {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(entries) { entry in
-                            logRow(entry)
-                                .id(entry.sequence)
+                            logRow(
+                                entry,
+                                showServiceBadge: showServiceBadge,
+                                searchIndex: searchIndex
+                            )
+                            .id(entry.sequence)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1398,51 +1563,306 @@ struct ProcessConsoleWindowView: View {
                 }
             }
             .background(M3Color.surfaceContainerLowest)
+            .focusable()
+            .focused($isLogStreamFocused)
+            .onCopyCommand {
+                guard !store.selectedLogEntryIDs.isEmpty else { return [] }
+                return [NSItemProvider(object: store.formattedSelectedLogsForClipboard() as NSString)]
+            }
             .onChange(of: entries.last?.sequence) { _, lastSequence in
                 guard !store.isLogTailPaused, let lastSequence else { return }
                 proxy.scrollTo(lastSequence, anchor: .bottom)
             }
+            .onChange(of: store.searchScrollRequestToken) { _, _ in
+                guard let targetSeq = store.searchScrollTargetSequence else { return }
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    proxy.scrollTo(targetSeq, anchor: .center)
+                }
+            }
         }
     }
 
-    private func logRow(_ entry: LogEntry) -> some View {
+    private func logRow(
+        _ entry: LogEntry,
+        showServiceBadge: Bool,
+        searchIndex: LogSearchIndex
+    ) -> some View {
         let sourceStyle = sourceTone(entry.source)
-        return HStack(alignment: .firstTextBaseline, spacing: M3Spacing.sm) {
-            Text(Self.timestampFormatter.string(from: entry.timestamp))
-                .font(M3Typography.monoCaption)
-                .foregroundStyle(M3Color.onSurfaceVariant)
-                .fixedSize(horizontal: true, vertical: false)
+        let isSelected = store.selectedLogEntryIDs.contains(entry.sequence)
+        let parsed = store.parsedStructuredContent(for: entry)
+        let isExpanded = parsed != nil && store.expandedStructuredLogEntryIDs.contains(entry.sequence)
+        let trimmedQuery = store.logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeMessageMatch = searchIndex.activeMatchIndexInSegment(
+            for: entry.sequence,
+            isStructuredBlock: false,
+            activeIndex: store.activeSearchMatchIndex
+        )
+        let baseMessageColor = entry.severity >= .error ? severityColor(entry.severity) : M3Color.onSurface
 
-            Text(entry.source.shortBadgeLabel)
-                .font(M3Typography.monoBadge)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1)
-                .background(sourceStyle.container)
-                .foregroundStyle(sourceStyle.onContainer)
-                .clipShape(RoundedRectangle(cornerRadius: M3Shape.extraSmall))
-                .fixedSize(horizontal: true, vertical: false)
-
-            Text(entry.severity.displayName)
-                .font(M3Typography.monoBadge.weight(.semibold))
-                .frame(width: 48, alignment: .leading)
-                .foregroundStyle(severityColor(entry.severity))
-
-            if let subsystem = entry.subsystem {
-                let meta = entry.category.map { "\(subsystem):\($0)" } ?? subsystem
-                Text("[\(meta)]")
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: M3Spacing.sm) {
+                Text(Self.timestampFormatter.string(from: entry.timestamp))
                     .font(M3Typography.monoCaption)
                     .foregroundStyle(M3Color.onSurfaceVariant)
                     .fixedSize(horizontal: true, vertical: false)
+
+                if showServiceBadge, let serviceLabel = entry.serviceLabel {
+                    let svcColor = serviceToneColor(for: entry.serviceColorIndex ?? 0)
+                    Text("[\(serviceLabel)]")
+                        .font(M3Typography.monoBadge.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(svcColor.opacity(0.16))
+                        .foregroundStyle(svcColor)
+                        .clipShape(RoundedRectangle(cornerRadius: M3Shape.extraSmall))
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                Text(entry.source.shortBadgeLabel)
+                    .font(M3Typography.monoBadge)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(sourceStyle.container)
+                    .foregroundStyle(sourceStyle.onContainer)
+                    .clipShape(RoundedRectangle(cornerRadius: M3Shape.extraSmall))
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Text(entry.severity.displayName)
+                    .font(M3Typography.monoBadge.weight(.semibold))
+                    .frame(width: 48, alignment: .leading)
+                    .foregroundStyle(severityColor(entry.severity))
+
+                if let subsystem = entry.subsystem {
+                    let meta = entry.category.map { "\(subsystem):\($0)" } ?? subsystem
+                    Text("[\(meta)]")
+                        .font(M3Typography.monoCaption)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                if let parsed {
+                    Button {
+                        store.toggleExpandedStructuredLogEntry(entry.sequence)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(parsed.kind.pillLabel)
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 8, weight: .bold))
+                        }
+                        .font(M3Typography.monoBadge.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(
+                            isExpanded
+                                ? M3Color.primary.opacity(0.22)
+                                : M3Color.surfaceContainerHigh
+                        )
+                        .foregroundStyle(parsed.kind == .json ? M3Color.primary : M3Color.tertiary)
+                        .clipShape(RoundedRectangle(cornerRadius: M3Shape.extraSmall))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help(isExpanded ? "Collapse formatted \(parsed.kind.pillLabel)" : "Expand formatted \(parsed.kind.pillLabel)")
+                }
+
+                if trimmedQuery.isEmpty {
+                    Text(entry.message.isEmpty ? " " : entry.message)
+                        .font(M3Typography.monoBody)
+                        .foregroundStyle(baseMessageColor)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(
+                        LogSearchHighlighter.highlightedString(
+                            entry.message.isEmpty ? " " : entry.message,
+                            query: store.logSearchQuery,
+                            activeMatchIndex: activeMessageMatch,
+                            baseForeground: baseMessageColor
+                        )
+                    )
+                    .font(M3Typography.monoBody)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isExpanded, let parsed {
+                expandedStructuredBlock(
+                    parsed,
+                    entrySequence: entry.sequence,
+                    searchIndex: searchIndex
+                )
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(
+            isSelected
+                ? M3Color.primaryContainer.opacity(0.45)
+                : Color.clear
+        )
+        .clipShape(RoundedRectangle(cornerRadius: M3Shape.extraSmall))
+        .overlay(
+            RoundedRectangle(cornerRadius: M3Shape.extraSmall)
+                .strokeBorder(isSelected ? M3Color.primary.opacity(0.5) : Color.clear, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                let flags = NSEvent.modifierFlags
+                isLogStreamFocused = true
+                store.selectLogEntry(
+                    entry.sequence,
+                    isCommandPressed: flags.contains(.command),
+                    isShiftPressed: flags.contains(.shift)
+                )
+            }
+        )
+        .contextMenu {
+            Button("Copy Message") {
+                copyToPasteboard(entry.message)
             }
 
-            Text(entry.message.isEmpty ? " " : entry.message)
-                .font(M3Typography.monoBody)
-                .foregroundStyle(entry.severity >= .error ? severityColor(entry.severity) : M3Color.onSurface)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
+            Button("Copy Full Line") {
+                copyToPasteboard(store.formattedSingleLogLine(entry))
+            }
+
+            if let parsed {
+                Divider()
+                let kindName = parsed.kind == .json ? "JSON" : "SQL"
+                Button("Copy Formatted \(kindName)") {
+                    copyToPasteboard(parsed.formattedPayload)
+                }
+                Button("Copy Raw \(kindName)") {
+                    copyToPasteboard(parsed.rawPayload)
+                }
+            }
+
+            if !store.selectedLogEntryIDs.isEmpty {
+                Divider()
+                Button("Copy Selected (\(store.selectedLogEntryIDs.count))") {
+                    copyToPasteboard(store.formattedSelectedLogsForClipboard())
+                }
+            }
+
+            Divider()
+
+            Menu("Send to AI...") {
+                let overrideSeq: UInt64? = store.selectedLogEntryIDs.contains(entry.sequence) ? nil : entry.sequence
+                Button("Copy for AI") {
+                    _ = store.copyLogsForAI(entrySequenceOverride: overrideSeq)
+                }
+
+                Divider()
+
+                if store.installedAICLIs.isEmpty {
+                    Button("No AI CLI detected") {}
+                        .disabled(true)
+                } else {
+                    ForEach(store.installedAICLIs) { agent in
+                        Button("Open in \(agent.cli.displayName)") {
+                            _ = store.launchAIAgent(agent, entrySequenceOverride: overrideSeq)
+                        }
+                    }
+                }
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func expandedStructuredBlock(
+        _ parsed: ParsedStructuredLogContent,
+        entrySequence: UInt64,
+        searchIndex: LogSearchIndex
+    ) -> some View {
+        let activeStructuredMatch = searchIndex.activeMatchIndexInSegment(
+            for: entrySequence,
+            isStructuredBlock: true,
+            activeIndex: store.activeSearchMatchIndex
+        )
+        let highlighted = LogSearchHighlighter.highlightedStructuredString(
+            tokens: parsed.tokens,
+            query: store.logSearchQuery,
+            activeMatchIndex: activeStructuredMatch,
+            colorForToken: structuredTokenColor
+        )
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: M3Spacing.xs) {
+                Text(parsed.kind == .json ? "Formatted JSON" : "Formatted SQL")
+                    .font(M3Typography.labelSmall)
+                    .foregroundStyle(M3Color.onSurfaceVariant)
+
+                Spacer()
+
+                Button("Copy Formatted") {
+                    copyToPasteboard(parsed.formattedPayload)
+                }
+                .m3Button(.outlined, density: .mini)
+
+                Button("Copy Raw") {
+                    copyToPasteboard(parsed.rawPayload)
+                }
+                .m3Button(.outlined, density: .mini)
+
+                Button {
+                    store.toggleExpandedStructuredLogEntry(entrySequence)
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .m3Button(.icon, density: .mini)
+                .help("Collapse")
+            }
+
+            ScrollView([.vertical, .horizontal]) {
+                Text(highlighted)
+                    .font(M3Typography.monoBody)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(M3Spacing.sm)
+            }
+            .frame(maxHeight: 240)
+            .background(M3Color.surfaceContainerLow)
+            .clipShape(RoundedRectangle(cornerRadius: M3Shape.extraSmall))
+            .overlay(
+                RoundedRectangle(cornerRadius: M3Shape.extraSmall)
+                    .strokeBorder(M3Color.outlineVariant.opacity(0.6), lineWidth: 1)
+            )
+        }
+        .padding(.leading, 72)
+        .padding(.vertical, 4)
+    }
+
+    private func copyToPasteboard(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    private func serviceToneColor(for index: Int) -> Color {
+        let palette: [Color] = [
+            M3Color.primary,
+            M3Color.tertiary,
+            M3Color.success,
+            M3Color.warning,
+            M3Color.unifiedLog,
+            M3Color.secondary
+        ]
+        return palette[abs(index) % palette.count]
+    }
+
+    private func structuredTokenColor(_ kind: StructuredTokenKind) -> Color {
+        switch kind {
+        case .key: return M3Color.primary
+        case .string: return M3Color.success
+        case .number: return M3Color.tertiary
+        case .booleanNull: return M3Color.warning
+        case .keyword: return M3Color.unifiedLog
+        case .punctuation: return M3Color.onSurfaceVariant
+        case .plain: return M3Color.onSurface
+        }
     }
 
     // MARK: - Styling Helpers

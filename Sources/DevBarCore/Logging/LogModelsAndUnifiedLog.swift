@@ -74,6 +74,38 @@ public enum LogSeverity: Int, Comparable, CaseIterable, Codable, Hashable, Senda
     }
 }
 
+public enum LogSearchMode: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case filter
+    case find
+
+    public var displayName: String {
+        switch self {
+        case .filter: return "Filter"
+        case .find: return "Find"
+        }
+    }
+}
+
+public struct ProcessLogTargetDescriptor: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { targetID }
+    public var target: ConsoleTarget?
+    public var targetID: String
+    public var serviceLabel: String
+    public var colorIndex: Int
+
+    public init(
+        target: ConsoleTarget?,
+        targetID: String? = nil,
+        serviceLabel: String,
+        colorIndex: Int = 0
+    ) {
+        self.target = target
+        self.targetID = targetID ?? target?.id ?? serviceLabel
+        self.serviceLabel = serviceLabel
+        self.colorIndex = colorIndex
+    }
+}
+
 public struct LogEntry: Identifiable, Equatable, Hashable, Sendable {
     public var id: UInt64 { sequence }
     public let sequence: UInt64
@@ -83,6 +115,9 @@ public struct LogEntry: Identifiable, Equatable, Hashable, Sendable {
     public var subsystem: String?
     public var category: String?
     public var message: String
+    public var targetID: String?
+    public var serviceLabel: String?
+    public var serviceColorIndex: Int?
 
     public init(
         sequence: UInt64,
@@ -91,7 +126,10 @@ public struct LogEntry: Identifiable, Equatable, Hashable, Sendable {
         severity: LogSeverity = .default,
         subsystem: String? = nil,
         category: String? = nil,
-        message: String
+        message: String,
+        targetID: String? = nil,
+        serviceLabel: String? = nil,
+        serviceColorIndex: Int? = nil
     ) {
         self.sequence = sequence
         self.timestamp = timestamp
@@ -100,6 +138,9 @@ public struct LogEntry: Identifiable, Equatable, Hashable, Sendable {
         self.subsystem = subsystem
         self.category = category
         self.message = ANSISanitizer.strip(message)
+        self.targetID = targetID
+        self.serviceLabel = serviceLabel
+        self.serviceColorIndex = serviceColorIndex
     }
 }
 

@@ -151,6 +151,13 @@ public struct ExternalToolService: ExternalToolLaunching {
         return matching.first
     }
 
+    public static func supportsLaunchCommand(for tool: ExternalToolApp) -> Bool {
+        guard tool.kind == .terminal else { return false }
+        return tool.bundleIdentifier == "com.apple.Terminal"
+            || tool.bundleIdentifier == "com.googlecode.iterm2"
+            || tool.bundleIdentifier == "com.mitchellh.ghostty"
+    }
+
     public static func buildLaunchSpec(
         directoryPath: String,
         tool: ExternalToolApp,
