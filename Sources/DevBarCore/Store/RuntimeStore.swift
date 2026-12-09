@@ -2,20 +2,6 @@ import Darwin
 import Foundation
 import Observation
 
-public enum ConsoleProcessScope: String, CaseIterable, Equatable, Hashable, Sendable {
-    case all
-    case user
-    case portsAndContainers
-
-    public var displayName: String {
-        switch self {
-        case .all: return "All"
-        case .user: return "User"
-        case .portsAndContainers: return "Ports & Docker"
-        }
-    }
-}
-
 public enum ConsoleSortOrder: String, CaseIterable, Equatable, Hashable, Sendable {
     case cpu
     case memory
@@ -190,6 +176,7 @@ public final class RuntimeStore {
     public private(set) var busyHistoryIDs: Set<String> = []
     public var lastErrorMessage: String?
     public var searchQuery: String = ""
+    public var selectedPopoverTab: RuntimeTab = .dev
     public var activeLogProcessID: String?
     public var activeSavedProjectDraft: SavedProjectEditorDraft?
     public var popoverContentHeight: Double = 0
@@ -238,7 +225,7 @@ public final class RuntimeStore {
             }
         }
     }
-    public var consoleScope: ConsoleProcessScope = .portsAndContainers
+    public var consoleTab: RuntimeTab = .dev
     public var consoleSearchQuery: String = ""
     public var consoleSortOrder: ConsoleSortOrder = .cpu
     public var showIgnoredConsoleItems: Bool = false
@@ -256,6 +243,7 @@ public final class RuntimeStore {
     public private(set) var preferences: AppPreferences
     public private(set) var installedTools: [ExternalToolApp] = []
 
+    public let featureFlags: DevBarFeatureFlags
     public let preferencesStore: any PreferencesPersisting
     public let repoIndex: WorkspaceRepoIndex
     public let portProbe: any PortProbing
@@ -275,6 +263,7 @@ public final class RuntimeStore {
     private var hasPendingHistoryPersistence = false
 
     public init(
+        featureFlags: DevBarFeatureFlags = .default,
         preferencesStore: any PreferencesPersisting = PreferencesStore(),
         repoIndex: WorkspaceRepoIndex = WorkspaceRepoIndex(),
         portProbe: any PortProbing = PortProbe(),
@@ -288,6 +277,7 @@ public final class RuntimeStore {
         closedPollInterval: TimeInterval = RuntimeStore.defaultClosedPollInterval,
         dateProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
+        self.featureFlags = featureFlags
         self.preferencesStore = preferencesStore
         self.repoIndex = repoIndex
         self.portProbe = portProbe
@@ -631,6 +621,7 @@ public final class RuntimeStore {
     }
 
     public func recordPortHistory(for ports: [ListeningPort], at timestamp: Date = Date()) {
+        guard featureFlags.isProcessHistoryEnabled else { return }
         var byID = Dictionary(uniqueKeysWithValues: preferences.portHistory.map { ($0.id, $0) })
         var didMutateInMemory = false
         var needsDiskPersist = false
@@ -1634,6 +1625,7 @@ public final class RuntimeStore {
             if !isGroupExpanded(groupID, kind: .project) {
                 setGroupExpanded(groupID, true)
             }
+            consoleTab = .dev
             selectedConsoleItems = [.savedProcess(projectID: project.id, processID: process.id)]
             openConsoleWindow()
             return
@@ -1641,10 +1633,13 @@ public final class RuntimeStore {
         if let livePort = matchingLivePort(for: process) {
             openConsole(for: livePort)
         } else if let sup = matchingSupervisedProcess(for: process), let pid = sup.pid, pid > 0 {
+            consoleTab = .dev
             openConsole(for: .hostProcess(pid: pid))
         } else if let liveProc = matchingLiveProcess(for: process), liveProc.pid > 0 {
+            consoleTab = .dev
             openConsole(for: .hostProcess(pid: liveProc.pid))
         } else {
+            consoleTab = .dev
             openConsoleWindow()
         }
     }
@@ -1736,8 +1731,10 @@ public final class RuntimeStore {
         if let port = row.livePort {
             openConsole(for: port)
         } else if let sup = row.supervisedProcess, let pid = sup.pid, pid > 0 {
+            consoleTab = .dev
             openConsole(for: .hostProcess(pid: pid))
         } else {
+            consoleTab = row.isDocker ? .docker : .dev
             openConsoleWindow()
         }
     }
@@ -1881,53 +1878,58 @@ public final class RuntimeStore {
     }
 
     public var popoverProjection: PopoverRuntimeProjection {
-        let showDocker = preferences.showDockerItems
-        let runningOnly = preferences.showRunningOnly
+        let tab = selectedPopoverTab
+        let historyEnabled = featureFlags.isProcessHistoryEnabled
+        let runningOnly = historyEnabled && preferences.showRunningOnly
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let now = dateProvider()
 
         let allSavedProcesses = preferences.savedProjects.flatMap(\.processes)
 
-        // 1. Saved Projects first
-        let projectedProjects: [SavedProjectProjection] = preferences.savedProjects.compactMap { project in
-            var processStates = project.processes.map { proc in
-                SavedProjectProcessRuntimeState(
-                    process: proc,
-                    livePort: matchingLivePort(for: proc),
-                    liveProcess: matchingLiveProcess(for: proc),
-                    supervisedProcess: matchingSupervisedProcess(for: proc)
-                )
-            }
-            if !showDocker {
-                processStates = processStates.filter { !$0.isDocker }
-            }
-            if !trimmed.isEmpty {
-                let projectMatches = project.name.lowercased().contains(trimmed)
-                if !projectMatches {
-                    processStates = processStates.filter { state in
-                        Self.savedProcessState(state, matchesQuery: trimmed)
-                    }
-                    guard !processStates.isEmpty else {
-                        return nil
+        // 1. Saved Projects first (Dev tab only)
+        let projectedProjects: [SavedProjectProjection]
+        if tab == .dev {
+            projectedProjects = preferences.savedProjects.compactMap { project in
+                var processStates = project.processes.map { proc in
+                    SavedProjectProcessRuntimeState(
+                        process: proc,
+                        livePort: matchingLivePort(for: proc),
+                        liveProcess: matchingLiveProcess(for: proc),
+                        supervisedProcess: matchingSupervisedProcess(for: proc)
+                    )
+                }
+                if !trimmed.isEmpty {
+                    let projectMatches = project.name.lowercased().contains(trimmed)
+                    if !projectMatches {
+                        processStates = processStates.filter { state in
+                            Self.savedProcessState(state, matchesQuery: trimmed)
+                        }
+                        guard !processStates.isEmpty else {
+                            return nil
+                        }
                     }
                 }
+                return SavedProjectProjection(project: project, processes: processStates)
             }
-            return SavedProjectProjection(project: project, processes: processStates)
+        } else {
+            projectedProjects = []
         }
 
-        // 2. Unified History below Saved Projects (live + stopped, omitting Saved Project owned items)
-        let historyByID = Dictionary(uniqueKeysWithValues: preferences.portHistory.map { ($0.id, $0) })
+        // 2. Active ports for the selected tab (+ stopped history rows when feature flag is enabled)
+        let historyByID = historyEnabled
+            ? Dictionary(uniqueKeysWithValues: preferences.portHistory.map { ($0.id, $0) })
+            : [:]
         var matchedHistoryIDs = Set<String>()
         var historyRows: [HistoryRowProjection] = []
 
-        for port in allCombinedPorts where port.tier != .systemNoise {
+        for port in allCombinedPorts {
             if allSavedProcesses.contains(where: { Self.savedProcess($0, matchesPort: port) }) {
                 continue
             }
-            let isDocker = PortClassifier.isDockerPort(port)
-            if !showDocker && isDocker {
+            guard PortClassifier.tab(for: port) == tab else {
                 continue
             }
+            let isDocker = PortClassifier.isDockerPort(port)
 
             let key = Self.historyKey(for: port)
             matchedHistoryIDs.insert(key)
@@ -1954,38 +1956,41 @@ public final class RuntimeStore {
             )
         }
 
-        let activeSupervised = supervisedProcesses.filter { $0.state == .running || $0.state == .starting }
-        for item in preferences.portHistory where !matchedHistoryIDs.contains(item.id) {
-            if allSavedProcesses.contains(where: { Self.savedProcess($0, matchesHistoryItem: item) }) {
-                continue
-            }
-            if !showDocker && item.isDocker {
-                continue
-            }
+        if historyEnabled {
+            let activeSupervised = supervisedProcesses.filter { $0.state == .running || $0.state == .starting }
+            for item in preferences.portHistory where !matchedHistoryIDs.contains(item.id) {
+                if allSavedProcesses.contains(where: { Self.savedProcess($0, matchesHistoryItem: item) }) {
+                    continue
+                }
+                let itemTab: RuntimeTab = item.isDocker ? .docker : .dev
+                guard itemTab == tab else {
+                    continue
+                }
 
-            let matchingSup = activeSupervised.first { proc in
-                matchesSupervisedProcess(proc, historyItem: item)
-            }
-            let isRunning = (matchingSup != nil)
-            if runningOnly && !isRunning {
-                continue
-            }
+                let matchingSup = activeSupervised.first { proc in
+                    matchesSupervisedProcess(proc, historyItem: item)
+                }
+                let isRunning = (matchingSup != nil)
+                if runningOnly && !isRunning {
+                    continue
+                }
 
-            historyRows.append(
-                HistoryRowProjection(
-                    id: item.id,
-                    port: item.port,
-                    processName: item.processName,
-                    command: item.command,
-                    workingDirectory: item.workingDirectory,
-                    isDocker: item.isDocker,
-                    isRunning: isRunning,
-                    lastSeenAt: item.lastSeenAt,
-                    livePort: nil,
-                    supervisedProcess: matchingSup,
-                    historyItem: item
+                historyRows.append(
+                    HistoryRowProjection(
+                        id: item.id,
+                        port: item.port,
+                        processName: item.processName,
+                        command: item.command,
+                        workingDirectory: item.workingDirectory,
+                        isDocker: item.isDocker,
+                        isRunning: isRunning,
+                        lastSeenAt: item.lastSeenAt,
+                        livePort: nil,
+                        supervisedProcess: matchingSup,
+                        historyItem: item
+                    )
                 )
-            )
+            }
         }
 
         if !trimmed.isEmpty {
@@ -2005,9 +2010,9 @@ public final class RuntimeStore {
             return lhs.id < rhs.id
         }
 
-        // 3. Compose stacks (only when Show Docker is enabled)
+        // 3. Compose stacks (Docker tab only)
         var visibleStacks: [ComposeStack] = []
-        if showDocker {
+        if tab == .docker {
             visibleStacks = mergedComposeStacks().filter { stack in
                 if runningOnly {
                     let stackRunning = stack.status == .running || stack.status == .partial || stack.status == .transitioning
@@ -2071,6 +2076,7 @@ public final class RuntimeStore {
     }
 
     public var consoleSavedProjects: [SavedProjectProjection] {
+        guard consoleTab == .dev else { return [] }
         let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return preferences.savedProjects.compactMap { project in
             var processStates = project.processes.map { proc in
@@ -2207,7 +2213,9 @@ public final class RuntimeStore {
         let ownedPIDs = savedProjectOwnedPIDs()
         let scoped = sortConsoleProcesses(scopedConsoleProcesses()).filter { !ownedPIDs.contains($0.pid) }
         let visibleProcesses = showIgnoredConsoleItems ? scoped : scoped.filter { !isIgnored($0) }
-        let visibleContainers = showIgnoredConsoleItems ? allConsoleContainers : allConsoleContainers.filter { !isIgnored($0) }
+        let visibleContainers: [ConsoleSidebarContainerItem] = consoleTab == .docker
+            ? (showIgnoredConsoleItems ? allConsoleContainers : allConsoleContainers.filter { !isIgnored($0) })
+            : []
         let base = buildRuntimeLayout(
             processes: visibleProcesses,
             containers: visibleContainers,
@@ -2668,9 +2676,46 @@ public final class RuntimeStore {
     }
 
     public func openConsole(for target: ConsoleTarget) {
+        if let targetTab = inferredConsoleTab(for: target) {
+            consoleTab = targetTab
+        }
         expandGroup(containing: target)
         selectedConsoleTarget = target
         onOpenConsoleWindow?()
+    }
+
+    private func consoleTab(
+        for process: SystemProcess,
+        hostPortsByPID: [Int32: [ListeningPort]]
+    ) -> RuntimeTab {
+        let match = WorkspaceRepoIndex.match(
+            forWorkingDirectory: process.workingDirectory,
+            in: repositories
+        )
+        return PortClassifier.tab(
+            for: process,
+            hostPortsByPID: hostPortsByPID,
+            workspaceMatch: match
+        )
+    }
+
+    private func inferredConsoleTab(for target: ConsoleTarget) -> RuntimeTab? {
+        switch target {
+        case .container:
+            return .docker
+        case let .hostProcess(pid):
+            let hostPortsByPID = Dictionary(grouping: hostPorts, by: \.pid)
+            if let proc = resolveHostProcess(pid: pid) {
+                return consoleTab(for: proc, hostPortsByPID: hostPortsByPID)
+            }
+            if let port = hostPorts.first(where: { $0.pid == pid }) {
+                return PortClassifier.tab(for: port)
+            }
+            if supervisedProcesses.contains(where: { $0.pid == pid }) {
+                return .dev
+            }
+            return nil
+        }
     }
 
     private func expandGroup(containing target: ConsoleTarget) {
@@ -2710,6 +2755,7 @@ public final class RuntimeStore {
     }
 
     public func openConsole(for port: ListeningPort) {
+        consoleTab = PortClassifier.tab(for: port)
         if port.source == .composeService {
             if let containerTarget = resolveContainerTarget(for: port) {
                 openConsole(for: containerTarget)
@@ -2726,6 +2772,7 @@ public final class RuntimeStore {
     }
 
     public func openConsole(for stack: ComposeStack, service: ComposeServiceInstance? = nil) {
+        consoleTab = .docker
         if let targetService = service ?? stack.services.first {
             openConsole(
                 for: .container(
@@ -2747,14 +2794,12 @@ public final class RuntimeStore {
     }
 
     private func scopedConsoleProcesses() -> [SystemProcess] {
-        let currentUID = currentUIDProvider()
-        switch consoleScope {
-        case .all:
-            return allProcesses
-        case .user:
-            return allProcesses.filter { $0.uid == currentUID }
-        case .portsAndContainers:
-            return allProcesses.filter { !$0.listeningPorts.isEmpty || $0.isSupervised }
+        let hostPortsByPID = Dictionary(grouping: hostPorts, by: \.pid)
+        return allProcesses.filter { proc in
+            guard !proc.listeningPorts.isEmpty || proc.isSupervised else {
+                return false
+            }
+            return consoleTab(for: proc, hostPortsByPID: hostPortsByPID) == consoleTab
         }
     }
 
@@ -2842,6 +2887,7 @@ public final class RuntimeStore {
     }
 
     public var filteredConsoleContainers: [ConsoleSidebarContainerItem] {
+        guard consoleTab == .docker else { return [] }
         let items = showIgnoredConsoleItems ? allConsoleContainers : allConsoleContainers.filter { !isIgnored($0) }
         let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return items }

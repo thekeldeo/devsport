@@ -19,7 +19,7 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
 }
 
 @MainActor
-@Test func runtimeStoreFilterProjectionsHideDockerByDefaultAndCombineFilters() async throws {
+@Test func runtimeStorePopoverProjectionTabsAndDisabledHistoryByDefault() async throws {
     let tempBase = FileManager.default.temporaryDirectory
         .appendingPathComponent("devbar-filter-proj-\(UUID().uuidString)", isDirectory: true)
     let webDir = tempBase.appendingPathComponent("web", isDirectory: true)
@@ -55,7 +55,6 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
         firstSeenAt: Date(timeIntervalSince1970: 1_700_000_020),
         lastSeenAt: Date(timeIntervalSince1970: 1_700_000_090)
     )
-    // Duplicate of savedStopped in history: must be omitted from History
     let ownedStoppedHistory = PortHistoryItem(
         port: 9100,
         processName: "python3",
@@ -102,11 +101,21 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
         executablePath: "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
         workingDirectory: "/"
     )
+    let figmaProc = RawProcessInfo(
+        pid: 104,
+        ppid: 1,
+        pgid: 104,
+        uid: 501,
+        name: "Figma",
+        executablePath: "/Applications/Figma.app/Contents/MacOS/Figma",
+        workingDirectory: "/"
+    )
 
     let probe = StubFilterPortProbe(listenerSamples: [
         RawPortSample(port: 5173, process: liveOwnedPortProc, cpuPercent: 1.0),
         RawPortSample(port: 3001, process: liveUnownedDevProc, cpuPercent: 2.0),
-        RawPortSample(port: 54320, process: dockerBackendProxyProc, cpuPercent: 0.5)
+        RawPortSample(port: 54320, process: dockerBackendProxyProc, cpuPercent: 0.5),
+        RawPortSample(port: 44950, process: figmaProc, cpuPercent: 0.3)
     ])
 
     let clockNow = Date(timeIntervalSince1970: 1_700_000_200)
@@ -138,57 +147,123 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
 
     await store.applyComposeSnapshot(stacks: [composeStack], ports: [composePort], daemonOnline: true)
 
-    // 1. Default preferences: Docker OFF, Running only OFF
-    #expect(store.showDockerItems == false)
-    #expect(store.showRunningOnly == false)
+    // 1. Default tab is .dev and history feature flag is disabled
+    #expect(store.selectedPopoverTab == .dev)
+    #expect(store.featureFlags.isProcessHistoryEnabled == false)
 
-    let defaultProj = store.popoverProjection
-    // Saved projects come first and match :5173 live, :9100 stopped
-    #expect(defaultProj.savedProjects.count == 1)
-    #expect(defaultProj.savedProjects.first?.project.id == savedProject.id)
-    #expect(defaultProj.savedProjects.first?.runningCount == 1)
+    let devProj = store.popoverProjection
+    #expect(devProj.savedProjects.count == 1)
+    #expect(devProj.savedProjects.first?.project.id == savedProject.id)
+    #expect(devProj.savedProjects.first?.runningCount == 1)
+    // Only live unowned Dev port (:3001); omits :5173 (saved), :4000 (stopped history), Docker, and Other
+    #expect(devProj.historyItems.map(\.port) == [3001])
+    #expect(devProj.historyItems.allSatisfy { $0.isRunning })
+    #expect(devProj.composeStacks.isEmpty)
 
-    // History omits :5173 (live saved), :9100 (stopped saved), :5432 (docker compose), :6379 (docker history), :54320 (docker proxy)
-    // Remaining history: :3001 (live) first, then :4000 (stopped)
-    #expect(defaultProj.historyItems.map(\.port) == [3001, 4000])
-    #expect(defaultProj.historyItems.map(\.isRunning) == [true, false])
-    #expect(defaultProj.composeStacks.isEmpty)
-
-    // Search for hidden Docker item while Docker filter is OFF -> must stay hidden
+    // Search in Dev tab does not leak Docker or Other items
     store.searchQuery = "5432"
     #expect(store.popoverProjection.historyItems.isEmpty)
     #expect(store.popoverProjection.composeStacks.isEmpty)
+    store.searchQuery = "Figma"
+    #expect(store.popoverProjection.historyItems.isEmpty)
     store.searchQuery = ""
 
-    // 2. Toggle Show Docker ON -> persists and reveals Docker items + Compose stack
-    store.showDockerItems = true
-    #expect(prefsStore.load().showDockerItems == true)
+    // 2. Switch to Docker tab -> hides Saved Projects, shows Compose stacks + Docker ports (compose + proxy), omits stopped Docker history
+    store.selectedPopoverTab = .docker
+    let dockerProj = store.popoverProjection
+    #expect(dockerProj.savedProjects.isEmpty)
+    #expect(dockerProj.composeStacks.map(\.projectName) == ["infra"])
+    #expect(Set(dockerProj.historyItems.map(\.port)) == [5432, 54320])
+    #expect(dockerProj.historyItems.allSatisfy { $0.isDocker && $0.isRunning })
 
-    let withDocker = store.popoverProjection
-    #expect(withDocker.composeStacks.map(\.projectName) == ["infra"])
-    // Live items (:3001, :5432) sorted before stopped items (:6379, :4000), each by lastSeenAt desc
-    #expect(withDocker.historyItems.map(\.port) == [3001, 5432, 6379, 4000])
-    #expect(withDocker.historyItems.contains { $0.port == 5432 && $0.isDocker && $0.isRunning })
-    #expect(withDocker.historyItems.contains { $0.port == 6379 && $0.isDocker && !$0.isRunning })
-
-    // Search for "5432" now reveals Docker item
-    store.searchQuery = "5432"
-    #expect(store.popoverProjection.historyItems.map(\.port) == [5432])
-    #expect(store.popoverProjection.composeStacks.map(\.projectName) == ["infra"])
+    store.searchQuery = "54320"
+    #expect(store.popoverProjection.historyItems.map(\.port) == [54320])
     store.searchQuery = ""
 
-    // 3. Toggle Running only ON -> hides stopped History items while keeping Saved Projects
+    // 3. Switch to Other tab -> hides Saved Projects and Compose stacks, shows non-Docker system/app ports (:44950 Figma)
+    store.selectedPopoverTab = .other
+    let otherProj = store.popoverProjection
+    #expect(otherProj.savedProjects.isEmpty)
+    #expect(otherProj.composeStacks.isEmpty)
+    #expect(otherProj.historyItems.map(\.port) == [44950])
+    #expect(otherProj.historyItems.first?.processName == "Figma")
+}
+
+@MainActor
+@Test func runtimeStorePopoverProjectionIncludesStoppedHistoryWhenFeatureFlagEnabled() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-filter-history-on-\(UUID().uuidString)", isDirectory: true)
+    let webDir = tempBase.appendingPathComponent("web", isDirectory: true)
+    let otherDir = tempBase.appendingPathComponent("other", isDirectory: true)
+    try FileManager.default.createDirectory(at: webDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let savedWeb = SavedProjectProcess(name: "web", command: "pnpm dev", workingDirectory: webDir.path, port: 5173)
+    let savedProject = SavedProject(name: "My SaaS", processes: [savedWeb])
+
+    let stoppedHostHistory = PortHistoryItem(
+        port: 4000,
+        processName: "go",
+        command: "go run ./cmd/server",
+        workingDirectory: otherDir.path,
+        isDocker: false,
+        firstSeenAt: Date(timeIntervalSince1970: 1_700_000_010),
+        lastSeenAt: Date(timeIntervalSince1970: 1_700_000_050)
+    )
+    let stoppedDockerHistory = PortHistoryItem(
+        port: 6379,
+        processName: "redis (compose)",
+        command: nil,
+        workingDirectory: otherDir.path,
+        isDocker: true,
+        firstSeenAt: Date(timeIntervalSince1970: 1_700_000_020),
+        lastSeenAt: Date(timeIntervalSince1970: 1_700_000_090)
+    )
+    try prefsStore.save(
+        AppPreferences(
+            savedProjects: [savedProject],
+            portHistory: [stoppedHostHistory, stoppedDockerHistory]
+        )
+    )
+
+    let liveDevProc = RawProcessInfo(
+        pid: 102,
+        ppid: 1,
+        pgid: 102,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: otherDir.path,
+        commandLine: "node live-api.js"
+    )
+    let probe = StubFilterPortProbe(listenerSamples: [
+        RawPortSample(port: 3001, process: liveDevProc, cpuPercent: 2.0)
+    ])
+
+    let store = RuntimeStore(
+        featureFlags: DevBarFeatureFlags(isProcessHistoryEnabled: true),
+        preferencesStore: prefsStore,
+        portProbe: probe,
+        dateProvider: { Date(timeIntervalSince1970: 1_700_000_200) }
+    )
+    await store.refreshNow()
+
+    // Dev tab includes live :3001 and stopped :4000
+    #expect(store.popoverProjection.historyItems.map(\.port) == [3001, 4000])
+    #expect(store.popoverProjection.historyItems.map(\.isRunning) == [true, false])
+
+    // Docker tab includes stopped Docker history :6379
+    store.selectedPopoverTab = .docker
+    #expect(store.popoverProjection.historyItems.map(\.port) == [6379])
+    #expect(store.popoverProjection.historyItems.map(\.isRunning) == [false])
+
+    // Running only hides stopped history rows in both tabs while keeping Saved Projects in Dev
     store.showRunningOnly = true
-    #expect(prefsStore.load().showRunningOnly == true)
+    #expect(store.popoverProjection.historyItems.isEmpty)
 
-    let runningOnlyProj = store.popoverProjection
-    #expect(runningOnlyProj.savedProjects.count == 1)
-    #expect(runningOnlyProj.savedProjects.first?.processes.count == 2)
-    #expect(runningOnlyProj.historyItems.allSatisfy { $0.isRunning })
-    #expect(!runningOnlyProj.historyItems.contains { $0.port == 4000 || $0.port == 6379 })
-
-    // 4. Reloading store restores persisted filter toggles
-    let reloaded = RuntimeStore(preferencesStore: prefsStore, portProbe: probe)
-    #expect(reloaded.showDockerItems == true)
-    #expect(reloaded.showRunningOnly == true)
+    store.selectedPopoverTab = .dev
+    #expect(store.popoverProjection.savedProjects.count == 1)
+    #expect(store.popoverProjection.historyItems.map(\.port) == [3001])
 }

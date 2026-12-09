@@ -40,8 +40,8 @@ struct ProcessConsoleWindowView: View {
     private var sidebarView: some View {
         VStack(spacing: M3Spacing.sm) {
             M3SegmentedControl(
-                options: Array(ConsoleProcessScope.allCases),
-                selection: $store.consoleScope,
+                options: Array(RuntimeTab.allCases),
+                selection: $store.consoleTab,
                 title: \.displayName
             )
 
@@ -162,15 +162,15 @@ struct ProcessConsoleWindowView: View {
 
                 if savedProjects.isEmpty && layout.projects.isEmpty && layout.other.isEmpty {
                     VStack(spacing: M3Spacing.xs) {
-                        Image(systemName: queryActive ? "line.3.horizontal.decrease.circle" : "terminal")
+                        Image(systemName: queryActive ? "line.3.horizontal.decrease.circle" : store.consoleTab.systemImage)
                             .font(.system(size: 20))
                             .foregroundStyle(M3Color.onSurfaceVariant.opacity(0.65))
-                        Text(queryActive ? "No matching processes" : "No processes in \(store.consoleScope.displayName)")
+                        Text(queryActive ? "No matching processes" : "No processes in \(store.consoleTab.displayName)")
                             .font(M3Typography.labelMedium)
                             .foregroundStyle(M3Color.onSurface)
                         Text(queryActive
                              ? "Try clearing the search query."
-                             : "Switch scope or create a Saved Project to get started.")
+                             : "Switch tabs or create a Saved Project to get started.")
                             .font(M3Typography.bodySmall)
                             .foregroundStyle(M3Color.onSurfaceVariant)
                             .multilineTextAlignment(.center)

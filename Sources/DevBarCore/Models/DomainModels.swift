@@ -1,5 +1,37 @@
 import Foundation
 
+public enum RuntimeTab: String, CaseIterable, Equatable, Hashable, Sendable {
+    case dev
+    case docker
+    case other
+
+    public var displayName: String {
+        switch self {
+        case .dev: return "Dev"
+        case .docker: return "Docker"
+        case .other: return "Other"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .dev: return "terminal"
+        case .docker: return "shippingbox"
+        case .other: return "macwindow"
+        }
+    }
+}
+
+public struct DevBarFeatureFlags: Equatable, Sendable {
+    public var isProcessHistoryEnabled: Bool
+
+    public static let `default` = DevBarFeatureFlags()
+
+    public init(isProcessHistoryEnabled: Bool = false) {
+        self.isProcessHistoryEnabled = isProcessHistoryEnabled
+    }
+}
+
 public enum PortTier: String, Codable, CaseIterable, Comparable, Sendable {
     case workspaceOwned
     case unattachedDev

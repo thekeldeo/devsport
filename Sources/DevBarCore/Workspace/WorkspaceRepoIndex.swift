@@ -160,6 +160,16 @@ public actor WorkspaceRepoIndex {
         return true
     }
 
+    public nonisolated static func match(
+        forWorkingDirectory rawPath: String?,
+        in repos: [WorkspaceRepo]
+    ) -> WorkspaceMatch? {
+        guard let rawPath, !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return findLongestWorktreeMatch(for: CanonicalPath.resolve(rawPath), in: repos)
+    }
+
     private static func findLongestWorktreeMatch<C: Collection>(
         for targetPath: String,
         in repos: C

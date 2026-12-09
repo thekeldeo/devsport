@@ -350,7 +350,7 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
                 ppid: 1,
                 pgid: 2002,
                 uid: 501,
-                name: "admin",
+                name: "pnpm",
                 workingDirectory: webDir.path,
                 commandLine: "pnpm admin"
             ),
@@ -376,7 +376,7 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
                 ppid: 1,
                 pgid: 2002,
                 uid: 501,
-                name: "admin",
+                name: "pnpm",
                 workingDirectory: webDir.path,
                 commandLine: "pnpm admin"
             ),
@@ -405,15 +405,15 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
         currentUIDProvider: { 501 }
     )
     store.setConsoleWindowOpen(true)
-    store.consoleScope = .all
+    store.consoleTab = .dev
     await store.refreshNow()
 
-    // Before saving: webDir has 2 processes in projects, portless python3 (pid 2003) is in other
+    // Before saving: webDir has 2 listening processes in projects; portless unsupervised python3 (pid 2003) is excluded from consoleRuntimeLayout
     #expect(store.consoleRuntimeLayout.projects.count == 1)
     let initialWebGroup = try #require(store.consoleRuntimeLayout.projects.first { $0.title == "web" })
     #expect(initialWebGroup.processes.map(\.pid).sorted() == [2001, 2002])
     #expect(initialWebGroup.shouldFlattenInConsoleSidebar == false)
-    #expect(store.consoleRuntimeLayout.other.flatMap(\.processes).contains { $0.pid == 2003 } == true)
+    #expect(store.consoleRuntimeLayout.other.flatMap(\.processes).contains { $0.pid == 2003 } == false)
 
     // 1. Save one process from webDir (pid 2001) while it is selected -> transitions selection and leaves only 2002 in webDir (which now flattens)
     let proc2001 = try #require(store.resolveHostProcess(pid: 2001))
@@ -472,5 +472,5 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
     #expect(webGroupAfterRemove.processes.map(\.pid) == [2001])
 
     store.deleteSavedProject(id: savedWorker.id)
-    #expect(store.consoleRuntimeLayout.other.flatMap(\.processes).contains { $0.pid == 2003 } == true)
+    #expect(store.consoleRuntimeLayout.other.flatMap(\.processes).contains { $0.pid == 2003 } == false)
 }

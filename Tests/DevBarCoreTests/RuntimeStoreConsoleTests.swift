@@ -132,39 +132,61 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
 @MainActor
 @Test func runtimeStoreConsoleSidebarScopeSearchSortAndContainers() async throws {
     let probe = SpyConsolePortProbe()
+    let nodeProc = RawProcessInfo(
+        pid: 4821,
+        ppid: 1,
+        pgid: 4821,
+        uid: 501,
+        name: "node",
+        workingDirectory: "/Users/dev/web",
+        commandLine: "pnpm dev",
+        memoryBytes: 300_000_000
+    )
+    let redisProc = RawProcessInfo(
+        pid: 4822,
+        ppid: 1,
+        pgid: 4822,
+        uid: 501,
+        name: "redis-server",
+        executablePath: "/opt/homebrew/bin/redis-server",
+        workingDirectory: "/opt/homebrew/var",
+        memoryBytes: 120_000_000
+    )
+    let dockerProxyProc = RawProcessInfo(
+        pid: 4900,
+        ppid: 1,
+        pgid: 4900,
+        uid: 501,
+        name: "com.docker.backend",
+        executablePath: "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
+        workingDirectory: "/",
+        memoryBytes: 600_000_000
+    )
+    let figmaProc = RawProcessInfo(
+        pid: 5100,
+        ppid: 1,
+        pgid: 5100,
+        uid: 501,
+        name: "Figma",
+        executablePath: "/Applications/Figma.app/Contents/MacOS/Figma",
+        workingDirectory: "/",
+        memoryBytes: 450_000_000
+    )
     probe.listenerSamples = [
-        RawPortSample(
-            port: 3000,
-            process: RawProcessInfo(
-                pid: 4821,
-                ppid: 1,
-                pgid: 4821,
-                uid: 501,
-                name: "node",
-                workingDirectory: "/Users/dev/web",
-                commandLine: "pnpm dev"
-            ),
-            cpuPercent: 8.5
-        )
+        RawPortSample(port: 3000, process: nodeProc, cpuPercent: 8.5),
+        RawPortSample(port: 6379, process: redisProc, cpuPercent: 2.0),
+        RawPortSample(port: 54320, process: dockerProxyProc, cpuPercent: 1.5),
+        RawPortSample(port: 44950, process: figmaProc, cpuPercent: 3.0)
     ]
     probe.allProcessSamples = [
         RawProcessSample(
             process: RawProcessInfo(pid: 88, ppid: 0, pgid: 88, uid: 0, name: "WindowServer"),
             cpuPercent: 14.0
         ),
-        RawProcessSample(
-            process: RawProcessInfo(
-                pid: 4821,
-                ppid: 1,
-                pgid: 4821,
-                uid: 501,
-                name: "node",
-                workingDirectory: "/Users/dev/web",
-                commandLine: "pnpm dev",
-                memoryBytes: 300_000_000
-            ),
-            cpuPercent: 8.5
-        ),
+        RawProcessSample(process: nodeProc, cpuPercent: 8.5),
+        RawProcessSample(process: redisProc, cpuPercent: 2.0),
+        RawProcessSample(process: dockerProxyProc, cpuPercent: 1.5),
+        RawProcessSample(process: figmaProc, cpuPercent: 3.0),
         RawProcessSample(
             process: RawProcessInfo(
                 pid: 900,
@@ -183,7 +205,11 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
         portProbe: probe,
         currentUIDProvider: { 501 }
     )
-    #expect(store.consoleScope == .portsAndContainers)
+    _ = store.createSavedProject(
+        name: "My SaaS",
+        processes: [SavedProjectProcess(name: "api", command: "npm start", workingDirectory: "/Users/dev/api", port: 4000)]
+    )
+    #expect(store.consoleTab == .dev)
     store.setConsoleWindowOpen(true)
     await store.applyComposeSnapshot(
         stacks: [
@@ -200,55 +226,53 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
         daemonOnline: true
     )
 
-    // 0. Default scope is Ports & Docker and excludes non-port processes
-    #expect(store.consoleScope == .portsAndContainers)
-    #expect(store.filteredConsoleProcesses.map(\.pid) == [4821])
-    #expect(store.filteredConsoleContainers.map(\.serviceName) == ["postgres"])
+    // 0. Default tab is .dev, excludes non-listening processes (88, 900), Docker items, and Other app ports
+    #expect(store.consoleTab == .dev)
+    #expect(store.consoleSavedProjects.map(\.project.name) == ["My SaaS"])
+    #expect(store.filteredConsoleProcesses.map(\.pid) == [4821, 4822])
+    #expect(store.filteredConsoleContainers.isEmpty)
 
-    // 1. All scope sorted by CPU descending
-    store.consoleScope = .all
-    store.consoleSortOrder = .cpu
-    #expect(store.filteredConsoleProcesses.map(\.pid) == [88, 4821, 900])
-
-    // 2. User scope excludes UID 0 WindowServer
-    store.consoleScope = .user
-    #expect(store.filteredConsoleProcesses.map(\.pid) == [4821, 900])
-
-    // 3. Ports & Docker scope shows port-owning processes
-    store.consoleScope = .portsAndContainers
-    #expect(store.filteredConsoleProcesses.map(\.pid) == [4821])
-    #expect(store.filteredConsoleContainers.map(\.serviceName) == ["postgres"])
-
-    // 4. Sort by memory, name, pid under .all
-    store.consoleScope = .all
+    // 1. Sort by memory, name, pid within .dev tab
     store.consoleSortOrder = .memory
-    #expect(store.filteredConsoleProcesses.first?.pid == 900)
+    #expect(store.filteredConsoleProcesses.map(\.pid) == [4821, 4822])
     store.consoleSortOrder = .name
-    #expect(store.filteredConsoleProcesses.map(\.name) == ["Finder", "node", "WindowServer"])
+    #expect(store.filteredConsoleProcesses.map(\.name) == ["node", "redis-server"])
     store.consoleSortOrder = .pid
-    #expect(store.filteredConsoleProcesses.map(\.pid) == [88, 900, 4821])
+    #expect(store.filteredConsoleProcesses.map(\.pid) == [4821, 4822])
 
-    // 5. Search by PID, name, port, and container service
+    // 2. Search within .dev does not leak Docker or Other items
+    store.consoleSearchQuery = "postgres"
+    #expect(store.filteredConsoleProcesses.isEmpty)
+    #expect(store.filteredConsoleContainers.isEmpty)
+    store.consoleSearchQuery = "Figma"
+    #expect(store.filteredConsoleProcesses.isEmpty)
+
     store.consoleSearchQuery = "4821"
     #expect(store.filteredConsoleProcesses.map(\.pid) == [4821])
     #expect(store.consoleRuntimeLayout.projects.map(\.title) == ["web"])
     #expect(store.consoleRuntimeLayout.projects.first?.processes.map(\.pid) == [4821])
     #expect(store.consoleRuntimeLayout.other.isEmpty)
+    store.consoleSearchQuery = ""
+
+    // 3. Docker tab omits Saved Projects, shows containers + Docker proxy ports
+    store.consoleTab = .docker
+    #expect(store.consoleSavedProjects.isEmpty)
+    #expect(store.filteredConsoleProcesses.map(\.pid) == [4900])
+    #expect(store.filteredConsoleContainers.map(\.serviceName) == ["postgres"])
 
     store.consoleSearchQuery = "postgres"
     #expect(store.filteredConsoleProcesses.isEmpty)
     #expect(store.filteredConsoleContainers.map(\.containerID) == ["pg-1"])
     #expect(store.consoleRuntimeLayout.projects.map(\.title) == ["web"])
     #expect(store.consoleRuntimeLayout.projects.first?.containers.map(\.containerID) == ["pg-1"])
-    #expect(store.consoleRuntimeLayout.other.isEmpty)
-
-    // 6. Console layout applies scope before grouping and sort order within groups
     store.consoleSearchQuery = ""
-    store.consoleScope = .user
-    store.consoleSortOrder = .pid
-    let userLayout = store.consoleRuntimeLayout
-    #expect(userLayout.projects.map(\.title) == ["web"])
-    #expect(userLayout.other.map(\.title) == ["Finder"])
+
+    // 4. Other tab omits Saved Projects and containers, shows Other app listening ports (Figma)
+    store.consoleTab = .other
+    #expect(store.consoleSavedProjects.isEmpty)
+    #expect(store.filteredConsoleContainers.isEmpty)
+    #expect(store.filteredConsoleProcesses.map(\.pid) == [5100])
+    #expect(store.consoleRuntimeLayout.other.map(\.title) == ["Figma"])
 }
 
 @MainActor
@@ -282,9 +306,11 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
 
     let hostPort = ListeningPort(port: 3000, pid: 4821, processName: "node", tier: .workspaceOwned)
     store.setConsoleWindowOpen(true)
+    store.consoleTab = .other
     store.openConsole(for: hostPort)
 
     #expect(openCallbackInvokedCount == 1)
+    #expect(store.consoleTab == .dev)
     #expect(store.selectedConsoleTarget == .hostProcess(pid: 4821))
 
     for _ in 0..<40 {
@@ -334,7 +360,21 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     )
     store.openConsole(for: composePort)
     #expect(openCallbackInvokedCount == 2)
+    #expect(store.consoleTab == .docker)
     #expect(store.selectedConsoleTarget == .container(containerID: "c-db-1", projectName: "my-saas", serviceName: "postgres"))
+
+    // Deep-link to Other app port switches Console tab to .other
+    let otherPort = ListeningPort(
+        port: 44950,
+        pid: 5100,
+        processName: "Figma",
+        executablePath: "/Applications/Figma.app/Contents/MacOS/Figma",
+        tier: .systemNoise
+    )
+    store.openConsole(for: otherPort)
+    #expect(openCallbackInvokedCount == 3)
+    #expect(store.consoleTab == .other)
+    #expect(store.selectedConsoleTarget == .hostProcess(pid: 5100))
 }
 
 @MainActor
@@ -534,7 +574,8 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     )
 
     probe.listenerSamples = [
-        RawPortSample(port: 3000, process: webProc, cpuPercent: 4.0)
+        RawPortSample(port: 3000, process: webProc, cpuPercent: 4.0),
+        RawPortSample(port: 8000, process: workerProc, cpuPercent: 2.0)
     ]
     probe.allProcessSamples = [
         RawProcessSample(process: webProc, cpuPercent: 4.0),
@@ -549,7 +590,6 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
         portProbe: probe,
         currentUIDProvider: { 501 }
     )
-    store.consoleScope = .all
     store.setConsoleWindowOpen(true)
     await store.applyComposeSnapshot(
         stacks: [
@@ -586,36 +626,46 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     store.ignoreConsoleItems([.hostProcess(pid: 1002)])
     #expect(store.ignoredProcessRules.count == 2)
 
-    let layoutFiltered = store.consoleRuntimeLayout
-    let projectPIDsFiltered = layoutFiltered.projects.flatMap { $0.processes.map(\.pid) }
-    let projectContainersFiltered = layoutFiltered.projects.flatMap { $0.containers.map(\.containerID) }
+    let devLayoutFiltered = store.consoleRuntimeLayout
+    let projectPIDsFiltered = devLayoutFiltered.projects.flatMap { $0.processes.map(\.pid) }
     #expect(projectPIDsFiltered.contains(1001))
     #expect(!projectPIDsFiltered.contains(1002))
+
+    store.consoleTab = .docker
+    let dockerLayoutFiltered = store.consoleRuntimeLayout
+    let projectContainersFiltered = dockerLayoutFiltered.projects.flatMap { $0.containers.map(\.containerID) }
     #expect(projectContainersFiltered == ["c-pg"])
 
     // 3. showIgnoredConsoleItems = true reveals ignored items
     store.showIgnoredConsoleItems = true
-    let layoutRevealed = store.consoleRuntimeLayout
-    let projectPIDsRevealed = layoutRevealed.projects.flatMap { $0.processes.map(\.pid) }
-    let projectContainersRevealed = layoutRevealed.projects.flatMap { $0.containers.map(\.containerID) }
-    #expect(projectPIDsRevealed.contains(1002))
+    let dockerLayoutRevealed = store.consoleRuntimeLayout
+    let projectContainersRevealed = dockerLayoutRevealed.projects.flatMap { $0.containers.map(\.containerID) }
     #expect(Set(projectContainersRevealed) == Set(["c-pg", "c-redis"]))
+
+    store.consoleTab = .dev
+    let devLayoutRevealed = store.consoleRuntimeLayout
+    let projectPIDsRevealed = devLayoutRevealed.projects.flatMap { $0.processes.map(\.pid) }
+    #expect(projectPIDsRevealed.contains(1002))
 
     // 4. unignoreRule(id:) & clearAllIgnoredRules()
     store.showIgnoredConsoleItems = false
     let containerRule = try #require(store.ignoredProcessRules.first { $0.isContainer })
     store.unignoreRule(id: containerRule.id)
     #expect(store.ignoredProcessRules.count == 1)
+    store.consoleTab = .docker
     #expect(Set(store.consoleRuntimeLayout.projects.flatMap { $0.containers.map(\.containerID) }) == Set(["c-pg", "c-redis"]))
 
     store.clearAllIgnoredRules()
     #expect(store.ignoredProcessRules.isEmpty)
+    store.consoleTab = .dev
     #expect(store.consoleRuntimeLayout.projects.flatMap { $0.processes.map(\.pid) }.contains(1002))
 
     // 5. Stopped saved process selection clears selectedConsoleTarget while keeping selectedConsoleItems
     let stoppedProc = SavedProjectProcess(name: "docs", command: "npm run docs", workingDirectory: canonicalProject, port: 4321)
     let savedProj = store.createSavedProject(name: "Docs", processes: [stoppedProc])
+    store.consoleTab = .other
     store.openConsole(forSavedProcess: stoppedProc)
+    #expect(store.consoleTab == .dev)
     #expect(store.selectedConsoleItems == [.savedProcess(projectID: savedProj.id, processID: stoppedProc.id)])
     #expect(store.selectedConsoleTarget == nil)
     #expect(store.selectedSavedProcessState?.state.process.id == stoppedProc.id)

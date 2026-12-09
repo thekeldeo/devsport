@@ -776,3 +776,119 @@ import Testing
     #expect(resolved.rootPID == 9100)
     #expect(resolved.command == "node /Users/dev/api/node_modules/@babel/node/lib/_babel-node ./index.js")
 }
+
+@Test func portClassifierMapsListeningPortsAndProcessesToRuntimeTabs() {
+    let worktree = WorktreeEntry(path: "/Users/dev/web-app", branch: "main", isMainWorktree: true)
+    let repo = WorkspaceRepo(rootPath: "/Users/dev/web-app", worktrees: [worktree])
+    let match = WorkspaceMatch(repo: repo, worktree: worktree)
+
+    // ListeningPort classification
+    let workspacePort = ListeningPort(
+        port: 3000,
+        pid: 1001,
+        processName: "node",
+        tier: .workspaceOwned,
+        workspaceID: worktree.id,
+        repoID: repo.id
+    )
+    #expect(PortClassifier.tab(for: workspacePort) == .dev)
+
+    let unattachedDevPort = ListeningPort(
+        port: 6379,
+        pid: 1002,
+        processName: "redis-server",
+        tier: .unattachedDev
+    )
+    #expect(PortClassifier.tab(for: unattachedDevPort) == .dev)
+
+    let composePort = ListeningPort(
+        port: 5432,
+        pid: 0,
+        processName: "postgres",
+        tier: .workspaceOwned,
+        source: .composeService,
+        composeProjectName: "infra",
+        composeServiceName: "db"
+    )
+    #expect(PortClassifier.tab(for: composePort) == .docker)
+
+    let dockerProxyPort = ListeningPort(
+        port: 8080,
+        pid: 1003,
+        processName: "com.docker.backend",
+        executablePath: "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
+        tier: .systemNoise
+    )
+    #expect(PortClassifier.tab(for: dockerProxyPort) == .docker)
+
+    let otherAppPort = ListeningPort(
+        port: 5000,
+        pid: 1004,
+        processName: "ControlCenter",
+        executablePath: "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter",
+        tier: .systemNoise
+    )
+    #expect(PortClassifier.tab(for: otherAppPort) == .other)
+
+    let figmaPort = ListeningPort(
+        port: 44950,
+        pid: 1005,
+        processName: "Figma",
+        executablePath: "/Applications/Figma.app/Contents/MacOS/Figma",
+        tier: .systemNoise
+    )
+    #expect(PortClassifier.tab(for: figmaPort) == .other)
+
+    // SystemProcess classification
+    let nodeProc = SystemProcess(
+        pid: 2001,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        listeningPorts: [3000]
+    )
+    #expect(PortClassifier.tab(for: nodeProc, hostPortsByPID: [:], workspaceMatch: nil) == .dev)
+
+    let customBinaryInWorkspace = SystemProcess(
+        pid: 2002,
+        name: "my-custom-server",
+        workingDirectory: "/Users/dev/web-app",
+        listeningPorts: [4000]
+    )
+    #expect(PortClassifier.tab(for: customBinaryInWorkspace, hostPortsByPID: [:], workspaceMatch: match) == .dev)
+
+    let supervisedProc = SystemProcess(
+        pid: 2003,
+        name: "custom-supervised",
+        isSupervised: true
+    )
+    #expect(PortClassifier.tab(for: supervisedProc, hostPortsByPID: [:], workspaceMatch: nil) == .dev)
+
+    let dockerProcByPort = SystemProcess(
+        pid: 1003,
+        name: "proxy-worker",
+        listeningPorts: [8080]
+    )
+    #expect(
+        PortClassifier.tab(
+            for: dockerProcByPort,
+            hostPortsByPID: [1003: [dockerProxyPort]],
+            workspaceMatch: nil
+        ) == .docker
+    )
+
+    let orbstackProc = SystemProcess(
+        pid: 2004,
+        name: "OrbStack Helper",
+        executablePath: "/Applications/OrbStack.app/Contents/Frameworks/OrbStack Helper.app/Contents/MacOS/OrbStack Helper",
+        listeningPorts: [9000]
+    )
+    #expect(PortClassifier.tab(for: orbstackProc, hostPortsByPID: [:], workspaceMatch: nil) == .docker)
+
+    let spotifyProc = SystemProcess(
+        pid: 2005,
+        name: "Spotify",
+        executablePath: "/Applications/Spotify.app/Contents/MacOS/Spotify",
+        listeningPorts: [57621]
+    )
+    #expect(PortClassifier.tab(for: spotifyProc, hostPortsByPID: [:], workspaceMatch: nil) == .other)
+}

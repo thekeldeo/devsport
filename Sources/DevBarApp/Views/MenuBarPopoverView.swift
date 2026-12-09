@@ -118,29 +118,37 @@ struct MenuBarPopoverView: View {
 
     private var filterBar: some View {
         HStack(spacing: M3Spacing.xs) {
-            M3FilterChip(
-                title: "Docker",
-                systemImage: "shippingbox",
-                isActive: store.showDockerItems
-            ) {
-                store.showDockerItems.toggle()
-            }
-            .help("Show or hide Docker containers, Compose stacks, and container proxies")
+            M3SegmentedControl(
+                options: Array(RuntimeTab.allCases),
+                selection: $store.selectedPopoverTab,
+                title: \.displayName
+            )
 
-            M3FilterChip(
-                title: "Running only",
-                systemImage: "play.circle",
-                isActive: store.showRunningOnly
-            ) {
-                store.showRunningOnly.toggle()
+            if store.featureFlags.isProcessHistoryEnabled {
+                M3FilterChip(
+                    title: "Running only",
+                    systemImage: "play.circle",
+                    isActive: store.showRunningOnly
+                ) {
+                    store.showRunningOnly.toggle()
+                }
+                .help("Hide stopped history entries")
             }
-            .help("Hide stopped history entries")
-
-            Spacer()
         }
     }
 
     // MARK: - Main Scrollable Content
+
+    private var historyOrPortsSectionTitle: String {
+        if store.featureFlags.isProcessHistoryEnabled {
+            return "History"
+        }
+        switch store.selectedPopoverTab {
+        case .dev: return "Active Ports"
+        case .docker: return "Docker Ports"
+        case .other: return "Other App Ports"
+        }
+    }
 
     private var runtimeContent: some View {
         ScrollView {
@@ -149,10 +157,10 @@ struct MenuBarPopoverView: View {
                 let queryActive = !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
                 if projection.isEmpty {
-                    emptyDevState
+                    emptyTabState
                 }
 
-                // 1. Saved Projects first
+                // 1. Saved Projects first (Dev tab only)
                 if !projection.savedProjects.isEmpty {
                     VStack(alignment: .leading, spacing: M3Spacing.sm) {
                         M3SectionHeader("Saved Projects", count: projection.savedProjects.count)
@@ -163,7 +171,7 @@ struct MenuBarPopoverView: View {
                     }
                 }
 
-                // 2. Docker Compose stacks (shown when Docker filter is enabled)
+                // 2. Docker Compose stacks (Docker tab only)
                 if !projection.composeStacks.isEmpty {
                     VStack(alignment: .leading, spacing: M3Spacing.xs) {
                         M3SectionHeader("Docker Compose", count: projection.composeStacks.count)
@@ -177,11 +185,12 @@ struct MenuBarPopoverView: View {
                     }
                 }
 
-                // 3. Unified History below Saved Projects
+                // 3. Active ports (or unified History when feature flag is enabled)
                 if !projection.historyItems.isEmpty {
                     VStack(alignment: .leading, spacing: M3Spacing.xs) {
-                        M3SectionHeader("History", count: projection.historyItems.count) {
-                            if projection.historyItems.contains(where: { !$0.isRunning }) {
+                        M3SectionHeader(historyOrPortsSectionTitle, count: projection.historyItems.count) {
+                            if store.featureFlags.isProcessHistoryEnabled,
+                               projection.historyItems.contains(where: { !$0.isRunning }) {
                                 Button("Clear Stopped") {
                                     store.clearStoppedHistory()
                                 }
@@ -213,22 +222,49 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private var emptyDevState: some View {
-        VStack(spacing: M3Spacing.xs) {
-            let hasSearchOrRunningFilter = !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || store.showRunningOnly
-            Image(systemName: hasSearchOrRunningFilter ? "line.3.horizontal.decrease.circle" : "server.rack")
+    private var emptyTabState: some View {
+        let queryActive = !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let runningFilterActive = store.featureFlags.isProcessHistoryEnabled && store.showRunningOnly
+        let hasFilter = queryActive || runningFilterActive
+
+        let symbol: String
+        let title: String
+        let subtitle: String
+
+        if hasFilter {
+            symbol = "line.3.horizontal.decrease.circle"
+            title = "No matching items in \(store.selectedPopoverTab.displayName)"
+            subtitle = store.featureFlags.isProcessHistoryEnabled
+                ? "Try clearing the search query or turning off Running only."
+                : "Try clearing the search query or switching tabs."
+        } else {
+            switch store.selectedPopoverTab {
+            case .dev:
+                symbol = "server.rack"
+                title = "No saved projects or active dev ports"
+                subtitle = "Create a Saved Project or start a local dev server to see it tracked here."
+            case .docker:
+                symbol = "shippingbox"
+                title = "No Docker stacks or container ports"
+                subtitle = "Start a Docker Compose stack or container with published ports to see it here."
+            case .other:
+                symbol = "macwindow"
+                title = "No other app ports listening"
+                subtitle = "Listening ports from macOS apps and background services appear here."
+            }
+        }
+
+        return VStack(spacing: M3Spacing.xs) {
+            Image(systemName: symbol)
                 .font(.system(size: 22))
                 .foregroundStyle(M3Color.onSurfaceVariant.opacity(0.7))
                 .padding(.bottom, 2)
 
-            Text(hasSearchOrRunningFilter ? "No matching projects or ports" : "No saved projects or active ports")
+            Text(title)
                 .font(M3Typography.titleSmall)
                 .foregroundStyle(M3Color.onSurface)
 
-            Text(hasSearchOrRunningFilter
-                 ? "Try clearing the search query or adjusting the Docker / Running only filters."
-                 : "Create a Saved Project or start a local server to see it tracked here.")
+            Text(subtitle)
                 .font(M3Typography.bodySmall)
                 .foregroundStyle(M3Color.onSurfaceVariant)
                 .multilineTextAlignment(.center)

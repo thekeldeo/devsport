@@ -64,6 +64,7 @@ private final class HistoryClock: @unchecked Sendable {
     ])
 
     let store = RuntimeStore(
+        featureFlags: DevBarFeatureFlags(isProcessHistoryEnabled: true),
         preferencesStore: prefsStore,
         portProbe: probe,
         dateProvider: { clock.now }
@@ -186,6 +187,7 @@ private final class HistoryClock: @unchecked Sendable {
     ])
 
     let store = RuntimeStore(
+        featureFlags: DevBarFeatureFlags(isProcessHistoryEnabled: true),
         preferencesStore: prefsStore,
         portProbe: probe,
         dateProvider: { newDate }
@@ -252,6 +254,7 @@ private final class HistoryClock: @unchecked Sendable {
     ])
 
     let store = RuntimeStore(
+        featureFlags: DevBarFeatureFlags(isProcessHistoryEnabled: true),
         preferencesStore: prefsStore,
         portProbe: probe,
         dateProvider: { Date(timeIntervalSince1970: 1_700_000_000) }
@@ -259,4 +262,56 @@ private final class HistoryClock: @unchecked Sendable {
     await store.refreshNow()
 
     #expect(store.preferences.portHistory.map(\.port) == [8000])
+}
+
+@MainActor
+@Test func runtimeStoreSkipsHistoryRecordingWhenFeatureFlagIsDisabledByDefault() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-history-disabled-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let existingDate = Date(timeIntervalSince1970: 1_699_000_000)
+    let existingItem = PortHistoryItem(
+        port: 4000,
+        processName: "node",
+        command: "node old.js",
+        workingDirectory: tempBase.path,
+        isDocker: false,
+        firstSeenAt: existingDate,
+        lastSeenAt: existingDate
+    )
+    let prefsURL = tempBase.appendingPathComponent("prefs.json")
+    let prefsStore = PreferencesStore(jsonFileURL: prefsURL)
+    try prefsStore.save(AppPreferences(portHistory: [existingItem]))
+
+    let probe = MutableHistoryPortProbe(listenerSamples: [
+        RawPortSample(
+            port: 3000,
+            process: RawProcessInfo(
+                pid: 501,
+                ppid: 1,
+                pgid: 501,
+                uid: 501,
+                name: "node",
+                executablePath: "/opt/homebrew/bin/node",
+                workingDirectory: tempBase.path,
+                commandLine: "npm run dev"
+            ),
+            cpuPercent: 1.0
+        )
+    ])
+
+    let store = RuntimeStore(
+        preferencesStore: prefsStore,
+        portProbe: probe,
+        dateProvider: { Date(timeIntervalSince1970: 1_700_000_000) }
+    )
+
+    #expect(store.featureFlags.isProcessHistoryEnabled == false)
+    await store.refreshNow()
+
+    // New port :3000 is NOT recorded and existing :4000 history entry is preserved untouched.
+    #expect(store.preferences.portHistory == [existingItem])
+    #expect(prefsStore.load().portHistory == [existingItem])
 }

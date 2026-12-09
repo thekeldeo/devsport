@@ -499,6 +499,52 @@ public enum PortClassifier {
         )
     }
 
+    public static func tab(for port: ListeningPort) -> RuntimeTab {
+        if isDockerPort(port) {
+            return .docker
+        }
+        if port.tier == .systemNoise {
+            return .other
+        }
+        return .dev
+    }
+
+    public static func tab(
+        for process: SystemProcess,
+        hostPortsByPID: [Int32: [ListeningPort]] = [:],
+        workspaceMatch: WorkspaceMatch? = nil
+    ) -> RuntimeTab {
+        let pidPorts = hostPortsByPID[process.pid] ?? []
+        if pidPorts.contains(where: { tab(for: $0) == .docker }) ||
+            matchesContainerProxy(
+                name: process.name,
+                executablePath: process.executablePath,
+                commandLine: process.commandLine
+            ) {
+            return .docker
+        }
+        if process.isSupervised || pidPorts.contains(where: { tab(for: $0) == .dev }) {
+            return .dev
+        }
+        let raw = RawProcessInfo(
+            pid: process.pid,
+            ppid: process.ppid,
+            pgid: process.pgid,
+            uid: process.uid,
+            name: process.name,
+            executablePath: process.executablePath,
+            workingDirectory: process.workingDirectory,
+            commandLine: process.commandLine,
+            memoryBytes: process.memoryBytes
+        )
+        switch classify(process: raw, workspaceMatch: workspaceMatch) {
+        case .workspaceOwned, .unattachedDev:
+            return .dev
+        case .systemNoise:
+            return .other
+        }
+    }
+
     public static func isEphemeralOrTestHelperPort(_ port: ListeningPort) -> Bool {
         if PortHistoryItem.isEphemeralPort(port.port) {
             return true

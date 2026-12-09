@@ -19,6 +19,25 @@ private struct InMemoryPreferencesStore: PreferencesPersisting {
     func save(_ preferences: AppPreferences) throws {}
 }
 
+private struct StubOfflineDockerRunner: DockerCLIRunning {
+    func resolveDockerExecutable() -> String? { nil }
+
+    func runCommand(
+        executable: String,
+        arguments: [String],
+        currentDirectory: String?
+    ) async throws -> DockerCommandResult {
+        DockerCommandResult(exitCode: 1)
+    }
+
+    func streamEvents(
+        executable: String,
+        arguments: [String]
+    ) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+}
+
 @MainActor
 @Test func runtimeStoreSwitchesPollingCadenceBetween2sOpenAnd15sClosed() async throws {
     let stubProbe = StubPortProbe(samples: [
@@ -40,7 +59,8 @@ private struct InMemoryPreferencesStore: PreferencesPersisting {
     // 1. Verify exact default 2s / 15s cadence constants and state transitions
     let defaultStore = RuntimeStore(
         preferencesStore: InMemoryPreferencesStore(),
-        portProbe: stubProbe
+        portProbe: stubProbe,
+        composeService: DockerComposeService(runner: StubOfflineDockerRunner())
     )
     #expect(defaultStore.openPollInterval == 2.0)
     #expect(defaultStore.closedPollInterval == 15.0)
@@ -59,6 +79,7 @@ private struct InMemoryPreferencesStore: PreferencesPersisting {
     let fastStore = RuntimeStore(
         preferencesStore: InMemoryPreferencesStore(),
         portProbe: stubProbe,
+        composeService: DockerComposeService(runner: StubOfflineDockerRunner()),
         openPollInterval: 0.06,
         closedPollInterval: 0.50
     )

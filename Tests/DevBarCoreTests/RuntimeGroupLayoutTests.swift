@@ -369,28 +369,28 @@ private final class InMemoryLayoutPrefsStore: PreferencesPersisting, @unchecked 
     store.searchQuery = ""
     #expect(store.effectiveExpansion(for: redisMenuGroup.id, kind: redisMenuGroup.kind, hasMatches: true, queryActive: false) == false)
 
-    // 2. Desktop console layout: sort order applied within each group while keeping projects first, then Other
-    store.consoleScope = .all
+    // 2. Desktop console layout: Dev tab shows my-saas + redis-server; Other tab shows listening Google Chrome (pid 201) and excludes non-listening Chrome Helper (pid 202)
+    store.consoleTab = .dev
     store.consoleSortOrder = .cpu
-    let consoleByCPU = store.consoleRuntimeLayout
-    #expect(consoleByCPU.projects.map(\.title) == ["my-saas"])
-    #expect(consoleByCPU.other.map(\.title) == ["Google Chrome", "redis-server"])
-    let chromeByCPU = try #require(consoleByCPU.other.first { $0.title == "Google Chrome" })
-    #expect(chromeByCPU.processes.map(\.pid) == [202, 201]) // 8.0% then 2.0%
+    let devConsole = store.consoleRuntimeLayout
+    #expect(devConsole.projects.map(\.title) == ["my-saas"])
+    #expect(devConsole.other.map(\.title) == ["redis-server"])
 
-    store.consoleSortOrder = .pid
-    let consoleByPID = store.consoleRuntimeLayout
-    let chromeByPID = try #require(consoleByPID.other.first { $0.title == "Google Chrome" })
-    #expect(chromeByPID.processes.map(\.pid) == [201, 202])
+    store.consoleTab = .other
+    let otherConsole = store.consoleRuntimeLayout
+    #expect(otherConsole.projects.isEmpty)
+    #expect(otherConsole.other.map(\.title) == ["Google Chrome"])
+    let chromeGroup = try #require(otherConsole.other.first { $0.title == "Google Chrome" })
+    #expect(chromeGroup.processes.map(\.pid) == [201])
 
-    // 3. Console search reveals matching Chrome port and restores collapsed state on clear
+    // 3. Console search reveals matching Chrome port in Other tab and restores collapsed state on clear
     store.consoleSearchQuery = "9222"
     let consoleSearch = store.consoleRuntimeLayout
     #expect(consoleSearch.projects.isEmpty)
     #expect(consoleSearch.other.map(\.title) == ["Google Chrome"])
-    #expect(store.effectiveExpansion(for: chromeByPID.id, kind: .app, hasMatches: true, queryActive: true) == true)
+    #expect(store.effectiveExpansion(for: chromeGroup.id, kind: .app, hasMatches: true, queryActive: true) == true)
     store.consoleSearchQuery = ""
-    #expect(store.effectiveExpansion(for: chromeByPID.id, kind: .app, hasMatches: true, queryActive: false) == false)
+    #expect(store.effectiveExpansion(for: chromeGroup.id, kind: .app, hasMatches: true, queryActive: false) == false)
 }
 
 @Test func runtimeGroupConsoleSidebarItemsAndFlatteningPredicate() {
