@@ -34,7 +34,7 @@ public struct ProcessLogSessionSnapshot: Equatable, Sendable {
 public actor ProcessLogService {
     public static let defaultMaxEntries = 5_000
     public static let multiTargetMaxEntries = 10_000
-    public static let defaultFlushInterval: TimeInterval = 0.15
+    public static let defaultFlushInterval: TimeInterval = 0.25
 
     private let portProbe: any PortProbing
     private let unifiedLogStreamer: any UnifiedLogStreaming
@@ -62,6 +62,7 @@ public actor ProcessLogService {
     private var trackedSupervisedByTargetID: [String: (supervisedID: String, totalAppended: UInt64)] = [:]
     private var activeDockerTargetIDs: Set<String> = []
     private var hasHostStreamTargets: Bool = false
+    private var includeUnifiedLog: Bool = true
 
     private var activeTasks: [Task<Void, Never>] = []
     private var flushTask: Task<Void, Never>?
@@ -89,6 +90,11 @@ public actor ProcessLogService {
         self.supervisor = supervisor
         self.maxEntries = max(1, maxEntries)
         self.flushInterval = max(0.005, flushInterval)
+    }
+
+    /// When false, the noisy macOS unified-log (os_log) stream is not started; only process output is tailed.
+    public func setIncludeUnifiedLog(_ include: Bool) {
+        self.includeUnifiedLog = include
     }
 
     public func setOnUpdate(_ handler: (@Sendable (ProcessLogSessionSnapshot) -> Void)?) {
@@ -382,6 +388,10 @@ public actor ProcessLogService {
             activeTasks.append(task)
         }
 
+        guard includeUnifiedLog else {
+            publishSnapshot()
+            return
+        }
         appendActiveSource(.unifiedLog)
         let streamer = self.unifiedLogStreamer
         let unifiedTask = Task { [weak self] in

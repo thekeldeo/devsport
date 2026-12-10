@@ -258,6 +258,14 @@ public final class RuntimeStore {
     public var logSourceFilter: LogSourceFilter = .all
     public var minimumLogSeverity: LogSeverity = .debug
     public var isLogTailPaused: Bool = false
+    /// When true (default), only process output (stdout, log files, docker) is shown; os_log noise is hidden and not streamed.
+    public var processLogsOnly: Bool = true {
+        didSet {
+            guard processLogsOnly != oldValue else { return }
+            activeSearchMatchIndex = 0
+            syncLogTargetsIfNeeded(force: true, resetUIState: false)
+        }
+    }
     public var mutedLogTargetIDs: Set<String> = []
     public var selectedLogEntryIDs: Set<UInt64> = []
     public var lastSelectedLogEntryID: UInt64? = nil
@@ -3263,7 +3271,8 @@ public final class RuntimeStore {
             logSearchMode: logSearchMode,
             logSourceFilter: logSourceFilter,
             minimumLogSeverity: minimumLogSeverity,
-            mutedLogTargetIDs: mutedLogTargetIDs
+            mutedLogTargetIDs: mutedLogTargetIDs,
+            processLogsOnly: processLogsOnly
         )
     }
 
@@ -3289,9 +3298,17 @@ public final class RuntimeStore {
             expandedStructuredLogEntryIDs.remove(sequence)
             expandedStructuredViewModes.removeValue(forKey: sequence)
         } else {
+            collapseAllStructuredLogEntries()
             expandedStructuredLogEntryIDs.insert(sequence)
             expandedStructuredViewModes[sequence] = .primary
         }
+    }
+
+    /// Accordion behaviour: only one structured (JSON/SQL) row is expanded at a time.
+    private func collapseAllStructuredLogEntries() {
+        guard !expandedStructuredLogEntryIDs.isEmpty else { return }
+        expandedStructuredLogEntryIDs.removeAll()
+        expandedStructuredViewModes.removeAll()
     }
 
     public func openOrToggleStructuredLogEntry(_ sequence: UInt64, mode: StructuredLogExpandedMode) {
@@ -3304,6 +3321,7 @@ public final class RuntimeStore {
                 expandedStructuredViewModes[sequence] = mode
             }
         } else {
+            collapseAllStructuredLogEntries()
             expandedStructuredLogEntryIDs.insert(sequence)
             expandedStructuredViewModes[sequence] = mode
         }
@@ -3312,6 +3330,7 @@ public final class RuntimeStore {
     public func toggleNestedJSONFormatting(for sequence: UInt64) {
         let currentMode = expandedStructuredViewModes[sequence] ?? .primary
         if !expandedStructuredLogEntryIDs.contains(sequence) {
+            collapseAllStructuredLogEntries()
             expandedStructuredLogEntryIDs.insert(sequence)
             expandedStructuredViewModes[sequence] = .expandedNestedJSON
         } else if currentMode == .expandedNestedJSON {
@@ -4181,10 +4200,12 @@ public final class RuntimeStore {
         let procsSnapshot = self.supervisedProcesses
         let targetsSnapshot = resolved.targets
         let retainedSnapshot = resolved.retainedEntries
+        let skipUnified = processLogsOnly
         logTargetTask = Task { [weak self] in
             guard let self else { return }
             await self.ensureLogServiceCallbackConfigured()
             guard !Task.isCancelled else { return }
+            await self.processLogService.setIncludeUnifiedLog(!skipUnified)
             await self.processLogService.selectTargets(
                 targetsSnapshot,
                 supervisedProcesses: procsSnapshot,
@@ -4326,18 +4347,18 @@ private final class RuntimeStoreStructuredLogCache: @unchecked Sendable {
 }
 
 private final class RuntimeStoreFilteredLogCache: @unchecked Sendable {
-    private struct Key: Equatable {
-        let count: Int
-        let firstSeq: UInt64?
-        let lastSeq: UInt64?
+    private struct Params: Equatable {
         let query: String
-        let mode: LogSearchMode
         let sourceFilter: LogSourceFilter
         let minimumSeverity: LogSeverity
         let mutedIDs: Set<String>
+        let processOnly: Bool
     }
 
-    private var lastKey: Key?
+    private var lastParams: Params?
+    private var lastCount = 0
+    private var lastFirstSeq: UInt64?
+    private var lastLastSeq: UInt64?
     private var lastResult: [LogEntry] = []
 
     func resolve(
@@ -4346,7 +4367,8 @@ private final class RuntimeStoreFilteredLogCache: @unchecked Sendable {
         logSearchMode: LogSearchMode,
         logSourceFilter: LogSourceFilter,
         minimumLogSeverity: LogSeverity,
-        mutedLogTargetIDs: Set<String>
+        mutedLogTargetIDs: Set<String>,
+        processLogsOnly: Bool
     ) -> [LogEntry] {
         let trimmed = logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let isFilterQueryActive = logSearchMode == .filter && !trimmed.isEmpty
@@ -4355,44 +4377,98 @@ private final class RuntimeStoreFilteredLogCache: @unchecked Sendable {
         if mutedLogTargetIDs.isEmpty
             && minimumLogSeverity == .debug
             && logSourceFilter == .all
+            && !processLogsOnly
             && !isFilterQueryActive {
             return entries
         }
 
-        let key = Key(
-            count: entries.count,
-            firstSeq: entries.first?.sequence,
-            lastSeq: entries.last?.sequence,
+        let params = Params(
             query: isFilterQueryActive ? trimmed : "",
-            mode: logSearchMode,
             sourceFilter: logSourceFilter,
             minimumSeverity: minimumLogSeverity,
-            mutedIDs: mutedLogTargetIDs
+            mutedIDs: mutedLogTargetIDs,
+            processOnly: processLogsOnly
         )
-        if lastKey == key {
-            return lastResult
+        let firstSeq = entries.first?.sequence
+        let lastSeq = entries.last?.sequence
+
+        if lastParams == params {
+            if lastCount == entries.count && lastFirstSeq == firstSeq && lastLastSeq == lastSeq {
+                return lastResult
+            }
+            // Incremental path: only filter entries appended since the last resolve.
+            if let prevLast = lastLastSeq, let firstSeq, let lastSeq, prevLast <= lastSeq,
+               let anchor = Self.indexOfSequence(prevLast, in: entries) {
+                var result = lastResult
+                if let firstSeq2 = Optional(firstSeq), let drop = result.firstIndex(where: { $0.sequence >= firstSeq2 }) {
+                    if drop > 0 { result.removeFirst(drop) }
+                } else {
+                    result.removeAll()
+                }
+                let tailStart = anchor + 1
+                if tailStart < entries.count {
+                    for entry in entries[tailStart...] where Self.matches(
+                        entry,
+                        trimmed: trimmed,
+                        isFilterQueryActive: isFilterQueryActive,
+                        params: params
+                    ) {
+                        result.append(entry)
+                    }
+                }
+                store(params: params, entries: entries, result: result)
+                return result
+            }
         }
 
-        let filtered = entries.filter { entry in
-            if let targetID = entry.targetID, mutedLogTargetIDs.contains(targetID) {
-                return false
-            }
-            guard entry.severity >= minimumLogSeverity else { return false }
-            if case let .specific(expectedSource) = logSourceFilter, entry.source != expectedSource {
-                return false
-            }
-            guard isFilterQueryActive else { return true }
-            if entry.message.range(of: trimmed, options: .caseInsensitive) != nil { return true }
-            if let sub = entry.subsystem, sub.range(of: trimmed, options: .caseInsensitive) != nil { return true }
-            if let cat = entry.category, cat.range(of: trimmed, options: .caseInsensitive) != nil { return true }
-            if entry.source.displayName.range(of: trimmed, options: .caseInsensitive) != nil { return true }
-            if let svc = entry.serviceLabel, svc.range(of: trimmed, options: .caseInsensitive) != nil { return true }
+        let filtered = entries.filter {
+            Self.matches($0, trimmed: trimmed, isFilterQueryActive: isFilterQueryActive, params: params)
+        }
+        store(params: params, entries: entries, result: filtered)
+        return filtered
+    }
+
+    private func store(params: Params, entries: [LogEntry], result: [LogEntry]) {
+        lastParams = params
+        lastCount = entries.count
+        lastFirstSeq = entries.first?.sequence
+        lastLastSeq = entries.last?.sequence
+        lastResult = result
+    }
+
+    private static func indexOfSequence(_ seq: UInt64, in entries: [LogEntry]) -> Int? {
+        var lo = 0
+        var hi = entries.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let v = entries[mid].sequence
+            if v == seq { return mid }
+            if v < seq { lo = mid + 1 } else { hi = mid - 1 }
+        }
+        return nil
+    }
+
+    private static func matches(
+        _ entry: LogEntry,
+        trimmed: String,
+        isFilterQueryActive: Bool,
+        params: Params
+    ) -> Bool {
+        if let targetID = entry.targetID, params.mutedIDs.contains(targetID) {
             return false
         }
-
-        lastKey = key
-        lastResult = filtered
-        return filtered
+        guard entry.severity >= params.minimumSeverity else { return false }
+        if params.processOnly, entry.source == .unifiedLog { return false }
+        if case let .specific(expectedSource) = params.sourceFilter, entry.source != expectedSource {
+            return false
+        }
+        guard isFilterQueryActive else { return true }
+        if entry.message.range(of: trimmed, options: .caseInsensitive) != nil { return true }
+        if let sub = entry.subsystem, sub.range(of: trimmed, options: .caseInsensitive) != nil { return true }
+        if let cat = entry.category, cat.range(of: trimmed, options: .caseInsensitive) != nil { return true }
+        if entry.source.displayName.range(of: trimmed, options: .caseInsensitive) != nil { return true }
+        if let svc = entry.serviceLabel, svc.range(of: trimmed, options: .caseInsensitive) != nil { return true }
+        return false
     }
 }
 

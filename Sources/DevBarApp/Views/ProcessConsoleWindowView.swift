@@ -1992,6 +1992,10 @@ private struct ConsoleFilterToolbarView: View {
                 }
                 .frame(width: 118)
 
+                Toggle("Process only", isOn: $store.processLogsOnly)
+                    .toggleStyle(.checkbox)
+                    .help("Show only process output (npm, node, ...) and hide system os_log noise")
+
                 Button {
                     store.isLogTailPaused.toggle()
                 } label: {
@@ -2087,12 +2091,16 @@ private struct ConsoleFilterToolbarView: View {
 private struct ConsoleLogStreamView: View {
     @Bindable var store: RuntimeStore
     @FocusState private var isLogStreamFocused: Bool
+    /// True while the viewport is pinned to the newest entry. Cleared when the user scrolls away.
+    @State private var isFollowingTail = true
+    @State private var unseenLogCount = 0
+    @State private var lastSeenSequence: UInt64?
 
     var body: some View {
         let entries = store.filteredConsoleLogEntries
         let trimmedQuery = store.logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let searchIndex = store.currentLogSearchIndex()
-        let showServiceBadge = store.selectedLogTargets.count > 1
+        let showServiceBadge = store.logSession.targets.count > 1
 
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
@@ -2160,9 +2168,46 @@ private struct ConsoleLogStreamView: View {
                 guard !store.selectedLogEntryIDs.isEmpty else { return [] }
                 return [NSItemProvider(object: store.formattedSelectedLogsForClipboard() as NSString)]
             }
+            .trackScrollBottom { atBottom, contentChanged in
+                if atBottom {
+                    isFollowingTail = true
+                    unseenLogCount = 0
+                } else if !contentChanged {
+                    // Content unchanged but offset moved away from bottom: the user scrolled.
+                    isFollowingTail = false
+                }
+            }
             .onChange(of: entries.last?.sequence) { _, lastSequence in
-                guard !store.isLogTailPaused, let lastSequence else { return }
-                proxy.scrollTo(lastSequence, anchor: .bottom)
+                guard let lastSequence else { return }
+                if isFollowingTail && !store.isLogTailPaused {
+                    proxy.scrollTo(lastSequence, anchor: .bottom)
+                } else {
+                    let added = entries.reversed().prefix { $0.sequence > (lastSeenSequence ?? lastSequence) }.count
+                    unseenLogCount += max(added, 1)
+                }
+            }
+            .onChange(of: entries.last?.sequence, initial: true) { _, seq in
+                // Track the newest sequence acknowledged by the viewport.
+                if isFollowingTail && !store.isLogTailPaused { lastSeenSequence = seq }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !isFollowingTail, let last = entries.last?.sequence {
+                    Button {
+                        isFollowingTail = true
+                        unseenLogCount = 0
+                        lastSeenSequence = last
+                        store.isLogTailPaused = false
+                        proxy.scrollTo(last, anchor: .bottom)
+                    } label: {
+                        Label(
+                            unseenLogCount > 0 ? "\(unseenLogCount) new • Latest" : "Jump to latest",
+                            systemImage: "arrow.down.to.line"
+                        )
+                    }
+                    .m3Button(.filled, density: .small)
+                    .padding(M3Spacing.md)
+                    .transition(.opacity)
+                }
             }
             .onChange(of: store.searchScrollRequestToken) { _, _ in
                 guard let targetSeq = store.searchScrollTargetSequence else { return }
@@ -2170,6 +2215,33 @@ private struct ConsoleLogStreamView: View {
                     proxy.scrollTo(targetSeq, anchor: .center)
                 }
             }
+        }
+    }
+}
+
+// MARK: - Scroll bottom tracking
+
+private struct ScrollBottomState: Equatable {
+    var atBottom: Bool
+    var contentHeight: CGFloat
+}
+
+private extension View {
+    /// Reports whether the scroll view is at its bottom edge (macOS 15+; no-op on older systems).
+    @ViewBuilder
+    func trackScrollBottom(_ handler: @escaping (_ atBottom: Bool, _ contentChanged: Bool) -> Void) -> some View {
+        if #available(macOS 15.0, *) {
+            self.onScrollGeometryChange(for: ScrollBottomState.self) { geo in
+                let maxOffset = geo.contentSize.height - geo.containerSize.height
+                return ScrollBottomState(
+                    atBottom: geo.contentOffset.y >= maxOffset - 24,
+                    contentHeight: geo.contentSize.height
+                )
+            } action: { old, new in
+                handler(new.atBottom, old.contentHeight != new.contentHeight)
+            }
+        } else {
+            self
         }
     }
 }

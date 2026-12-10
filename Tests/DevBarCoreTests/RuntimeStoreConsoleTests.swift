@@ -298,6 +298,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
         processLogService: logService,
         currentUIDProvider: { 501 }
     )
+    store.processLogsOnly = false
 
     var openCallbackInvokedCount = 0
     store.onOpenConsoleWindow = {
@@ -833,6 +834,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
             [InstalledAIAgentCLI(cli: .claude, executablePath: "/opt/homebrew/bin/claude")]
         }
     )
+    store.processLogsOnly = false
 
     store.setConsoleWindowOpen(true)
     await store.startSavedProcesses([(projectID: savedProject.id, processID: savedProc.id)])
