@@ -155,6 +155,7 @@ private struct M3ButtonBody: View {
             } else {
                 configuration.label
                     .font(density.font)
+                    .lineLimit(1)
                     .foregroundStyle(foregroundColor)
                     .padding(.horizontal, density.horizontalPadding)
                     .padding(.vertical, density.verticalPadding)
@@ -169,6 +170,7 @@ private struct M3ButtonBody: View {
                     )
                     .clipShape(Capsule())
                     .contentShape(Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
         .scaleEffect(configuration.isPressed && isEnabled ? 0.97 : 1.0)
@@ -223,6 +225,7 @@ struct M3MenuPillLabel: View {
                 .opacity(0.75)
         }
         .font(density.font)
+        .lineLimit(1)
         .foregroundStyle(foregroundColor)
         .padding(.horizontal, density.horizontalPadding)
         .padding(.vertical, density.verticalPadding)
@@ -232,6 +235,7 @@ struct M3MenuPillLabel: View {
                 .strokeBorder(variant == .outlined ? M3Color.outlineVariant : Color.clear, lineWidth: 1)
         )
         .clipShape(Capsule())
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -245,11 +249,13 @@ struct M3Badge: View {
     var body: some View {
         Text(text)
             .font(isMonospaced ? M3Typography.monoBadge : M3Typography.labelSmall)
+            .lineLimit(1)
             .foregroundStyle(tone.onContainer)
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(tone.container)
             .clipShape(Capsule())
+            .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -310,6 +316,7 @@ struct M3FilterChip: View {
             )
             .clipShape(Capsule())
             .contentShape(Capsule())
+            .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
         .animation(.easeOut(duration: 0.14), value: isActive)
@@ -581,6 +588,82 @@ struct M3SectionHeader<Accessory: View>: View {
             Spacer(minLength: 4)
 
             accessory()
+        }
+    }
+}
+
+// MARK: - M3 Flow Layout
+
+struct M3FlowLayout: Layout {
+    var horizontalSpacing: CGFloat = M3Spacing.xs
+    var verticalSpacing: CGFloat = M3Spacing.xs
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                totalWidth = max(totalWidth, currentX - horizontalSpacing)
+                currentX = 0
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            currentX += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+
+        if currentX > 0 {
+            totalWidth = max(totalWidth, currentX - horizontalSpacing)
+        }
+        let finalHeight = subviews.isEmpty ? 0 : currentY + rowHeight
+        return CGSize(
+            width: proposal.width ?? totalWidth,
+            height: finalHeight
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width
+        var rows: [[(subview: LayoutSubview, size: CGSize)]] = [[]]
+        var rowWidths: [CGFloat] = [0]
+        var rowHeights: [CGFloat] = [0]
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            let lastIdx = rows.count - 1
+            let nextWidth = rowWidths[lastIdx] == 0
+                ? size.width
+                : rowWidths[lastIdx] + horizontalSpacing + size.width
+            if rowWidths[lastIdx] > 0 && nextWidth > maxWidth {
+                rows.append([(subview, size)])
+                rowWidths.append(size.width)
+                rowHeights.append(size.height)
+            } else {
+                rows[lastIdx].append((subview, size))
+                rowWidths[lastIdx] = nextWidth
+                rowHeights[lastIdx] = max(rowHeights[lastIdx], size.height)
+            }
+        }
+
+        var y = bounds.minY
+        for (rowIdx, row) in rows.enumerated() {
+            let rowHeight = rowHeights[rowIdx]
+            var x = bounds.minX
+            for (subview, size) in row {
+                let itemY = y + (rowHeight - size.height) * 0.5
+                subview.place(
+                    at: CGPoint(x: x, y: itemY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(size)
+                )
+                x += size.width + horizontalSpacing
+            }
+            y += rowHeight + verticalSpacing
         }
     }
 }

@@ -90,3 +90,46 @@ import Testing
         #expect(LogStructuredContentParser.parse(line) == nil, "Unexpected match for prose: \(line)")
     }
 }
+
+@Test func structuredContentParserDetectsEmbeddedSQLInsideJSONLogString() {
+    let sqlLogLine = #"[10:16:24.373] [stdout] [Default] {"correlation":"52546ebb-ba4b-47b2-9f82-e52e28a853db","database":"develop","host":"127.0.0.1","latency":"95ms","level":"info","message":"SQL Query","operationName":"getPendingRefundsCounter","queryStatement":"\n          SELECT\n            COUNT(t.id_hash64) AS total\n          FROM\n            develop_cs.transactions_new_cs AS t\n            LEFT JOIN data_types AS dt\n              ON ( t.`EMVTags.APPLabel_hash32` = dt.label_hash32 )\n            INNER JOIN merchants AS m\n              ON ( m.MID_hash32 = t.MID_hash32 )\n            INNER JOIN rel_users_companies AS ruc\n              ON ( ruc.company_id = m.company_id )\n          WHERE ruc.user_id = ?\n            AND t.created_by <> ?\n            AND t.MID IS NOT NULL\n            AND t.Desc = 'f'\n            AND t.State = 'n'\n            AND ISNULL(t.delete)\n            \n        ","service":"mentor-server","timestamp":"2026-12-10T03:16:24.293Z","userId":1090}"#
+
+    let badgeInfo = LogStructuredContentParser.detectBadgeInfo(in: sqlLogLine)
+    #expect(badgeInfo?.primaryKind == .json)
+    #expect(badgeInfo?.hasEmbeddedSQL == true)
+    #expect(badgeInfo?.hasEmbeddedJSON == false)
+
+    let parsed = LogStructuredContentParser.parse(sqlLogLine)
+    #expect(parsed?.kind == .json)
+    #expect(parsed?.hasEmbeddedSQL == true)
+    let sqlField = parsed?.embeddedSQLFields.first
+    #expect(sqlField?.keyPath == "queryStatement")
+    #expect(sqlField?.formattedPayload.contains("SELECT") == true)
+    #expect(sqlField?.formattedPayload.contains("\nFROM") == true)
+    #expect(sqlField?.formattedPayload.contains("\nLEFT JOIN") == true)
+    #expect(sqlField?.formattedPayload.contains("\nINNER JOIN") == true)
+    #expect(sqlField?.formattedPayload.contains("\nWHERE") == true)
+    #expect(sqlField?.formattedPayload.contains("\n  AND") == true)
+    #expect(sqlField?.tokens.contains(where: { $0.kind == .key && $0.text == "`EMVTags.APPLabel_hash32`" }) == true)
+    #expect(sqlField?.tokens.contains(where: { $0.kind == .keyword && $0.text == "ISNULL" }) == true)
+}
+
+@Test func structuredContentParserDetectsAndFormatsNestedJSONString() {
+    let nestedJSONLogLine = #"{"level":"error","message":"{\"message\":\"Access denied!\",\"locations\":[{\"line\":2,\"column\":3}],\"path\":[\"currentUser\"],\"extensions\":{\"code\":\"UNAUTHENTICATED\",\"exception\":{\"stacktrace\":[\"AuthenticationError: Access denied!\",\"    at userFromContext (/Users/user/Documents/Work/mentor-dmg/server/modules/directives.js:74:11)\"]}}}","service":"mentor-server","timestamp":"2026-12-10T03:11:02.842Z"}"#
+
+    let badgeInfo = LogStructuredContentParser.detectBadgeInfo(in: nestedJSONLogLine)
+    #expect(badgeInfo?.primaryKind == .json)
+    #expect(badgeInfo?.hasEmbeddedJSON == true)
+    #expect(badgeInfo?.hasEmbeddedSQL == false)
+
+    let parsed = LogStructuredContentParser.parse(nestedJSONLogLine)
+    #expect(parsed?.kind == .json)
+    #expect(parsed?.hasEmbeddedJSON == true)
+    #expect(parsed?.embeddedJSONFields.first?.keyPath == "message")
+
+    let expanded = LogStructuredContentParser.formatJSONWithExpandedNestedStrings(parsed!.rawPayload)
+    #expect(expanded != nil)
+    #expect(expanded?.formatted.contains("\"code\" : \"UNAUTHENTICATED\"") == true)
+    #expect(expanded?.formatted.contains("\"stacktrace\" : [") == true)
+    #expect(expanded?.tokens.contains(where: { $0.kind == .key && $0.text == "\"code\"" }) == true)
+}

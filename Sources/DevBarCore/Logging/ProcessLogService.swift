@@ -34,7 +34,7 @@ public struct ProcessLogSessionSnapshot: Equatable, Sendable {
 public actor ProcessLogService {
     public static let defaultMaxEntries = 5_000
     public static let multiTargetMaxEntries = 10_000
-    public static let defaultFlushInterval: TimeInterval = 0.075
+    public static let defaultFlushInterval: TimeInterval = 0.15
 
     private let portProbe: any PortProbing
     private let unifiedLogStreamer: any UnifiedLogStreaming

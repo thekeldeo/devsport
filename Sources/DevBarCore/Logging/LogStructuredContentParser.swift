@@ -32,22 +32,81 @@ public struct StructuredToken: Equatable, Hashable, Sendable {
     }
 }
 
-public struct ParsedStructuredLogContent: Equatable, Hashable, Sendable {
+public struct EmbeddedStructuredField: Equatable, Hashable, Identifiable, Sendable {
+    public var keyPath: String
     public var kind: StructuredLogKind
     public var rawPayload: String
     public var formattedPayload: String
     public var tokens: [StructuredToken]
 
+    public var id: String { "\(keyPath)::\(kind.rawValue)" }
+
     public init(
+        keyPath: String,
         kind: StructuredLogKind,
         rawPayload: String,
         formattedPayload: String,
         tokens: [StructuredToken]
     ) {
+        self.keyPath = keyPath
         self.kind = kind
         self.rawPayload = rawPayload
         self.formattedPayload = formattedPayload
         self.tokens = tokens
+    }
+}
+
+public struct StructuredLogBadgeInfo: Equatable, Hashable, Sendable {
+    public var primaryKind: StructuredLogKind
+    public var hasEmbeddedSQL: Bool
+    public var hasEmbeddedJSON: Bool
+
+    public init(
+        primaryKind: StructuredLogKind,
+        hasEmbeddedSQL: Bool = false,
+        hasEmbeddedJSON: Bool = false
+    ) {
+        self.primaryKind = primaryKind
+        self.hasEmbeddedSQL = hasEmbeddedSQL
+        self.hasEmbeddedJSON = hasEmbeddedJSON
+    }
+}
+
+public struct ParsedStructuredLogContent: Equatable, Hashable, Sendable {
+    public var kind: StructuredLogKind
+    public var rawPayload: String
+    public var formattedPayload: String
+    public var tokens: [StructuredToken]
+    public var embeddedFields: [EmbeddedStructuredField]
+
+    public var hasEmbeddedSQL: Bool {
+        embeddedFields.contains { $0.kind == .sql }
+    }
+
+    public var hasEmbeddedJSON: Bool {
+        embeddedFields.contains { $0.kind == .json }
+    }
+
+    public var embeddedSQLFields: [EmbeddedStructuredField] {
+        embeddedFields.filter { $0.kind == .sql }
+    }
+
+    public var embeddedJSONFields: [EmbeddedStructuredField] {
+        embeddedFields.filter { $0.kind == .json }
+    }
+
+    public init(
+        kind: StructuredLogKind,
+        rawPayload: String,
+        formattedPayload: String,
+        tokens: [StructuredToken],
+        embeddedFields: [EmbeddedStructuredField] = []
+    ) {
+        self.kind = kind
+        self.rawPayload = rawPayload
+        self.formattedPayload = formattedPayload
+        self.tokens = tokens
+        self.embeddedFields = embeddedFields
     }
 }
 
@@ -66,7 +125,7 @@ public enum LogStructuredContentParser {
         "DATABASE", "TRIGGER", "FUNCTION", "PROCEDURE", "TYPE", "POLICY", "EXTENSION",
         "IF", "EXISTS", "CASCADE", "RESTRICT", "PRIMARY", "KEY", "FOREIGN", "REFERENCES",
         "DEFAULT", "CONSTRAINT", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "ILIKE",
-        "BETWEEN", "EXISTS", "COUNT", "SUM", "AVG", "MIN", "MAX", "COALESCE", "CAST"
+        "BETWEEN", "EXISTS", "COUNT", "SUM", "AVG", "MIN", "MAX", "COALESCE", "CAST", "ISNULL"
     ]
 
     private static let sqlClauseStarters: [String] = [
@@ -136,12 +195,52 @@ public enum LogStructuredContentParser {
         detectSQLWithRange(in: message)?.content
     }
 
+    public static func detectBadgeInfo(in message: String) -> StructuredLogBadgeInfo? {
+        guard !message.isEmpty else { return nil }
+
+        let jsonRange = findFirstValidJSON(in: message)
+        let sqlStart = findFirstValidSQLStart(in: message)
+
+        if let jsonRange, let sqlStart, sqlStart < jsonRange.startIndex {
+            return StructuredLogBadgeInfo(primaryKind: .sql)
+        }
+        if let jsonRange {
+            var hasSQL = false
+            var hasJSON = false
+            scanEmbeddedFlags(in: jsonRange.object, depth: 0, hasSQL: &hasSQL, hasJSON: &hasJSON)
+            return StructuredLogBadgeInfo(
+                primaryKind: .json,
+                hasEmbeddedSQL: hasSQL,
+                hasEmbeddedJSON: hasJSON
+            )
+        }
+        if sqlStart != nil {
+            return StructuredLogBadgeInfo(primaryKind: .sql)
+        }
+        return nil
+    }
+
+    public static func formatJSONWithExpandedNestedStrings(
+        _ rawJSON: String,
+        maxDepth: Int = 4
+    ) -> (formatted: String, tokens: [StructuredToken])? {
+        guard let data = rawJSON.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data, options: []),
+              JSONSerialization.isValidJSONObject(object) else {
+            return nil
+        }
+        let expanded = expandNestedJSONStrings(in: object, depth: 0, maxDepth: maxDepth)
+        guard let formatted = prettyPrintJSONObject(expanded) else {
+            return nil
+        }
+        return (formatted: formatted, tokens: tokenizeJSON(formatted))
+    }
+
     // MARK: - JSON Detection & Formatting
 
-    private static func detectJSONWithRange(
+    private static func findFirstValidJSON(
         in message: String
-    ) -> (startIndex: String.Index, content: ParsedStructuredLogContent)? {
-        // Cheap O(n) pre-check
+    ) -> (startIndex: String.Index, raw: String, object: Any)? {
         guard message.contains("{") || message.contains("[") else { return nil }
 
         var idx = message.startIndex
@@ -150,23 +249,152 @@ public enum LogStructuredContentParser {
             if ch == "{" || ch == "[" {
                 if let endIdx = scanBalancedJSONEnd(in: message, from: idx) {
                     let raw = String(message[idx..<endIdx])
-                    if let formatted = prettyPrintJSON(raw) {
-                        let tokens = tokenizeJSON(formatted)
-                        return (
-                            idx,
-                            ParsedStructuredLogContent(
-                                kind: .json,
-                                rawPayload: raw,
-                                formattedPayload: formatted,
-                                tokens: tokens
-                            )
-                        )
+                    if let data = raw.data(using: .utf8),
+                       let object = try? JSONSerialization.jsonObject(with: data, options: []),
+                       JSONSerialization.isValidJSONObject(object) {
+                        return (idx, raw, object)
                     }
                 }
             }
             idx = message.index(after: idx)
         }
         return nil
+    }
+
+    private static func detectJSONWithRange(
+        in message: String
+    ) -> (startIndex: String.Index, content: ParsedStructuredLogContent)? {
+        guard let found = findFirstValidJSON(in: message),
+              let formatted = prettyPrintJSONObject(found.object) else {
+            return nil
+        }
+        let tokens = tokenizeJSON(formatted)
+        var embedded: [EmbeddedStructuredField] = []
+        collectEmbeddedFields(from: found.object, keyPath: "", depth: 0, into: &embedded)
+        return (
+            found.startIndex,
+            ParsedStructuredLogContent(
+                kind: .json,
+                rawPayload: found.raw,
+                formattedPayload: formatted,
+                tokens: tokens,
+                embeddedFields: embedded
+            )
+        )
+    }
+
+    private static func scanEmbeddedFlags(
+        in value: Any,
+        depth: Int,
+        hasSQL: inout Bool,
+        hasJSON: inout Bool
+    ) {
+        guard depth <= 6, !(hasSQL && hasJSON) else { return }
+        if let dict = value as? [String: Any] {
+            for (_, v) in dict {
+                scanEmbeddedFlags(in: v, depth: depth + 1, hasSQL: &hasSQL, hasJSON: &hasJSON)
+                if hasSQL && hasJSON { return }
+            }
+        } else if let array = value as? [Any] {
+            for v in array {
+                scanEmbeddedFlags(in: v, depth: depth + 1, hasSQL: &hasSQL, hasJSON: &hasJSON)
+                if hasSQL && hasJSON { return }
+            }
+        } else if let str = value as? String {
+            guard str.count <= 100_000 else { return }
+            if !hasJSON, isNestedJSONString(str) {
+                hasJSON = true
+            } else if !hasSQL, findFirstValidSQLStart(in: str) != nil {
+                hasSQL = true
+            }
+        }
+    }
+
+    private static func collectEmbeddedFields(
+        from value: Any,
+        keyPath: String,
+        depth: Int,
+        into results: inout [EmbeddedStructuredField]
+    ) {
+        guard depth <= 6 else { return }
+        if let dict = value as? [String: Any] {
+            for key in dict.keys.sorted() {
+                guard let child = dict[key] else { continue }
+                let childPath = keyPath.isEmpty ? key : "\(keyPath).\(key)"
+                collectEmbeddedFields(from: child, keyPath: childPath, depth: depth + 1, into: &results)
+            }
+        } else if let array = value as? [Any] {
+            for (idx, child) in array.enumerated() {
+                let childPath = "\(keyPath)[\(idx)]"
+                collectEmbeddedFields(from: child, keyPath: childPath, depth: depth + 1, into: &results)
+            }
+        } else if let str = value as? String {
+            guard str.count <= 100_000 else { return }
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let label = keyPath.isEmpty ? "value" : keyPath
+            if ((trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]"))),
+               let formatted = prettyPrintJSON(trimmed) {
+                results.append(
+                    EmbeddedStructuredField(
+                        keyPath: label,
+                        kind: .json,
+                        rawPayload: trimmed,
+                        formattedPayload: formatted,
+                        tokens: tokenizeJSON(formatted)
+                    )
+                )
+            } else if let sql = detectSQL(in: str) {
+                results.append(
+                    EmbeddedStructuredField(
+                        keyPath: label,
+                        kind: .sql,
+                        rawPayload: sql.rawPayload,
+                        formattedPayload: sql.formattedPayload,
+                        tokens: sql.tokens
+                    )
+                )
+            }
+        }
+    }
+
+    private static func isNestedJSONString(_ str: String) -> Bool {
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (trimmed.hasPrefix("{") && trimmed.hasSuffix("}"))
+            || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
+              let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data, options: []) else {
+            return false
+        }
+        return JSONSerialization.isValidJSONObject(obj)
+    }
+
+    private static func expandNestedJSONStrings(
+        in value: Any,
+        depth: Int,
+        maxDepth: Int
+    ) -> Any {
+        if let dict = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            out.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                out[k] = expandNestedJSONStrings(in: v, depth: depth, maxDepth: maxDepth)
+            }
+            return out
+        }
+        if let array = value as? [Any] {
+            return array.map { expandNestedJSONStrings(in: $0, depth: depth, maxDepth: maxDepth) }
+        }
+        if depth < maxDepth, let str = value as? String, str.count <= 100_000 {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            if ((trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]"))),
+               let data = trimmed.data(using: .utf8),
+               let nestedObj = try? JSONSerialization.jsonObject(with: data, options: []),
+               JSONSerialization.isValidJSONObject(nestedObj) {
+                return expandNestedJSONStrings(in: nestedObj, depth: depth + 1, maxDepth: maxDepth)
+            }
+        }
+        return value
     }
 
     private static func scanBalancedJSONEnd(in text: String, from start: String.Index) -> String.Index? {
@@ -210,6 +438,10 @@ public enum LogStructuredContentParser {
               let object = try? JSONSerialization.jsonObject(with: data, options: []) else {
             return nil
         }
+        return prettyPrintJSONObject(object)
+    }
+
+    private static func prettyPrintJSONObject(_ object: Any) -> String? {
         guard JSONSerialization.isValidJSONObject(object),
               let formattedData = try? JSONSerialization.data(
                   withJSONObject: object,
@@ -305,6 +537,45 @@ public enum LogStructuredContentParser {
 
     // MARK: - SQL Detection & Formatting
 
+    private static func findFirstValidSQLStart(in message: String) -> String.Index? {
+        let upper = message.uppercased()
+        guard sqlStartKeywords.contains(where: { upper.contains($0) }) else {
+            return nil
+        }
+
+        var idx = message.startIndex
+        while idx < message.endIndex {
+            let ch = message[idx]
+            if isWordStart(ch) && isWordBoundaryBefore(message, at: idx) {
+                let wordEnd = scanWordEnd(in: message, from: idx)
+                let word = String(message[idx..<wordEnd]).uppercased()
+                if sqlStartKeywords.contains(word) {
+                    let enclosingQuote: Character? = idx > message.startIndex
+                        ? {
+                            let prev = message[message.index(before: idx)]
+                            return (prev == "\"" || prev == "'") ? prev : nil
+                        }()
+                        : nil
+
+                    let rawCandidate = extractSQLSpan(in: message, from: idx, enclosingQuote: enclosingQuote)
+                    let normalizedCandidate = (enclosingQuote != nil && (rawCandidate.contains("\\n") || rawCandidate.contains("\\t")))
+                        ? rawCandidate
+                            .replacingOccurrences(of: "\\r\\n", with: "\n")
+                            .replacingOccurrences(of: "\\n", with: "\n")
+                            .replacingOccurrences(of: "\\t", with: "\t")
+                        : rawCandidate
+                    if isValidSQLStructure(normalizedCandidate, leadingKeyword: word) {
+                        return idx
+                    }
+                }
+                idx = wordEnd
+                continue
+            }
+            idx = message.index(after: idx)
+        }
+        return nil
+    }
+
     private static func detectSQLWithRange(
         in message: String
     ) -> (startIndex: String.Index, content: ParsedStructuredLogContent)? {
@@ -329,14 +600,20 @@ public enum LogStructuredContentParser {
                         : nil
 
                     let rawCandidate = extractSQLSpan(in: message, from: idx, enclosingQuote: enclosingQuote)
-                    if isValidSQLStructure(rawCandidate, leadingKeyword: word) {
-                        let formatted = formatSQL(rawCandidate)
+                    let normalizedCandidate = (enclosingQuote != nil && (rawCandidate.contains("\\n") || rawCandidate.contains("\\t")))
+                        ? rawCandidate
+                            .replacingOccurrences(of: "\\r\\n", with: "\n")
+                            .replacingOccurrences(of: "\\n", with: "\n")
+                            .replacingOccurrences(of: "\\t", with: "\t")
+                        : rawCandidate
+                    if isValidSQLStructure(normalizedCandidate, leadingKeyword: word) {
+                        let formatted = formatSQL(normalizedCandidate)
                         let tokens = tokenizeSQL(formatted)
                         return (
                             idx,
                             ParsedStructuredLogContent(
                                 kind: .sql,
-                                rawPayload: rawCandidate,
+                                rawPayload: normalizedCandidate,
                                 formattedPayload: formatted,
                                 tokens: tokens
                             )
@@ -661,7 +938,7 @@ public enum LogStructuredContentParser {
                 continue
             }
 
-            if ch == "'" || ch == "\"" {
+            if ch == "'" || ch == "\"" || ch == "`" {
                 let quote = ch
                 let start = idx
                 idx = formatted.index(after: idx)
@@ -675,7 +952,7 @@ public enum LogStructuredContentParser {
                         escaped = true
                     } else if c == quote {
                         // Handle doubled SQL quote ''
-                        if idx < formatted.endIndex && formatted[idx] == quote {
+                        if quote != "`" && idx < formatted.endIndex && formatted[idx] == quote {
                             idx = formatted.index(after: idx)
                         } else {
                             break

@@ -936,3 +936,127 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     #expect(launcher.opened.count == 1)
     #expect(store.aiExportStatusMessage?.contains("Claude Code") == true)
 }
+
+@MainActor
+@Test func runtimeStoreConsoleFirstSeenOrderingRemainsStableAcrossCPUSwapsAndRestarts() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-first-seen-\(UUID().uuidString)", isDirectory: true)
+    let projectDir = tempBase.appendingPathComponent("my-app", isDirectory: true)
+    try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let canonicalProject = CanonicalPath.resolve(projectDir.path)
+    let probe = SpyConsolePortProbe()
+
+    let procA = RawProcessInfo(
+        pid: 1001,
+        ppid: 1,
+        pgid: 1001,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: canonicalProject,
+        commandLine: "node api.js",
+        memoryBytes: 200_000_000
+    )
+    let procB = RawProcessInfo(
+        pid: 1002,
+        ppid: 1,
+        pgid: 1002,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: canonicalProject,
+        commandLine: "node web.js",
+        memoryBytes: 100_000_000
+    )
+    let procC = RawProcessInfo(
+        pid: 1000,
+        ppid: 1,
+        pgid: 1000,
+        uid: 501,
+        name: "python3",
+        executablePath: "/usr/bin/python3",
+        workingDirectory: canonicalProject,
+        commandLine: "python3 worker.py",
+        memoryBytes: 300_000_000
+    )
+
+    probe.listenerSamples = [
+        RawPortSample(port: 3001, process: procA, cpuPercent: 10.0),
+        RawPortSample(port: 3002, process: procB, cpuPercent: 2.0)
+    ]
+    probe.allProcessSamples = [
+        RawProcessSample(process: procA, cpuPercent: 10.0),
+        RawProcessSample(process: procB, cpuPercent: 2.0)
+    ]
+
+    let store = RuntimeStore(
+        preferencesStore: InMemoryConsolePrefsStore(),
+        portProbe: probe,
+        currentUIDProvider: { 501 }
+    )
+    #expect(store.consoleSortOrder == .firstSeen)
+    store.setConsoleWindowOpen(true)
+    await store.refreshNow()
+
+    #expect(store.consoleRuntimeLayout.projects.first?.processes.map(\.pid) == [1001, 1002])
+
+    // Poll 2: CPU and memory swap so procB has much higher CPU and memory than procA
+    let procAUpdated = RawProcessInfo(
+        pid: 1001,
+        ppid: 1,
+        pgid: 1001,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: canonicalProject,
+        commandLine: "node api.js",
+        memoryBytes: 50_000_000
+    )
+    let procBUpdated = RawProcessInfo(
+        pid: 1002,
+        ppid: 1,
+        pgid: 1002,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: canonicalProject,
+        commandLine: "node web.js",
+        memoryBytes: 400_000_000
+    )
+    probe.listenerSamples = [
+        RawPortSample(port: 3001, process: procAUpdated, cpuPercent: 1.0),
+        RawPortSample(port: 3002, process: procBUpdated, cpuPercent: 25.0)
+    ]
+    probe.allProcessSamples = [
+        RawProcessSample(process: procAUpdated, cpuPercent: 1.0),
+        RawProcessSample(process: procBUpdated, cpuPercent: 25.0)
+    ]
+    await store.refreshNow()
+    #expect(store.consoleRuntimeLayout.projects.first?.processes.map(\.pid) == [1001, 1002])
+
+    // Poll 3: procC (even with smaller PID 1000) appears later -> appended at the end
+    probe.listenerSamples.append(RawPortSample(port: 3003, process: procC, cpuPercent: 50.0))
+    probe.allProcessSamples.append(RawProcessSample(process: procC, cpuPercent: 50.0))
+    await store.refreshNow()
+    #expect(store.consoleRuntimeLayout.projects.first?.processes.map(\.pid) == [1001, 1002, 1000])
+
+    // Poll 4: procA (PID 1001) exits
+    probe.listenerSamples = [
+        RawPortSample(port: 3002, process: procBUpdated, cpuPercent: 25.0),
+        RawPortSample(port: 3003, process: procC, cpuPercent: 50.0)
+    ]
+    probe.allProcessSamples = [
+        RawProcessSample(process: procBUpdated, cpuPercent: 25.0),
+        RawProcessSample(process: procC, cpuPercent: 50.0)
+    ]
+    await store.refreshNow()
+    #expect(store.consoleRuntimeLayout.projects.first?.processes.map(\.pid) == [1002, 1000])
+
+    // Poll 5: PID 1001 reappears -> gets a new appearance order at the end
+    probe.listenerSamples.append(RawPortSample(port: 3001, process: procAUpdated, cpuPercent: 1.0))
+    probe.allProcessSamples.append(RawProcessSample(process: procAUpdated, cpuPercent: 1.0))
+    await store.refreshNow()
+    #expect(store.consoleRuntimeLayout.projects.first?.processes.map(\.pid) == [1002, 1000, 1001])
+}

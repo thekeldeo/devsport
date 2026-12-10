@@ -106,10 +106,49 @@ public struct ProcessLogTargetDescriptor: Identifiable, Equatable, Hashable, Sen
     }
 }
 
+public enum LogTimestampFormatter {
+    public static func format(_ date: Date) -> String {
+        let interval = date.timeIntervalSince1970
+        let wholeSeconds = floor(interval)
+        let millis = Int(((interval - wholeSeconds) * 1000.0).rounded())
+        var rawTime = time_t(wholeSeconds)
+        var tmValue = tm()
+        localtime_r(&rawTime, &tmValue)
+        var adjustedMillis = millis
+        if adjustedMillis >= 1000 {
+            adjustedMillis = 999
+        } else if adjustedMillis < 0 {
+            adjustedMillis = 0
+        }
+        let hour = Int(tmValue.tm_hour)
+        let minute = Int(tmValue.tm_min)
+        let second = Int(tmValue.tm_sec)
+        let zero: UInt8 = 48
+        let colon: UInt8 = 58
+        let dot: UInt8 = 46
+        let bytes: [UInt8] = [
+            zero + UInt8((hour / 10) % 10),
+            zero + UInt8(hour % 10),
+            colon,
+            zero + UInt8((minute / 10) % 10),
+            zero + UInt8(minute % 10),
+            colon,
+            zero + UInt8((second / 10) % 10),
+            zero + UInt8(second % 10),
+            dot,
+            zero + UInt8((adjustedMillis / 100) % 10),
+            zero + UInt8((adjustedMillis / 10) % 10),
+            zero + UInt8(adjustedMillis % 10)
+        ]
+        return String(decoding: bytes, as: UTF8.self)
+    }
+}
+
 public struct LogEntry: Identifiable, Equatable, Hashable, Sendable {
     public var id: UInt64 { sequence }
     public let sequence: UInt64
     public var timestamp: Date
+    public let formattedTimestamp: String
     public var source: LogSourceKind
     public var severity: LogSeverity
     public var subsystem: String?
@@ -133,6 +172,7 @@ public struct LogEntry: Identifiable, Equatable, Hashable, Sendable {
     ) {
         self.sequence = sequence
         self.timestamp = timestamp
+        self.formattedTimestamp = LogTimestampFormatter.format(timestamp)
         self.source = source
         self.severity = severity
         self.subsystem = subsystem

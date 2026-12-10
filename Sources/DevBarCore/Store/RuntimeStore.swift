@@ -2,8 +2,16 @@ import AppKit
 import Darwin
 import Foundation
 import Observation
+import SwiftUI
+
+public enum StructuredLogExpandedMode: Equatable, Hashable, Sendable {
+    case primary
+    case embeddedSQL
+    case expandedNestedJSON
+}
 
 public enum ConsoleSortOrder: String, CaseIterable, Equatable, Hashable, Sendable {
+    case firstSeen
     case cpu
     case memory
     case name
@@ -11,6 +19,7 @@ public enum ConsoleSortOrder: String, CaseIterable, Equatable, Hashable, Sendabl
 
     public var displayName: String {
         switch self {
+        case .firstSeen: return "Order Appeared"
         case .cpu: return "CPU"
         case .memory: return "Memory"
         case .name: return "Name"
@@ -226,7 +235,7 @@ public final class RuntimeStore {
     }
     public var consoleTab: RuntimeTab = .dev
     public var consoleSearchQuery: String = ""
-    public var consoleSortOrder: ConsoleSortOrder = .cpu
+    public var consoleSortOrder: ConsoleSortOrder = .firstSeen
     public var showIgnoredConsoleItems: Bool = false
     public var consoleDropTargetedProjectID: UUID? = nil
     public var consoleDropTargetedProcessID: UUID? = nil
@@ -253,6 +262,7 @@ public final class RuntimeStore {
     public var selectedLogEntryIDs: Set<UInt64> = []
     public var lastSelectedLogEntryID: UInt64? = nil
     public var expandedStructuredLogEntryIDs: Set<UInt64> = []
+    public var expandedStructuredViewModes: [UInt64: StructuredLogExpandedMode] = [:]
     public var activeSearchMatchIndex: Int = 0
     public var searchScrollTargetSequence: UInt64? = nil
     public var searchScrollRequestToken: Int = 0
@@ -286,6 +296,10 @@ public final class RuntimeStore {
     @ObservationIgnored private var lastDispatchedLogTargets: [ProcessLogTargetDescriptor] = []
     @ObservationIgnored private var lastDispatchedRetainedCount: Int = 0
     @ObservationIgnored private let structuredLogCache = RuntimeStoreStructuredLogCache()
+    @ObservationIgnored private let filteredLogCache = RuntimeStoreFilteredLogCache()
+    @ObservationIgnored private let searchIndexCache = RuntimeStoreSearchIndexCache()
+    @ObservationIgnored private var nextProcessFirstSeenSeq: UInt64 = 1
+    @ObservationIgnored private var processFirstSeenOrder: [Int32: UInt64] = [:]
 
     public init(
         featureFlags: DevBarFeatureFlags = .default,
@@ -632,6 +646,16 @@ public final class RuntimeStore {
                     listeningPorts: effectivePorts,
                     isSupervised: activeSupervisedPIDs.contains(pid)
                 )
+            }
+
+            let activePIDs = Set(allProcesses.map(\.pid))
+            processFirstSeenOrder = processFirstSeenOrder.filter { activePIDs.contains($0.key) }
+            let newlyVisible = allProcesses
+                .filter { (!$0.listeningPorts.isEmpty || $0.isSupervised) && processFirstSeenOrder[$0.pid] == nil }
+                .sorted { $0.pid < $1.pid }
+            for proc in newlyVisible {
+                processFirstSeenOrder[proc.pid] = nextProcessFirstSeenSeq
+                nextProcessFirstSeenSeq &+= 1
             }
         }
 
@@ -3117,6 +3141,8 @@ public final class RuntimeStore {
 
     public func clearConsoleLogs() {
         logSession.entries.removeAll(keepingCapacity: false)
+        expandedStructuredLogEntryIDs.removeAll()
+        expandedStructuredViewModes.removeAll()
         Task { [processLogService] in
             await processLogService.clearLogs()
         }
@@ -3135,6 +3161,13 @@ public final class RuntimeStore {
     private func sortConsoleProcesses(_ processes: [SystemProcess]) -> [SystemProcess] {
         processes.sorted { lhs, rhs in
             switch consoleSortOrder {
+            case .firstSeen:
+                let lhsOrder = processFirstSeenOrder[lhs.pid] ?? UInt64.max
+                let rhsOrder = processFirstSeenOrder[rhs.pid] ?? UInt64.max
+                if lhsOrder != rhsOrder {
+                    return lhsOrder < rhsOrder
+                }
+                return lhs.pid < rhs.pid
             case .cpu:
                 if lhs.cpuPercent != rhs.cpuPercent {
                     return lhs.cpuPercent > rhs.cpuPercent
@@ -3224,23 +3257,14 @@ public final class RuntimeStore {
     }
 
     public var filteredConsoleLogEntries: [LogEntry] {
-        let trimmed = logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return logSession.entries.filter { entry in
-            if let targetID = entry.targetID, mutedLogTargetIDs.contains(targetID) {
-                return false
-            }
-            guard entry.severity >= minimumLogSeverity else { return false }
-            if case let .specific(expectedSource) = logSourceFilter, entry.source != expectedSource {
-                return false
-            }
-            guard logSearchMode == .filter, !trimmed.isEmpty else { return true }
-            if entry.message.lowercased().contains(trimmed) { return true }
-            if let sub = entry.subsystem, sub.lowercased().contains(trimmed) { return true }
-            if let cat = entry.category, cat.lowercased().contains(trimmed) { return true }
-            if entry.source.displayName.lowercased().contains(trimmed) { return true }
-            if let svc = entry.serviceLabel, svc.lowercased().contains(trimmed) { return true }
-            return false
-        }
+        filteredLogCache.resolve(
+            entries: logSession.entries,
+            logSearchQuery: logSearchQuery,
+            logSearchMode: logSearchMode,
+            logSourceFilter: logSourceFilter,
+            minimumLogSeverity: minimumLogSeverity,
+            mutedLogTargetIDs: mutedLogTargetIDs
+        )
     }
 
     public var selectedLogTargets: [ProcessLogTargetDescriptor] {
@@ -3263,8 +3287,37 @@ public final class RuntimeStore {
     public func toggleExpandedStructuredLogEntry(_ sequence: UInt64) {
         if expandedStructuredLogEntryIDs.contains(sequence) {
             expandedStructuredLogEntryIDs.remove(sequence)
+            expandedStructuredViewModes.removeValue(forKey: sequence)
         } else {
             expandedStructuredLogEntryIDs.insert(sequence)
+            expandedStructuredViewModes[sequence] = .primary
+        }
+    }
+
+    public func openOrToggleStructuredLogEntry(_ sequence: UInt64, mode: StructuredLogExpandedMode) {
+        let currentMode = expandedStructuredViewModes[sequence] ?? .primary
+        if expandedStructuredLogEntryIDs.contains(sequence) {
+            if currentMode == mode {
+                expandedStructuredLogEntryIDs.remove(sequence)
+                expandedStructuredViewModes.removeValue(forKey: sequence)
+            } else {
+                expandedStructuredViewModes[sequence] = mode
+            }
+        } else {
+            expandedStructuredLogEntryIDs.insert(sequence)
+            expandedStructuredViewModes[sequence] = mode
+        }
+    }
+
+    public func toggleNestedJSONFormatting(for sequence: UInt64) {
+        let currentMode = expandedStructuredViewModes[sequence] ?? .primary
+        if !expandedStructuredLogEntryIDs.contains(sequence) {
+            expandedStructuredLogEntryIDs.insert(sequence)
+            expandedStructuredViewModes[sequence] = .expandedNestedJSON
+        } else if currentMode == .expandedNestedJSON {
+            expandedStructuredViewModes[sequence] = .primary
+        } else {
+            expandedStructuredViewModes[sequence] = .expandedNestedJSON
         }
     }
 
@@ -3309,6 +3362,79 @@ public final class RuntimeStore {
 
     public func parsedStructuredContent(for entry: LogEntry) -> ParsedStructuredLogContent? {
         structuredLogCache.parse(entry)
+    }
+
+    public func structuredBadgeInfo(for entry: LogEntry) -> StructuredLogBadgeInfo? {
+        structuredLogCache.badgeInfo(for: entry)
+    }
+
+    public func expandedNestedJSONContent(for entry: LogEntry) -> (formatted: String, tokens: [StructuredToken])? {
+        guard let parsed = parsedStructuredContent(for: entry), parsed.kind == .json else {
+            return nil
+        }
+        return structuredLogCache.expandedNestedJSON(for: entry, rawJSON: parsed.rawPayload)
+    }
+
+    public func highlightedStructuredString(
+        for entry: LogEntry,
+        mode: StructuredLogExpandedMode,
+        tokens: [StructuredToken],
+        query: String,
+        activeMatchIndex: Int?,
+        colorForToken: (StructuredTokenKind) -> Color
+    ) -> AttributedString {
+        structuredLogCache.highlightedString(
+            sequence: entry.sequence,
+            mode: mode,
+            tokens: tokens,
+            query: query,
+            activeMatchIndex: activeMatchIndex,
+            colorForToken: colorForToken
+        )
+    }
+
+    public func currentExpandedStructuredPayloads() -> [UInt64: String] {
+        guard !expandedStructuredLogEntryIDs.isEmpty else { return [:] }
+        var payloads: [UInt64: String] = [:]
+        var entryBySeq: [UInt64: LogEntry] = [:]
+        for entry in logSession.entries where expandedStructuredLogEntryIDs.contains(entry.sequence) {
+            entryBySeq[entry.sequence] = entry
+        }
+        for seq in expandedStructuredLogEntryIDs {
+            guard let entry = entryBySeq[seq],
+                  let parsed = parsedStructuredContent(for: entry) else { continue }
+            let mode = expandedStructuredViewModes[seq] ?? .primary
+            switch mode {
+            case .primary:
+                payloads[seq] = parsed.formattedPayload
+            case .embeddedSQL:
+                if let sqlField = parsed.embeddedSQLFields.first {
+                    payloads[seq] = sqlField.formattedPayload
+                } else {
+                    payloads[seq] = parsed.formattedPayload
+                }
+            case .expandedNestedJSON:
+                if let nested = expandedNestedJSONContent(for: entry) {
+                    payloads[seq] = nested.formatted
+                } else {
+                    payloads[seq] = parsed.formattedPayload
+                }
+            }
+        }
+        return payloads
+    }
+
+    public func currentLogSearchIndex() -> LogSearchIndex {
+        let trimmed = logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return LogSearchIndex() }
+        let visible = filteredConsoleLogEntries
+        return searchIndexCache.resolve(
+            entries: visible,
+            query: logSearchQuery,
+            expandedIDs: expandedStructuredLogEntryIDs,
+            expandedModes: expandedStructuredViewModes,
+            payloadProvider: { self.currentExpandedStructuredPayloads() }
+        )
     }
 
     public func stepSearchMatch(
@@ -4046,6 +4172,7 @@ public final class RuntimeStore {
             selectedLogEntryIDs.removeAll()
             lastSelectedLogEntryID = nil
             expandedStructuredLogEntryIDs.removeAll()
+            expandedStructuredViewModes.removeAll()
             activeSearchMatchIndex = 0
             aiExportStatusMessage = nil
         }
@@ -4072,7 +4199,7 @@ public final class RuntimeStore {
         await processLogService.setOnUpdate { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let currentIDs = self.selectedLogTargets.map(\.targetID)
+                let currentIDs = self.lastDispatchedLogTargets.map(\.targetID)
                 let snapshotIDs = snapshot.targets.map(\.targetID)
                 if currentIDs == snapshotIDs || (currentIDs.isEmpty && snapshotIDs.isEmpty) {
                     self.logSession = snapshot
@@ -4114,18 +4241,200 @@ public final class RuntimeStore {
 }
 
 private final class RuntimeStoreStructuredLogCache: @unchecked Sendable {
-    private var entries: [UInt64: ParsedStructuredLogContent?] = [:]
-    private let maxCapacity = 12_000
+    private struct HighlightKey: Hashable {
+        let sequence: UInt64
+        let mode: StructuredLogExpandedMode
+        let query: String
+        let activeMatchIndex: Int?
+    }
 
-    func parse(_ entry: LogEntry) -> ParsedStructuredLogContent? {
-        if let cached = entries[entry.sequence] {
+    private var badgeCache: [UInt64: StructuredLogBadgeInfo?] = [:]
+    private var parsedCache: [UInt64: ParsedStructuredLogContent?] = [:]
+    private var nestedJSONCache: [UInt64: (formatted: String, tokens: [StructuredToken])?] = [:]
+    private var highlightedCache: [HighlightKey: AttributedString] = [:]
+    private let maxCapacity = 12_000
+    private let maxHighlightCapacity = 512
+
+    func badgeInfo(for entry: LogEntry) -> StructuredLogBadgeInfo? {
+        if let cached = badgeCache[entry.sequence] {
             return cached
         }
-        if entries.count >= maxCapacity {
-            entries.removeAll(keepingCapacity: true)
+        if badgeCache.count >= maxCapacity {
+            badgeCache.removeAll(keepingCapacity: true)
+        }
+        let info = LogStructuredContentParser.detectBadgeInfo(in: entry.message)
+        badgeCache[entry.sequence] = info
+        return info
+    }
+
+    func parse(_ entry: LogEntry) -> ParsedStructuredLogContent? {
+        if let cached = parsedCache[entry.sequence] {
+            return cached
+        }
+        if parsedCache.count >= maxCapacity {
+            parsedCache.removeAll(keepingCapacity: true)
         }
         let parsed = LogStructuredContentParser.parse(entry.message)
-        entries[entry.sequence] = parsed
+        parsedCache[entry.sequence] = parsed
         return parsed
+    }
+
+    func expandedNestedJSON(
+        for entry: LogEntry,
+        rawJSON: String
+    ) -> (formatted: String, tokens: [StructuredToken])? {
+        if let cached = nestedJSONCache[entry.sequence] {
+            return cached
+        }
+        if nestedJSONCache.count >= maxCapacity {
+            nestedJSONCache.removeAll(keepingCapacity: true)
+        }
+        let expanded = LogStructuredContentParser.formatJSONWithExpandedNestedStrings(rawJSON)
+        nestedJSONCache[entry.sequence] = expanded
+        return expanded
+    }
+
+    func highlightedString(
+        sequence: UInt64,
+        mode: StructuredLogExpandedMode,
+        tokens: [StructuredToken],
+        query: String,
+        activeMatchIndex: Int?,
+        colorForToken: (StructuredTokenKind) -> Color
+    ) -> AttributedString {
+        let key = HighlightKey(
+            sequence: sequence,
+            mode: mode,
+            query: query,
+            activeMatchIndex: activeMatchIndex
+        )
+        if let cached = highlightedCache[key] {
+            return cached
+        }
+        if highlightedCache.count >= maxHighlightCapacity {
+            highlightedCache.removeAll(keepingCapacity: true)
+        }
+        let built = LogSearchHighlighter.highlightedStructuredString(
+            tokens: tokens,
+            query: query,
+            activeMatchIndex: activeMatchIndex,
+            colorForToken: colorForToken
+        )
+        highlightedCache[key] = built
+        return built
+    }
+}
+
+private final class RuntimeStoreFilteredLogCache: @unchecked Sendable {
+    private struct Key: Equatable {
+        let count: Int
+        let firstSeq: UInt64?
+        let lastSeq: UInt64?
+        let query: String
+        let mode: LogSearchMode
+        let sourceFilter: LogSourceFilter
+        let minimumSeverity: LogSeverity
+        let mutedIDs: Set<String>
+    }
+
+    private var lastKey: Key?
+    private var lastResult: [LogEntry] = []
+
+    func resolve(
+        entries: [LogEntry],
+        logSearchQuery: String,
+        logSearchMode: LogSearchMode,
+        logSourceFilter: LogSourceFilter,
+        minimumLogSeverity: LogSeverity,
+        mutedLogTargetIDs: Set<String>
+    ) -> [LogEntry] {
+        let trimmed = logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isFilterQueryActive = logSearchMode == .filter && !trimmed.isEmpty
+
+        // O(1) fast path when no filters are active
+        if mutedLogTargetIDs.isEmpty
+            && minimumLogSeverity == .debug
+            && logSourceFilter == .all
+            && !isFilterQueryActive {
+            return entries
+        }
+
+        let key = Key(
+            count: entries.count,
+            firstSeq: entries.first?.sequence,
+            lastSeq: entries.last?.sequence,
+            query: isFilterQueryActive ? trimmed : "",
+            mode: logSearchMode,
+            sourceFilter: logSourceFilter,
+            minimumSeverity: minimumLogSeverity,
+            mutedIDs: mutedLogTargetIDs
+        )
+        if lastKey == key {
+            return lastResult
+        }
+
+        let filtered = entries.filter { entry in
+            if let targetID = entry.targetID, mutedLogTargetIDs.contains(targetID) {
+                return false
+            }
+            guard entry.severity >= minimumLogSeverity else { return false }
+            if case let .specific(expectedSource) = logSourceFilter, entry.source != expectedSource {
+                return false
+            }
+            guard isFilterQueryActive else { return true }
+            if entry.message.range(of: trimmed, options: .caseInsensitive) != nil { return true }
+            if let sub = entry.subsystem, sub.range(of: trimmed, options: .caseInsensitive) != nil { return true }
+            if let cat = entry.category, cat.range(of: trimmed, options: .caseInsensitive) != nil { return true }
+            if entry.source.displayName.range(of: trimmed, options: .caseInsensitive) != nil { return true }
+            if let svc = entry.serviceLabel, svc.range(of: trimmed, options: .caseInsensitive) != nil { return true }
+            return false
+        }
+
+        lastKey = key
+        lastResult = filtered
+        return filtered
+    }
+}
+
+private final class RuntimeStoreSearchIndexCache: @unchecked Sendable {
+    private struct Key: Equatable {
+        let count: Int
+        let firstSeq: UInt64?
+        let lastSeq: UInt64?
+        let query: String
+        let expandedIDs: Set<UInt64>
+        let expandedModes: [UInt64: StructuredLogExpandedMode]
+    }
+
+    private var lastKey: Key?
+    private var lastIndex = LogSearchIndex()
+
+    func resolve(
+        entries: [LogEntry],
+        query: String,
+        expandedIDs: Set<UInt64>,
+        expandedModes: [UInt64: StructuredLogExpandedMode],
+        payloadProvider: () -> [UInt64: String]
+    ) -> LogSearchIndex {
+        let key = Key(
+            count: entries.count,
+            firstSeq: entries.first?.sequence,
+            lastSeq: entries.last?.sequence,
+            query: query,
+            expandedIDs: expandedIDs,
+            expandedModes: expandedModes
+        )
+        if lastKey == key {
+            return lastIndex
+        }
+        let payloads = expandedIDs.isEmpty ? [:] : payloadProvider()
+        let index = LogSearchHighlighter.buildMatchIndex(
+            entries: entries,
+            query: query,
+            expandedStructuredPayloads: payloads
+        )
+        lastKey = key
+        lastIndex = index
+        return index
     }
 }
