@@ -2092,9 +2092,7 @@ private struct ConsoleLogStreamView: View {
     @Bindable var store: RuntimeStore
     @FocusState private var isLogStreamFocused: Bool
     /// True while the viewport is pinned to the newest entry. Cleared when the user scrolls away.
-    @State private var isFollowingTail = true
-    @State private var unseenLogCount = 0
-    @State private var lastSeenSequence: UInt64?
+    @StateObject private var follow = LogFollowState()
 
     var body: some View {
         let entries = store.filteredConsoleLogEntries
@@ -2170,37 +2168,37 @@ private struct ConsoleLogStreamView: View {
             }
             .trackScrollBottom { atBottom, contentChanged in
                 if atBottom {
-                    isFollowingTail = true
-                    unseenLogCount = 0
+                    follow.isFollowingTail = true
+                    follow.unseenLogCount = 0
                 } else if !contentChanged {
                     // Content unchanged but offset moved away from bottom: the user scrolled.
-                    isFollowingTail = false
+                    follow.isFollowingTail = false
                 }
             }
             .onChange(of: entries.last?.sequence) { _, lastSequence in
                 guard let lastSequence else { return }
-                if isFollowingTail && !store.isLogTailPaused {
+                if follow.isFollowingTail && !store.isLogTailPaused {
                     proxy.scrollTo(lastSequence, anchor: .bottom)
                 } else {
-                    let added = entries.reversed().prefix { $0.sequence > (lastSeenSequence ?? lastSequence) }.count
-                    unseenLogCount += max(added, 1)
+                    let added = entries.reversed().prefix { $0.sequence > (follow.lastSeenSequence ?? lastSequence) }.count
+                    follow.unseenLogCount += max(added, 1)
                 }
             }
             .onChange(of: entries.last?.sequence, initial: true) { _, seq in
                 // Track the newest sequence acknowledged by the viewport.
-                if isFollowingTail && !store.isLogTailPaused { lastSeenSequence = seq }
+                if follow.isFollowingTail && !store.isLogTailPaused { follow.lastSeenSequence = seq }
             }
             .overlay(alignment: .bottomTrailing) {
-                if !isFollowingTail, let last = entries.last?.sequence {
+                if !follow.isFollowingTail, let last = entries.last?.sequence {
                     Button {
-                        isFollowingTail = true
-                        unseenLogCount = 0
-                        lastSeenSequence = last
+                        follow.isFollowingTail = true
+                        follow.unseenLogCount = 0
+                        follow.lastSeenSequence = last
                         store.isLogTailPaused = false
                         proxy.scrollTo(last, anchor: .bottom)
                     } label: {
                         Label(
-                            unseenLogCount > 0 ? "\(unseenLogCount) new • Latest" : "Jump to latest",
+                            follow.unseenLogCount > 0 ? "\(follow.unseenLogCount) new • Latest" : "Jump to latest",
                             systemImage: "arrow.down.to.line"
                         )
                     }
@@ -2217,6 +2215,15 @@ private struct ConsoleLogStreamView: View {
             }
         }
     }
+}
+
+// MARK: - Follow state (plain ObservableObject; avoids the @State macro dependency)
+
+@MainActor
+private final class LogFollowState: ObservableObject {
+    @Published var isFollowingTail = true
+    @Published var unseenLogCount = 0
+    var lastSeenSequence: UInt64?
 }
 
 // MARK: - Scroll bottom tracking
