@@ -892,3 +892,205 @@ import Testing
     )
     #expect(PortClassifier.tab(for: spotifyProc, hostPortsByPID: [:], workspaceMatch: nil) == .other)
 }
+
+@Test func processTreeResolverResolvesParentDisplayNameAndHandlesQuotedProctitleAndIDEHelperBoundary() {
+    // 1. IDE helper (.app/Contents/MacOS/Code Helper (Plugin)) acts as hard boundary
+    let codeHelper = RawProcessInfo(
+        pid: 3000,
+        ppid: 1,
+        pgid: 3000,
+        uid: 501,
+        name: "Code Helper (Plugin)",
+        executablePath: "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+        workingDirectory: "/",
+        commandLine: "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)"
+    )
+    let taskShell = RawProcessInfo(
+        pid: 3100,
+        ppid: 3000,
+        pgid: 3100,
+        uid: 501,
+        name: "zsh",
+        executablePath: "/bin/zsh",
+        workingDirectory: "/Users/dev/my-app",
+        commandLine: "/bin/zsh -c \"npm run start:dev\""
+    )
+    let npmParent = RawProcessInfo(
+        pid: 3200,
+        ppid: 3100,
+        pgid: 3100,
+        uid: 501,
+        name: "npm run start:de", // macOS comm truncation
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/my-app",
+        commandLine: "\"npm run start:dev\"" // legacy quoted proctitle defensively normalized
+    )
+    let nodeLeaf = RawProcessInfo(
+        pid: 3210,
+        ppid: 3200,
+        pgid: 3100,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/my-app",
+        commandLine: "node server.js"
+    )
+    let table: [Int32: RawProcessInfo] = [
+        3000: codeHelper,
+        3100: taskShell,
+        3200: npmParent,
+        3210: nodeLeaf
+    ]
+    let resolved = ProcessTreeResolver.resolveRoot(for: nodeLeaf, selfPID: 9999) { table[$0] }
+    #expect(resolved.rootPID == 3200)
+    #expect(resolved.command == "npm run start:dev")
+    #expect(resolved.rootProcessName == "npm run start:dev")
+
+    let portModel = PortClassifier.buildListeningPort(
+        from: RawPortSample(port: 3000, process: nodeLeaf, cpuPercent: 1.5),
+        root: resolved,
+        workspaceMatch: nil,
+        preferences: AppPreferences(),
+        currentUID: 501
+    )
+    #expect(portModel.processName == "npm run start:dev")
+    #expect(portModel.rootCommand == "npm run start:dev")
+    #expect(portModel.rootPID == 3200)
+    #expect(portModel.tier == .unattachedDev)
+
+    // 2. Bare "npm" parent falls back to RunnerEnvironment lifecycle event
+    let bareNpm = RawProcessInfo(
+        pid: 4100,
+        ppid: 1,
+        pgid: 4100,
+        uid: 501,
+        name: "npm",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/my-app",
+        commandLine: "npm"
+    )
+    let childWithEnv = RawProcessInfo(
+        pid: 4110,
+        ppid: 4100,
+        pgid: 4100,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/my-app",
+        commandLine: "node server.js",
+        runnerEnvironment: RunnerEnvironment(
+            lifecycleEvent: "dev",
+            execPath: "/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js",
+            packageJSONPath: "/Users/dev/my-app/package.json"
+        )
+    )
+    let bareTable: [Int32: RawProcessInfo] = [4100: bareNpm, 4110: childWithEnv]
+    let bareResolved = ProcessTreeResolver.resolveRoot(for: childWithEnv, selfPID: 9999) { bareTable[$0] }
+    #expect(bareResolved.rootPID == 4100)
+    #expect(bareResolved.command == "npm run dev")
+    #expect(bareResolved.rootProcessName == "npm run dev")
+
+    // 3. displayName(forCommand:) strips leading env assignments and trailing flags
+    #expect(ProcessTreeResolver.displayName(forCommand: "PORT=3000 npm run dev -- --port 3000") == "npm run dev")
+    #expect(ProcessTreeResolver.displayName(forCommand: "pnpm --filter web dev") == "pnpm --filter web dev")
+    #expect(ProcessTreeResolver.displayName(forCommand: "yarn workspace api start") == "yarn workspace api start")
+}
+
+@Test func portProbeReadsRealNpmRunCommandLineUnquotedAndResolvesParentScript() async throws {
+    let npmCandidates = ["/opt/homebrew/bin/npm", "/usr/local/bin/npm"]
+    guard let npmPath = npmCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+        return
+    }
+
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-real-npm-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    try """
+    {
+      "name": "devbar-test-npm",
+      "scripts": {
+        "dev": "node server.js"
+      }
+    }
+    """.write(to: tempDir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+
+    try """
+    const http = require('http');
+    const server = http.createServer((req, res) => res.end('ok'));
+    server.listen(0, '127.0.0.1', () => {
+      console.log('PORT=' + server.address().port);
+    });
+    """.write(to: tempDir.appendingPathComponent("server.js"), atomically: true, encoding: .utf8)
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: npmPath)
+    process.arguments = ["run", "dev"]
+    process.currentDirectoryURL = tempDir
+    var env = ProcessInfo.processInfo.environment
+    env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    process.environment = env
+    let outPipe = Pipe()
+    process.standardOutput = outPipe
+    process.standardError = Pipe()
+    try process.run()
+    defer {
+        if process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+        }
+    }
+
+    // Read until PORT=<num> is printed
+    var boundPort: UInt16?
+    var output = ""
+    let readHandle = outPipe.fileHandleForReading
+    for _ in 0..<80 {
+        let fd = readHandle.fileDescriptor
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        if poll(&pfd, 1, 50) > 0 {
+            var buf = [UInt8](repeating: 0, count: 4096)
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n > 0, let chunk = String(bytes: buf.prefix(n), encoding: .utf8) {
+                output += chunk
+                for line in output.components(separatedBy: .newlines) where line.hasPrefix("PORT=") {
+                    boundPort = UInt16(line.dropFirst("PORT=".count).trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+            }
+        }
+        if boundPort != nil { break }
+    }
+
+    let portNum = try #require(boundPort)
+    let probe = PortProbe()
+    var sample: RawPortSample?
+    for _ in 0..<40 {
+        if let found = probe.scanListeners().first(where: { $0.port == portNum }) {
+            sample = found
+            break
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    let listener = try #require(sample)
+    let npmInfo = try #require(PortProbe.readProcessInfo(pid: process.processIdentifier))
+    #expect(npmInfo.commandLine == "npm run dev")
+
+    let root = ProcessTreeResolver.resolveRoot(for: listener.process) { pid in
+        probe.inspectProcess(pid: pid)
+    }
+    #expect(root.rootPID == process.processIdentifier)
+    #expect(root.command == "npm run dev")
+    #expect(root.rootProcessName == "npm run dev")
+    #expect(root.workingDirectory == CanonicalPath.resolve(tempDir.path))
+
+    let built = PortClassifier.buildListeningPort(
+        from: listener,
+        root: root,
+        workspaceMatch: nil,
+        preferences: AppPreferences()
+    )
+    #expect(built.processName == "npm run dev")
+    #expect(built.rootCommand == "npm run dev")
+    #expect(built.rootPID == process.processIdentifier)
+}

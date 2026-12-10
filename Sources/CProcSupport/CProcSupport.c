@@ -217,40 +217,87 @@ int devbar_pid_cmdline_and_env(
         pos++;
     }
 
-    int written = 0;
+    size_t argv_start = pos;
+    size_t arg0_len = 0;
+    int all_rest_empty = 1;
     int args_read = 0;
     while (pos < size && args_read < argc) {
         const char *arg = &procargs[pos];
         size_t arg_len = strnlen(arg, size - pos);
-        if (out_buf != NULL) {
-            if (args_read > 0 && written + 1 < buf_size) {
-                out_buf[written++] = ' ';
-            }
-            int needs_quotes = (strchr(arg, ' ') != NULL || strchr(arg, '\t') != NULL);
-            if (needs_quotes && written + 1 < buf_size) {
-                out_buf[written++] = '"';
-            }
-            for (size_t k = 0; k < arg_len && written + 1 < buf_size; k++) {
-                if (needs_quotes && arg[k] == '"' && written + 2 < buf_size) {
-                    out_buf[written++] = '\\';
-                }
-                out_buf[written++] = arg[k];
-            }
-            if (needs_quotes && written + 1 < buf_size) {
-                out_buf[written++] = '"';
-            }
+        if (args_read == 0) {
+            arg0_len = arg_len;
+        } else if (arg_len > 0) {
+            all_rest_empty = 0;
         }
         pos += arg_len + 1;
         args_read++;
     }
+    size_t argv_end = pos;
+
+    int is_proctitle = 0;
+    if (args_read > 0 && arg0_len > 0) {
+        const char *arg0 = &procargs[argv_start];
+        if (argc > 1 && all_rest_empty) {
+            /* Node/libuv uv_set_process_title (used by npm run ...) overwrites argv[0]
+               in place with a space-separated title and NUL-fills argv[1..argc-1]. */
+            is_proctitle = 1;
+        } else if (argc == 1 &&
+                   memchr(arg0, '/', arg0_len) == NULL &&
+                   (memchr(arg0, ' ', arg0_len) != NULL || memchr(arg0, '\t', arg0_len) != NULL)) {
+            is_proctitle = 1;
+        }
+    }
+
+    int written = 0;
     if (out_buf != NULL) {
+        if (is_proctitle) {
+            const char *arg0 = &procargs[argv_start];
+            size_t trimmed_len = arg0_len;
+            while (trimmed_len > 0 && (arg0[trimmed_len - 1] == ' ' || arg0[trimmed_len - 1] == '\t')) {
+                trimmed_len--;
+            }
+            for (size_t k = 0; k < trimmed_len && written + 1 < buf_size; k++) {
+                out_buf[written++] = arg0[k];
+            }
+        } else {
+            size_t scan = argv_start;
+            int idx = 0;
+            while (scan < argv_end && idx < args_read) {
+                const char *arg = &procargs[scan];
+                size_t arg_len = strnlen(arg, argv_end - scan);
+                if (idx > 0 && written + 1 < buf_size) {
+                    out_buf[written++] = ' ';
+                }
+                int needs_quotes = (memchr(arg, ' ', arg_len) != NULL || memchr(arg, '\t', arg_len) != NULL);
+                if (needs_quotes && written + 1 < buf_size) {
+                    out_buf[written++] = '"';
+                }
+                for (size_t k = 0; k < arg_len && written + 1 < buf_size; k++) {
+                    if (needs_quotes && arg[k] == '"' && written + 2 < buf_size) {
+                        out_buf[written++] = '\\';
+                    }
+                    out_buf[written++] = arg[k];
+                }
+                if (needs_quotes && written + 1 < buf_size) {
+                    out_buf[written++] = '"';
+                }
+                scan += arg_len + 1;
+                idx++;
+            }
+        }
         out_buf[written] = '\0';
     }
 
     if (out_env != NULL) {
+        pos = argv_end;
+        /* Skip NUL padding between argv and envp (e.g. after uv_set_process_title). */
+        while (pos < size && procargs[pos] == '\0') {
+            pos++;
+        }
         while (pos < size) {
             if (procargs[pos] == '\0') {
-                break;
+                pos++;
+                continue;
             }
             const char *entry = &procargs[pos];
             size_t entry_len = strnlen(entry, size - pos);
@@ -408,6 +455,70 @@ int devbar_pgrp_has_alive(int32_t pgid) {
     }
     free(pids);
     return alive;
+}
+
+int devbar_collect_descendants(int32_t root_pid, int32_t *out_pids, int max_count) {
+    if (root_pid <= 1 || out_pids == NULL || max_count <= 0) {
+        return 0;
+    }
+    int estimated = devbar_list_pids(NULL, 0);
+    if (estimated <= 0) {
+        return 0;
+    }
+    int cap = estimated + 256;
+    int32_t *all_pids = (int32_t *)calloc((size_t)cap, sizeof(int32_t));
+    int32_t *all_ppids = (int32_t *)calloc((size_t)cap, sizeof(int32_t));
+    uint8_t *in_tree = (uint8_t *)calloc((size_t)cap, sizeof(uint8_t));
+    if (all_pids == NULL || all_ppids == NULL || in_tree == NULL) {
+        free(all_pids);
+        free(all_ppids);
+        free(in_tree);
+        return 0;
+    }
+
+    int count = devbar_list_pids(all_pids, cap);
+    if (count > cap) {
+        count = cap;
+    }
+    for (int i = 0; i < count; i++) {
+        struct proc_bsdinfo bsd;
+        if (proc_pidinfo(all_pids[i], PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd)) == (int)sizeof(bsd) &&
+            bsd.pbi_status != SZOMB) {
+            all_ppids[i] = (int32_t)bsd.pbi_ppid;
+        } else {
+            all_ppids[i] = -1;
+        }
+    }
+
+    int found = 0;
+    int changed = 1;
+    while (changed && found < max_count) {
+        changed = 0;
+        for (int i = 0; i < count && found < max_count; i++) {
+            if (in_tree[i] || all_pids[i] <= 1 || all_pids[i] == root_pid || all_ppids[i] <= 1) {
+                continue;
+            }
+            int matches = (all_ppids[i] == root_pid);
+            if (!matches) {
+                for (int j = 0; j < found; j++) {
+                    if (all_ppids[i] == out_pids[j]) {
+                        matches = 1;
+                        break;
+                    }
+                }
+            }
+            if (matches) {
+                in_tree[i] = 1;
+                out_pids[found++] = all_pids[i];
+                changed = 1;
+            }
+        }
+    }
+
+    free(all_pids);
+    free(all_ppids);
+    free(in_tree);
+    return found;
 }
 
 int devbar_spawn_session_command(

@@ -474,3 +474,211 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
     store.deleteSavedProject(id: savedWorker.id)
     #expect(store.consoleRuntimeLayout.other.flatMap(\.processes).contains { $0.pid == 2003 } == false)
 }
+
+@MainActor
+@Test func runtimeStoreNpmRunParentDisplaySupervisedRelaunchAndSavedProcessNoNodeDuplicate() async throws {
+    let npmCandidates = ["/opt/homebrew/bin/npm", "/usr/local/bin/npm"]
+    guard let npmPath = npmCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+        return
+    }
+    let npmBinDir = URL(fileURLWithPath: npmPath).deletingLastPathComponent().path
+
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-npm-e2e-\(UUID().uuidString)", isDirectory: true)
+    let appDir = tempBase.appendingPathComponent("demo-web", isDirectory: true)
+    try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    func allocateFreePort() throws -> UInt16 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: "Test", code: 1) }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else { throw NSError(domain: "Test", code: 2) }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard nameRes == 0 else { throw NSError(domain: "Test", code: 3) }
+        return UInt16(bigEndian: addr.sin_port)
+    }
+
+    let serverPort = try allocateFreePort()
+    let canonicalAppDir = CanonicalPath.resolve(appDir.path)
+
+    try """
+    {
+      "name": "demo-web",
+      "scripts": {
+        "dev": "node server.js"
+      }
+    }
+    """.write(to: appDir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+
+    try """
+    const http = require('http');
+    const server = http.createServer((req, res) => res.end('ok'));
+    server.listen(\(serverPort), '127.0.0.1', () => {
+      console.log('NPM_SERVER_READY_' + \(serverPort));
+    });
+    """.write(to: appDir.appendingPathComponent("server.js"), atomically: true, encoding: .utf8)
+
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let probe = PortProbe()
+    let supervisor = ProcessSupervisor(portProbe: probe, shellPathOverride: "/bin/zsh", shellFlag: "-lc")
+    let store = RuntimeStore(
+        preferencesStore: prefsStore,
+        portProbe: probe,
+        supervisor: supervisor
+    )
+    store.setConsoleWindowOpen(true)
+    store.consoleTab = .dev
+
+    // Ensure supervisor can find npm/node even under minimal -lc PATH
+    let savedCmd = "PATH=\"\(npmBinDir):$PATH\" npm run dev"
+
+    // --- PART 1: External `npm run dev` displays parent process name & consolidates child node ---
+    let extNpm = Process()
+    extNpm.executableURL = URL(fileURLWithPath: npmPath)
+    extNpm.arguments = ["run", "dev"]
+    extNpm.currentDirectoryURL = appDir
+    var extEnv = ProcessInfo.processInfo.environment
+    extEnv["PATH"] = "\(npmBinDir):/usr/bin:/bin"
+    extNpm.environment = extEnv
+    extNpm.standardOutput = Pipe()
+    extNpm.standardError = Pipe()
+    try extNpm.run()
+    defer {
+        if extNpm.isRunning {
+            extNpm.terminate()
+            extNpm.waitUntilExit()
+        }
+    }
+
+    for _ in 0..<60 {
+        await store.refreshNow()
+        if store.hostPorts.contains(where: { $0.port == serverPort }) { break }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+
+    let extPort = try #require(store.hostPorts.first(where: { $0.port == serverPort }))
+    #expect(extPort.processName == "npm run dev")
+    #expect(extPort.rootCommand == "npm run dev")
+    #expect(extPort.rootPID == extNpm.processIdentifier)
+
+    // Popover shows parent process name, not "node"
+    let popRow = try #require(store.popoverProjection.historyItems.first(where: { $0.port == serverPort }))
+    #expect(popRow.processName == "npm run dev")
+    #expect(popRow.command == "npm run dev")
+
+    // Console shows ONLY the parent `npm run dev` process for this folder (no separate child `node` row)
+    let demoGroup = try #require(store.consoleRuntimeLayout.projects.first { $0.folder?.folderPath == canonicalAppDir })
+    #expect(demoGroup.processes.count == 1)
+    let parentProc = try #require(demoGroup.processes.first)
+    #expect(parentProc.pid == extNpm.processIdentifier)
+    #expect(parentProc.name == "npm run dev")
+    #expect(parentProc.listeningPorts == [serverPort])
+
+    // Relaunch Supervised from Console terminates external npm+node and relaunches cleanly without crashing
+    store.selectConsoleTarget(.hostProcess(pid: parentProc.pid))
+    let candidate = try #require(store.relaunchCandidateForSelectedProcess)
+    #expect(candidate.command == "npm run dev")
+
+    // Use a supervisor with PATH-aware login shell (-lic) or override workspace command so npm is on PATH in CI/minimal shells
+    store.updatePreferences { prefs in
+        prefs.setRestartCommand(savedCmd, forWorkspace: canonicalAppDir)
+    }
+    await store.relaunchSelectedProcessSupervised()
+
+    for _ in 0..<60 {
+        await store.refreshNow()
+        if let live = store.hostPorts.first(where: { $0.port == serverPort }),
+           live.rootPID != extNpm.processIdentifier {
+            break
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+
+    let relaunchedPort = try #require(store.hostPorts.first(where: { $0.port == serverPort }))
+    #expect(relaunchedPort.rootPID != extNpm.processIdentifier)
+    // Still ONLY ONE process in Console for demo-web (no duplicate `node` row)
+    let demoGroupAfterRelaunch = try #require(store.consoleRuntimeLayout.projects.first { $0.folder?.folderPath == canonicalAppDir })
+    #expect(demoGroupAfterRelaunch.processes.count == 1)
+    #expect(demoGroupAfterRelaunch.processes.first?.isSupervised == true)
+    #expect(demoGroupAfterRelaunch.processes.first?.name == "npm run dev")
+    #expect(demoGroupAfterRelaunch.processes.first?.listeningPorts == [serverPort])
+
+    await store.terminateSelectedProcess()
+    for _ in 0..<40 {
+        await store.refreshNow()
+        if !store.hostPorts.contains(where: { $0.port == serverPort }) { break }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    #expect(!store.hostPorts.contains(where: { $0.port == serverPort }))
+
+    // Clear override before Part 2
+    store.updatePreferences { prefs in
+        prefs.setRestartCommand(nil, forWorkspace: canonicalAppDir)
+    }
+
+    // --- PART 2: Start a Saved Project process by parent script (`port: nil`) -> NO duplicate `node` process ---
+    let savedProc = SavedProjectProcess(
+        name: "demo-dev",
+        command: savedCmd,
+        workingDirectory: canonicalAppDir,
+        port: nil
+    )
+    let project = store.createSavedProject(name: "Demo Web", processes: [savedProc])
+    await store.startSavedProcess(savedProc)
+
+    for _ in 0..<60 {
+        await store.refreshNow()
+        if store.matchingLivePort(for: savedProc)?.port == serverPort { break }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+
+    let liveSavedPort = try #require(store.matchingLivePort(for: savedProc))
+    #expect(liveSavedPort.port == serverPort)
+
+    // Saved project shows as running, and NEITHER Console NOR Popover shows a duplicate `node` or `npm` process
+    let savedProj = try #require(store.consoleSavedProjects.first { $0.project.id == project.id })
+    #expect(savedProj.runningCount == 1)
+    #expect(savedProj.processes.first?.livePort?.port == serverPort)
+
+    let allOtherConsoleProcs = store.consoleRuntimeLayout.projects.flatMap(\.processes)
+        + store.consoleRuntimeLayout.other.flatMap(\.processes)
+    #expect(!allOtherConsoleProcs.contains { $0.listeningPorts.contains(serverPort) })
+    #expect(!allOtherConsoleProcs.contains { $0.workingDirectory == canonicalAppDir })
+    #expect(!store.popoverProjection.historyItems.contains { $0.port == serverPort })
+
+    // Selecting the saved process streams its supervised stdout logs
+    store.selectedConsoleItems = [.savedProcess(projectID: project.id, processID: savedProc.id)]
+    for _ in 0..<40 {
+        if store.logSession.entries.contains(where: { $0.message.contains("NPM_SERVER_READY_\(serverPort)") }) {
+            break
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    #expect(store.logSession.entries.contains(where: { $0.message.contains("NPM_SERVER_READY_\(serverPort)") }))
+
+    // Stop saved process cleanly terminates both npm and child node
+    await store.stopSavedProcess(savedProc)
+    for _ in 0..<40 {
+        await store.refreshNow()
+        if !store.hostPorts.contains(where: { $0.port == serverPort }) { break }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    #expect(!store.hostPorts.contains(where: { $0.port == serverPort }))
+    #expect(store.matchingLivePort(for: savedProc) == nil)
+}

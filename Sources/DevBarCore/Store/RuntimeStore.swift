@@ -453,13 +453,21 @@ public final class RuntimeStore {
             return (listeners, allProcs)
         }.value
 
+        var rawProcessMap: [Int32: RawProcessInfo] = [:]
+        var rawProcessSampleMap: [Int32: RawProcessSample] = [:]
+        if includeAllProcesses {
+            rawProcessMap.reserveCapacity(rawAllProcesses.count)
+            rawProcessSampleMap.reserveCapacity(rawAllProcesses.count)
+            for sample in rawAllProcesses {
+                rawProcessMap[sample.process.pid] = sample.process
+                rawProcessSampleMap[sample.process.pid] = sample
+            }
+        }
+
         var resolvedPorts: [ListeningPort] = []
         var activeWorktreeCandidatePaths = Set<String>()
-        var portsByPID: [Int32: [UInt16]] = [:]
 
         for sample in rawSamples {
-            portsByPID[sample.process.pid, default: []].append(sample.port)
-
             // Suppress duplicate VM proxy host socket when Compose already attributes this published port
             if composeAttributedPorts.contains(sample.port),
                PortClassifier.isContainerRuntimeProxy(sample.process) {
@@ -467,7 +475,7 @@ public final class RuntimeStore {
             }
 
             let root = ProcessTreeResolver.resolveRoot(for: sample.process) { pid in
-                probe.inspectProcess(pid: pid)
+                rawProcessMap[pid] ?? probe.inspectProcess(pid: pid)
             }
             let candidatePath = root.workingDirectory ?? sample.process.workingDirectory
             if let candidatePath {
@@ -484,26 +492,143 @@ public final class RuntimeStore {
         }
 
         if includeAllProcesses {
-            let activeSupervisedPIDs = Set(
-                supervisedProcesses
-                    .filter { $0.state == .running || $0.state == .starting }
-                    .compactMap(\.pid)
-            )
+            let activeSupervised = supervisedProcesses.filter {
+                $0.state == .running || $0.state == .starting
+            }
+            let activeSupervisedPIDs = Set(activeSupervised.compactMap(\.pid))
+            var activeSupervisedByPID: [Int32: SupervisedProcess] = [:]
+            for sup in activeSupervised {
+                if let pid = sup.pid, pid > 0 {
+                    activeSupervisedByPID[pid] = sup
+                }
+            }
+
+            func owningActiveSupervised(for port: ListeningPort) -> SupervisedProcess? {
+                for sup in activeSupervised {
+                    guard let supPID = sup.pid, supPID > 0, rawProcessMap[supPID] != nil else {
+                        continue
+                    }
+                    if supPID == port.pid || supPID == port.rootPID {
+                        return sup
+                    }
+                    if let supPGID = sup.pgid, supPGID > 1, supPGID == port.pgid {
+                        return sup
+                    }
+                    var cursor = port.pid
+                    var hops = 0
+                    while cursor > 1 && hops < 16 {
+                        if cursor == supPID {
+                            return sup
+                        }
+                        guard let info = rawProcessMap[cursor], info.ppid != cursor else { break }
+                        cursor = info.ppid
+                        hops += 1
+                    }
+                }
+                return nil
+            }
+
+            struct ProcessDisplayOverride {
+                var name: String
+                var command: String?
+                var workingDirectory: String?
+            }
+
+            var portsByRepresentativePID: [Int32: [UInt16]] = [:]
+            var delegatedChildListenerPIDs = Set<Int32>()
+            var displayOverrideByPID: [Int32: ProcessDisplayOverride] = [:]
+            var rolledUpCPUByPID: [Int32: Double] = [:]
+            var rolledUpMemoryByPID: [Int32: UInt64] = [:]
+            var rolledUpChildPIDs = Set<Int32>()
+
+            for port in resolvedPorts where port.source == .hostProcess && port.pid > 0 {
+                let representativePID: Int32
+                if let sup = owningActiveSupervised(for: port), let supPID = sup.pid {
+                    representativePID = supPID
+                    if port.pid != supPID {
+                        delegatedChildListenerPIDs.insert(port.pid)
+                    }
+                    if let rootPID = port.rootPID, rootPID > 0, rootPID != supPID {
+                        delegatedChildListenerPIDs.insert(rootPID)
+                    }
+                    if displayOverrideByPID[supPID] == nil {
+                        let preferredName = ProcessTreeResolver.displayName(forCommand: sup.command)
+                            ?? port.processName
+                        displayOverrideByPID[supPID] = ProcessDisplayOverride(
+                            name: preferredName,
+                            command: sup.command,
+                            workingDirectory: sup.workspacePath
+                        )
+                    }
+                } else if let rootPID = port.rootPID, rootPID > 0, rootPID != port.pid, rawProcessMap[rootPID] != nil {
+                    representativePID = rootPID
+                    delegatedChildListenerPIDs.insert(port.pid)
+                    if displayOverrideByPID[rootPID] == nil {
+                        displayOverrideByPID[rootPID] = ProcessDisplayOverride(
+                            name: port.processName,
+                            command: port.rootCommand,
+                            workingDirectory: port.rootWorkingDirectory ?? port.workingDirectory
+                        )
+                    }
+                } else {
+                    representativePID = port.pid
+                    if let raw = rawProcessMap[port.pid],
+                       port.processName != raw.name,
+                       displayOverrideByPID[port.pid] == nil {
+                        displayOverrideByPID[port.pid] = ProcessDisplayOverride(
+                            name: port.processName,
+                            command: port.rootCommand,
+                            workingDirectory: port.rootWorkingDirectory ?? port.workingDirectory
+                        )
+                    }
+                }
+
+                portsByRepresentativePID[representativePID, default: []].append(port.port)
+                if representativePID != port.pid, rolledUpChildPIDs.insert(port.pid).inserted {
+                    let childSample = rawProcessSampleMap[port.pid]
+                    rolledUpCPUByPID[representativePID, default: 0] += childSample?.cpuPercent ?? port.cpuPercent
+                    rolledUpMemoryByPID[representativePID, default: 0] += childSample?.process.memoryBytes ?? port.memoryBytes
+                }
+            }
+
+            // Ensure active supervised processes display their parent script/command name even before a port binds.
+            for (supPID, sup) in activeSupervisedByPID where displayOverrideByPID[supPID] == nil {
+                guard let raw = rawProcessMap[supPID] else { continue }
+                let lowerName = raw.name.lowercased()
+                let isWrapperOrNode = ProcessTreeResolver.isBoundaryProcess(raw)
+                    || lowerName == "node"
+                    || lowerName == "nodejs"
+                if isWrapperOrNode,
+                   let derivedName = ProcessTreeResolver.displayName(forCommand: sup.command),
+                   !derivedName.isEmpty {
+                    displayOverrideByPID[supPID] = ProcessDisplayOverride(
+                        name: derivedName,
+                        command: sup.command,
+                        workingDirectory: sup.workspacePath
+                    )
+                }
+            }
+
             self.allProcesses = rawAllProcesses.map { sample in
                 let info = sample.process
+                let pid = info.pid
+                let override = displayOverrideByPID[pid]
+                let effectivePorts = delegatedChildListenerPIDs.contains(pid)
+                    ? []
+                    : (portsByRepresentativePID[pid] ?? [])
                 return SystemProcess(
-                    pid: info.pid,
+                    pid: pid,
                     ppid: info.ppid,
                     pgid: info.pgid,
                     uid: info.uid,
-                    name: info.name,
+                    name: override?.name ?? info.name,
                     executablePath: info.executablePath,
-                    commandLine: info.commandLine,
-                    workingDirectory: info.workingDirectory,
-                    cpuPercent: sample.cpuPercent,
-                    memoryBytes: info.memoryBytes,
-                    listeningPorts: portsByPID[info.pid] ?? [],
-                    isSupervised: activeSupervisedPIDs.contains(info.pid)
+                    commandLine: override?.command ?? info.commandLine,
+                    workingDirectory: override?.workingDirectory ?? info.workingDirectory,
+                    cpuPercent: sample.cpuPercent + (rolledUpCPUByPID[pid] ?? 0),
+                    memoryBytes: info.memoryBytes + (rolledUpMemoryByPID[pid] ?? 0),
+                    listeningPorts: effectivePorts,
+                    isSupervised: activeSupervisedPIDs.contains(pid)
                 )
             }
         }
@@ -919,9 +1044,16 @@ public final class RuntimeStore {
                         ?? proc.workingDirectory
                 ) ?? ""
                 let trimmedName = proc.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let portName = matchingPort.processName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedName: String
+                if !portName.isEmpty && (trimmedName.isEmpty || trimmedName.lowercased() == "node") {
+                    resolvedName = portName
+                } else {
+                    resolvedName = trimmedName.isEmpty ? portName : trimmedName
+                }
                 let port = proc.listeningPorts.first ?? matchingPort.port
                 return SavedProjectProcess(
-                    name: trimmedName.isEmpty ? matchingPort.processName : trimmedName,
+                    name: resolvedName,
                     command: cmd,
                     workingDirectory: cwd,
                     port: port
@@ -1382,18 +1514,24 @@ public final class RuntimeStore {
     }
 
     public func matchingLiveProcess(for process: SavedProjectProcess) -> SystemProcess? {
-        if let livePort = matchingLivePort(for: process),
-           livePort.source == .hostProcess,
-           livePort.pid > 0,
-           let matched = allProcesses.first(where: { $0.pid == livePort.pid }) {
-            return matched
-        }
         if let sup = matchingSupervisedProcess(for: process),
            sup.state == .running || sup.state == .starting,
            let pid = sup.pid,
            pid > 0,
            let matched = allProcesses.first(where: { $0.pid == pid }) {
             return matched
+        }
+        if let livePort = matchingLivePort(for: process),
+           livePort.source == .hostProcess {
+            if let rootPID = livePort.rootPID,
+               rootPID > 0,
+               let matchedRoot = allProcesses.first(where: { $0.pid == rootPID }) {
+                return matchedRoot
+            }
+            if livePort.pid > 0,
+               let matched = allProcesses.first(where: { $0.pid == livePort.pid }) {
+                return matched
+            }
         }
         let candidates = allProcesses.filter { Self.savedProcess(process, matchesSystemProcess: $0) }
         guard !candidates.isEmpty else { return nil }
@@ -1416,13 +1554,92 @@ public final class RuntimeStore {
         return candidates.first
     }
 
+    private func supervisedTreePIDs(for sup: SupervisedProcess) -> Set<Int32> {
+        var pids = Set<Int32>()
+        if let supPID = sup.pid, supPID > 0 {
+            pids.insert(supPID)
+        }
+        let supPGID = sup.pgid
+        if let supPGID, supPGID > 1 {
+            for proc in allProcesses where proc.pgid == supPGID {
+                pids.insert(proc.pid)
+            }
+            for port in hostPorts where port.pgid == supPGID {
+                if port.pid > 0 { pids.insert(port.pid) }
+                if let rootPID = port.rootPID, rootPID > 0 { pids.insert(rootPID) }
+            }
+        }
+        var changed = true
+        while changed {
+            changed = false
+            for proc in allProcesses where proc.ppid > 1 && pids.contains(proc.ppid) {
+                if pids.insert(proc.pid).inserted {
+                    changed = true
+                }
+            }
+            for port in hostPorts where port.pid > 0 {
+                if pids.contains(port.ppid) || port.rootPID.map(pids.contains) == true {
+                    if pids.insert(port.pid).inserted {
+                        changed = true
+                    }
+                    if let rootPID = port.rootPID, rootPID > 0, pids.insert(rootPID).inserted {
+                        changed = true
+                    }
+                }
+            }
+        }
+        return pids
+    }
+
+    private func port(_ port: ListeningPort, belongsToSupervised sup: SupervisedProcess) -> Bool {
+        guard sup.state == .running || sup.state == .starting,
+              port.source == .hostProcess else {
+            return false
+        }
+        if let supPID = sup.pid, supPID > 0, (port.pid == supPID || port.rootPID == supPID) {
+            return true
+        }
+        if let supPGID = sup.pgid, supPGID > 1, port.pgid == supPGID {
+            return true
+        }
+        let treePIDs = supervisedTreePIDs(for: sup)
+        return treePIDs.contains(port.pid) || (port.rootPID.map(treePIDs.contains) == true)
+    }
+
+    public func matchingLivePorts(for process: SavedProjectProcess) -> [ListeningPort] {
+        let activeSup = matchingSupervisedProcess(for: process).flatMap { sup in
+            (sup.state == .running || sup.state == .starting) ? sup : nil
+        }
+        return allCombinedPorts.filter { port in
+            if Self.savedProcess(process, matchesPort: port) {
+                return true
+            }
+            if let activeSup, self.port(port, belongsToSupervised: activeSup) {
+                return true
+            }
+            return false
+        }
+    }
+
+    private func savedProjectOwnedPortIDs() -> Set<String> {
+        let allSaved = preferences.savedProjects.flatMap(\.processes)
+        guard !allSaved.isEmpty else { return [] }
+        var owned = Set<String>()
+        for saved in allSaved {
+            for port in matchingLivePorts(for: saved) {
+                owned.insert(port.id)
+            }
+        }
+        return owned
+    }
+
     private func savedProjectOwnedPIDs() -> Set<Int32> {
         let allSaved = preferences.savedProjects.flatMap(\.processes)
         guard !allSaved.isEmpty else { return [] }
 
         var owned = Set<Int32>()
         for saved in allSaved {
-            if let livePort = matchingLivePort(for: saved), livePort.source == .hostProcess {
+            for livePort in matchingLivePorts(for: saved) where livePort.source == .hostProcess {
                 if livePort.pid > 0 {
                     owned.insert(livePort.pid)
                 }
@@ -1431,10 +1648,8 @@ public final class RuntimeStore {
                 }
             }
             if let sup = matchingSupervisedProcess(for: saved),
-               sup.state == .running || sup.state == .starting,
-               let pid = sup.pid,
-               pid > 0 {
-                owned.insert(pid)
+               sup.state == .running || sup.state == .starting {
+                owned.formUnion(supervisedTreePIDs(for: sup))
             }
         }
 
@@ -1443,11 +1658,22 @@ public final class RuntimeStore {
                 owned.insert(proc.pid)
             }
         }
+
+        // Include any descendants of saved-project-owned parent processes (e.g. npm -> sh -> node).
+        var changed = true
+        while changed {
+            changed = false
+            for proc in allProcesses where proc.ppid > 1 && owned.contains(proc.ppid) {
+                if owned.insert(proc.pid).inserted {
+                    changed = true
+                }
+            }
+        }
         return owned
     }
 
     public func matchingLivePort(for process: SavedProjectProcess) -> ListeningPort? {
-        let candidates = allCombinedPorts.filter { Self.savedProcess(process, matchesPort: $0) }
+        let candidates = matchingLivePorts(for: process)
         guard !candidates.isEmpty else { return nil }
         let procCmd = PortHistoryItem.normalizeCommand(process.command)
         if let exactBoth = candidates.first(where: {
@@ -1457,6 +1683,9 @@ public final class RuntimeStore {
         }
         if let portMatch = candidates.first(where: { process.port != nil && $0.port == process.port }) {
             return portMatch
+        }
+        if let nonEphemeral = candidates.first(where: { !PortHistoryItem.isEphemeralPort($0.port) }) {
+            return nonEphemeral
         }
         return candidates.first
     }
@@ -1530,12 +1759,18 @@ public final class RuntimeStore {
         var externalProcs: [SystemProcess] = []
 
         for process in project.processes {
-            if let sup = matchingSupervisedProcess(for: process),
-               sup.state == .running || sup.state == .starting {
-                supervisedIDs.append(sup.id)
-            } else if let livePort = matchingLivePort(for: process) {
-                externalPorts.append(livePort)
-            } else if let liveProc = matchingLiveProcess(for: process) {
+            let activeSup = matchingSupervisedProcess(for: process).flatMap { sup in
+                (sup.state == .running || sup.state == .starting) ? sup : nil
+            }
+            if let activeSup {
+                supervisedIDs.append(activeSup.id)
+            }
+            let livePorts = matchingLivePorts(for: process).filter { $0.source == .hostProcess }
+            if !livePorts.isEmpty {
+                for lp in livePorts where activeSup == nil || !port(lp, belongsToSupervised: activeSup!) {
+                    externalPorts.append(lp)
+                }
+            } else if activeSup == nil, let liveProc = matchingLiveProcess(for: process) {
                 externalProcs.append(liveProc)
             }
         }
@@ -1603,12 +1838,20 @@ public final class RuntimeStore {
         busySavedProcessIDs.insert(process.id)
         defer { busySavedProcessIDs.remove(process.id) }
 
-        if let livePort = matchingLivePort(for: process) {
-            _ = await supervisor.terminate(port: livePort)
-        } else if let sup = matchingSupervisedProcess(for: process),
-                  sup.state == .running || sup.state == .starting {
-            _ = await supervisor.terminateSupervised(id: sup.id)
-        } else if let liveProc = matchingLiveProcess(for: process) {
+        let activeSup = matchingSupervisedProcess(for: process).flatMap { sup in
+            (sup.state == .running || sup.state == .starting) ? sup : nil
+        }
+        let livePorts = matchingLivePorts(for: process).filter { $0.source == .hostProcess }
+
+        if let activeSup {
+            _ = await supervisor.terminateSupervised(id: activeSup.id)
+        }
+        for livePort in livePorts {
+            if activeSup == nil || !port(livePort, belongsToSupervised: activeSup!) {
+                _ = await supervisor.terminate(port: livePort)
+            }
+        }
+        if activeSup == nil && livePorts.isEmpty, let liveProc = matchingLiveProcess(for: process) {
             _ = await supervisor.terminateTargets(
                 pid: liveProc.pid,
                 rootPID: liveProc.pid,
@@ -1627,12 +1870,20 @@ public final class RuntimeStore {
         await ensureLogServiceCallbackConfigured()
         await ensureSupervisorCallbackConfigured()
 
-        if let livePort = matchingLivePort(for: process) {
-            _ = await supervisor.terminate(port: livePort)
-        } else if let sup = matchingSupervisedProcess(for: process),
-                  sup.state == .running || sup.state == .starting {
-            _ = await supervisor.terminateSupervised(id: sup.id)
-        } else if let liveProc = matchingLiveProcess(for: process) {
+        let activeSup = matchingSupervisedProcess(for: process).flatMap { sup in
+            (sup.state == .running || sup.state == .starting) ? sup : nil
+        }
+        let livePorts = matchingLivePorts(for: process).filter { $0.source == .hostProcess }
+
+        if let activeSup {
+            _ = await supervisor.terminateSupervised(id: activeSup.id)
+        }
+        for livePort in livePorts {
+            if activeSup == nil || !port(livePort, belongsToSupervised: activeSup!) {
+                _ = await supervisor.terminate(port: livePort)
+            }
+        }
+        if activeSup == nil && livePorts.isEmpty, let liveProc = matchingLiveProcess(for: process) {
             _ = await supervisor.terminateTargets(
                 pid: liveProc.pid,
                 rootPID: liveProc.pid,
@@ -1798,13 +2049,24 @@ public final class RuntimeStore {
     }
 
     public func supervisedLog(for port: ListeningPort) -> SupervisedProcess? {
+        let activeFirst = supervisedProcesses.filter { $0.state == .running || $0.state == .starting }
+        if let treeMatch = activeFirst.first(where: { self.port(port, belongsToSupervised: $0) }) {
+            return treeMatch
+        }
         let cwd = port.workspaceID ?? port.rootWorkingDirectory ?? port.workingDirectory
+        let normCmd = PortHistoryItem.normalizeCommand(port.rootCommand)
         if let cwd {
             let norm = CanonicalPath.resolve(cwd)
             if let exact = supervisedProcesses.first(where: {
                 $0.port == port.port && CanonicalPath.resolve($0.workspacePath) == norm
             }) {
                 return exact
+            }
+            if let normCmd, let cmdMatch = supervisedProcesses.first(where: {
+                CanonicalPath.resolve($0.workspacePath) == norm
+                    && PortHistoryItem.normalizeCommand($0.command) == normCmd
+            }) {
+                return cmdMatch
             }
         }
         return supervisedProcesses.first { $0.port == port.port }
@@ -1958,8 +2220,9 @@ public final class RuntimeStore {
         var matchedHistoryIDs = Set<String>()
         var historyRows: [HistoryRowProjection] = []
 
+        let ownedPortIDs = savedProjectOwnedPortIDs()
         for port in allCombinedPorts {
-            if allSavedProcesses.contains(where: { Self.savedProcess($0, matchesPort: port) }) {
+            if ownedPortIDs.contains(port.id) {
                 continue
             }
             guard PortClassifier.tab(for: port) == tab else {
@@ -2489,6 +2752,9 @@ public final class RuntimeStore {
         for (idx, folder) in grouping.groups.enumerated() {
             for port in folder.ports where port.source == .hostProcess && port.pid > 0 {
                 projectIndexByPortPID[port.pid] = idx
+                if let rootPID = port.rootPID, rootPID > 0 {
+                    projectIndexByPortPID[rootPID] = idx
+                }
             }
         }
 
@@ -2735,16 +3001,41 @@ public final class RuntimeStore {
         )
     }
 
+    private func hostPortsByPIDIndex() -> [Int32: [ListeningPort]] {
+        var index: [Int32: [ListeningPort]] = [:]
+        let activeSupervised = supervisedProcesses.filter {
+            $0.state == .running || $0.state == .starting
+        }
+        for port in hostPorts {
+            if port.pid > 0 {
+                index[port.pid, default: []].append(port)
+            }
+            if let rootPID = port.rootPID, rootPID > 0, rootPID != port.pid {
+                index[rootPID, default: []].append(port)
+            }
+            for sup in activeSupervised {
+                if let supPID = sup.pid,
+                   supPID > 0,
+                   supPID != port.pid,
+                   supPID != port.rootPID,
+                   self.port(port, belongsToSupervised: sup) {
+                    index[supPID, default: []].append(port)
+                }
+            }
+        }
+        return index
+    }
+
     private func inferredConsoleTab(for target: ConsoleTarget) -> RuntimeTab? {
         switch target {
         case .container:
             return .docker
         case let .hostProcess(pid):
-            let hostPortsByPID = Dictionary(grouping: hostPorts, by: \.pid)
+            let hostPortsByPID = hostPortsByPIDIndex()
             if let proc = resolveHostProcess(pid: pid) {
                 return consoleTab(for: proc, hostPortsByPID: hostPortsByPID)
             }
-            if let port = hostPorts.first(where: { $0.pid == pid }) {
+            if let port = hostPorts.first(where: { $0.pid == pid || $0.rootPID == pid }) {
                 return PortClassifier.tab(for: port)
             }
             if supervisedProcesses.contains(where: { $0.pid == pid }) {
@@ -2763,7 +3054,7 @@ public final class RuntimeStore {
         case let .hostProcess(pid):
             if let match = allGroups.first(where: { group in
                 group.processes.contains(where: { $0.pid == pid })
-                    || group.ports.contains(where: { $0.source == .hostProcess && $0.pid == pid })
+                    || group.ports.contains(where: { $0.source == .hostProcess && ($0.pid == pid || $0.rootPID == pid) })
             }) {
                 containingGroup = match
             } else if let supervised = supervisedProcesses.first(where: { $0.pid == pid }) {
@@ -2800,6 +3091,9 @@ public final class RuntimeStore {
         }
         if let supervised = supervisedLog(for: port), let pid = supervised.pid, pid > 0 {
             openConsole(for: .hostProcess(pid: pid))
+        } else if let rootPID = port.rootPID, rootPID > 0,
+                  allProcesses.isEmpty || allProcesses.contains(where: { $0.pid == rootPID }) {
+            openConsole(for: .hostProcess(pid: rootPID))
         } else if port.pid > 0 {
             openConsole(for: .hostProcess(pid: port.pid))
         } else {
@@ -2830,7 +3124,7 @@ public final class RuntimeStore {
     }
 
     private func scopedConsoleProcesses() -> [SystemProcess] {
-        let hostPortsByPID = Dictionary(grouping: hostPorts, by: \.pid)
+        let hostPortsByPID = hostPortsByPIDIndex()
         return allProcesses.filter { proc in
             guard !proc.listeningPorts.isEmpty || proc.isSupervised else {
                 return false
@@ -3059,16 +3353,17 @@ public final class RuntimeStore {
         if let found = allProcesses.first(where: { $0.pid == pid }) {
             return found
         }
-        if let portMatch = hostPorts.first(where: { $0.pid == pid }) {
+        if let portMatch = hostPorts.first(where: { $0.pid == pid || $0.rootPID == pid }) {
+            let effectivePID = (portMatch.rootPID == pid) ? pid : portMatch.pid
             return SystemProcess(
-                pid: portMatch.pid,
+                pid: effectivePID,
                 ppid: portMatch.ppid,
                 pgid: portMatch.pgid,
                 uid: portMatch.uid,
                 name: portMatch.processName,
                 executablePath: portMatch.executablePath,
                 commandLine: portMatch.rootCommand,
-                workingDirectory: portMatch.workingDirectory,
+                workingDirectory: portMatch.rootWorkingDirectory ?? portMatch.workingDirectory,
                 cpuPercent: portMatch.cpuPercent,
                 memoryBytes: portMatch.memoryBytes,
                 listeningPorts: [portMatch.port],
@@ -3094,22 +3389,26 @@ public final class RuntimeStore {
                   let proc = project.processes.first(where: { $0.id == processID }) else {
                 return nil
             }
-            if let livePort = matchingLivePort(for: proc) {
-                if livePort.source == .composeService {
-                    return resolveContainerTarget(for: livePort)
-                }
-                if let sup = supervisedLog(for: livePort), let pid = sup.pid, pid > 0 {
-                    return .hostProcess(pid: pid)
-                }
-                if livePort.pid > 0 {
-                    return .hostProcess(pid: livePort.pid)
-                }
+            if let livePort = matchingLivePort(for: proc), livePort.source == .composeService {
+                return resolveContainerTarget(for: livePort)
             }
             if let sup = matchingSupervisedProcess(for: proc),
                sup.state == .running || sup.state == .starting,
                let pid = sup.pid,
                pid > 0 {
                 return .hostProcess(pid: pid)
+            }
+            if let livePort = matchingLivePort(for: proc) {
+                if let sup = supervisedLog(for: livePort), let pid = sup.pid, pid > 0 {
+                    return .hostProcess(pid: pid)
+                }
+                if let rootPID = livePort.rootPID, rootPID > 0,
+                   allProcesses.isEmpty || allProcesses.contains(where: { $0.pid == rootPID }) {
+                    return .hostProcess(pid: rootPID)
+                }
+                if livePort.pid > 0 {
+                    return .hostProcess(pid: livePort.pid)
+                }
             }
             if let liveProc = matchingLiveProcess(for: proc), liveProc.pid > 0 {
                 return .hostProcess(pid: liveProc.pid)
@@ -3243,6 +3542,7 @@ public final class RuntimeStore {
         )
         let livePIDs = Set(allProcesses.map(\.pid))
             .union(hostPorts.map(\.pid))
+            .union(hostPorts.compactMap(\.rootPID))
             .union(activeSupervisedPIDs)
         let liveContainerIDs = Set(allConsoleContainers.map(\.containerID))
 
@@ -3309,6 +3609,22 @@ public final class RuntimeStore {
             }
         }
 
+        if let rawInfo = portProbe.inspectProcess(pid: proc.pid) {
+            let root = ProcessTreeResolver.resolveRoot(for: rawInfo) { pid in
+                portProbe.inspectProcess(pid: pid)
+            }
+            let command = (root.command ?? proc.commandLine ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let cwd = (root.workingDirectory ?? proc.workingDirectory ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !command.isEmpty && !cwd.isEmpty {
+                return RelaunchCandidate(
+                    command: command,
+                    workingDirectory: cwd,
+                    port: proc.listeningPorts.first,
+                    matchingPort: nil
+                )
+            }
+        }
+
         let command = (proc.commandLine ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let cwd = (proc.workingDirectory ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !command.isEmpty, !cwd.isEmpty else { return nil }
@@ -3325,6 +3641,14 @@ public final class RuntimeStore {
               let candidate = relaunchCandidateForSelectedProcess else {
             return
         }
+        let wasSavedSelection: Bool = {
+            if selectedConsoleItems.count == 1,
+               let first = selectedConsoleItems.first,
+               case .savedProcess = first {
+                return true
+            }
+            return false
+        }()
         await ensureLogServiceCallbackConfigured()
         await ensureSupervisorCallbackConfigured()
         do {
@@ -3332,10 +3656,16 @@ public final class RuntimeStore {
             if let port = candidate.matchingPort {
                 launched = try await supervisor.restart(port: port, commandOverride: candidate.command)
             } else {
+                let rawInfo = portProbe.inspectProcess(pid: proc.pid)
+                let root = rawInfo.map { info in
+                    ProcessTreeResolver.resolveRoot(for: info) { pid in
+                        portProbe.inspectProcess(pid: pid)
+                    }
+                }
                 _ = await supervisor.terminateTargets(
                     pid: proc.pid,
-                    rootPID: proc.pid,
-                    pgid: proc.pgid,
+                    rootPID: root?.rootPID ?? proc.pid,
+                    pgid: (root?.rootPGID ?? 0) > 0 ? (root?.rootPGID ?? proc.pgid) : proc.pgid,
                     port: candidate.port
                 )
                 launched = try await supervisor.launchSupervised(
@@ -3345,7 +3675,9 @@ public final class RuntimeStore {
                 )
             }
             self.supervisedProcesses = await supervisor.allSupervisedProcesses()
-            if let newPID = launched.pid, newPID > 0 {
+            if wasSavedSelection {
+                syncSavedProcessTargetsIfNeeded()
+            } else if let newPID = launched.pid, newPID > 0 {
                 selectConsoleTarget(.hostProcess(pid: newPID))
             }
             await refreshNow()
@@ -3356,18 +3688,45 @@ public final class RuntimeStore {
 
     public func terminateSelectedProcess() async {
         guard let proc = selectedConsoleProcess else { return }
-        _ = await supervisor.terminateTargets(
-            pid: proc.pid,
-            rootPID: proc.pid,
-            pgid: proc.pgid,
-            port: proc.listeningPorts.first
-        )
+        await terminateHostProcessModel(proc)
+        self.supervisedProcesses = await supervisor.allSupervisedProcesses()
         await refreshNow()
     }
 
     public func terminateHostProcesses<S: Sequence>(_ pids: S) async where S.Element == Int32 {
         for pid in Set(pids) {
             guard let proc = resolveHostProcess(pid: pid) else { continue }
+            await terminateHostProcessModel(proc)
+        }
+        self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+        await refreshNow()
+    }
+
+    private func terminateHostProcessModel(_ proc: SystemProcess) async {
+        let activeSup = supervisedProcesses.first(where: { sup in
+            guard sup.state == .running || sup.state == .starting else { return false }
+            if sup.pid == proc.pid { return true }
+            if let supPGID = sup.pgid, supPGID > 1, supPGID == proc.pgid { return true }
+            return false
+        })
+        let matchingPorts = hostPorts.filter { portItem in
+            portItem.pid == proc.pid
+                || portItem.rootPID == proc.pid
+                || (activeSup.map { self.port(portItem, belongsToSupervised: $0) } ?? false)
+        }
+
+        if let activeSup {
+            _ = await supervisor.terminateSupervised(id: activeSup.id)
+        }
+        if !matchingPorts.isEmpty {
+            for matchingPort in matchingPorts {
+                if activeSup == nil || !port(matchingPort, belongsToSupervised: activeSup!) {
+                    _ = await supervisor.terminate(port: matchingPort)
+                }
+            }
+            return
+        }
+        if activeSup == nil {
             _ = await supervisor.terminateTargets(
                 pid: proc.pid,
                 rootPID: proc.pid,
@@ -3375,8 +3734,6 @@ public final class RuntimeStore {
                 port: proc.listeningPorts.first
             )
         }
-        self.supervisedProcesses = await supervisor.allSupervisedProcesses()
-        await refreshNow()
     }
 
     public func startSavedProcesses(_ refs: [(projectID: UUID, processID: UUID)]) async {
@@ -3425,12 +3782,18 @@ public final class RuntimeStore {
                   let proc = project.processes.first(where: { $0.id == ref.processID }) else {
                 continue
             }
-            if let sup = matchingSupervisedProcess(for: proc),
-               sup.state == .running || sup.state == .starting {
-                supervisedIDs.append(sup.id)
-            } else if let livePort = matchingLivePort(for: proc) {
-                externalPorts.append(livePort)
-            } else if let liveProc = matchingLiveProcess(for: proc) {
+            let activeSup = matchingSupervisedProcess(for: proc).flatMap { sup in
+                (sup.state == .running || sup.state == .starting) ? sup : nil
+            }
+            if let activeSup {
+                supervisedIDs.append(activeSup.id)
+            }
+            let livePorts = matchingLivePorts(for: proc).filter { $0.source == .hostProcess }
+            if !livePorts.isEmpty {
+                for lp in livePorts where activeSup == nil || !port(lp, belongsToSupervised: activeSup!) {
+                    externalPorts.append(lp)
+                }
+            } else if activeSup == nil, let liveProc = matchingLiveProcess(for: proc) {
                 externalProcs.append(liveProc)
             }
         }

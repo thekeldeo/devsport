@@ -6,17 +6,20 @@ public struct ResolvedRootCommand: Equatable, Sendable {
     public var rootPGID: Int32
     public var command: String?
     public var workingDirectory: String?
+    public var rootProcessName: String?
 
     public init(
         rootPID: Int32,
         rootPGID: Int32,
         command: String?,
-        workingDirectory: String?
+        workingDirectory: String?,
+        rootProcessName: String? = nil
     ) {
         self.rootPID = rootPID
         self.rootPGID = rootPGID
         self.command = command
         self.workingDirectory = workingDirectory
+        self.rootProcessName = rootProcessName
     }
 }
 
@@ -87,6 +90,7 @@ public enum ProcessTreeResolver {
     ) -> ResolvedRootCommand {
         var current = leaf
         var visited: Set<Int32> = [leaf.pid]
+        var walkedNodes: [RawProcessInfo] = [leaf]
         let maxHops = 16
 
         for _ in 0..<maxHops {
@@ -112,19 +116,24 @@ public enum ProcessTreeResolver {
             }
             visited.insert(parentPID)
             current = parent
+            walkedNodes.append(parent)
         }
 
         let rawCmd = current.commandLine ?? leaf.commandLine
         var resolvedCmd = rawCmd.map(normalizeRunnerCommand)
+        let wasNormalized = (resolvedCmd != rawCmd)
         var resolvedCwd = current.workingDirectory ?? leaf.workingDirectory
         let resolvedPGID = current.pgid > 0 ? current.pgid : leaf.pgid
+        var usedRunnerEnvFallback = false
 
-        if !isPackageManagerCommand(resolvedCmd),
-           let runnerEnv = firstValidRunnerEnvironment(current.runnerEnvironment, leaf.runnerEnvironment),
+        let orderedEnvs = walkedNodes.reversed().map(\.runnerEnvironment)
+        if !isCompletePackageManagerCommand(resolvedCmd),
+           let runnerEnv = firstValidRunnerEnvironment(orderedEnvs),
            let event = runnerEnv.lifecycleEvent?.trimmingCharacters(in: .whitespacesAndNewlines),
            !event.isEmpty {
             let manager = detectPackageManager(from: runnerEnv)
             resolvedCmd = "\(manager) run \(event)"
+            usedRunnerEnvFallback = true
             if let pkgPath = runnerEnv.packageJSONPath?.trimmingCharacters(in: .whitespacesAndNewlines),
                !pkgPath.isEmpty {
                 let pkgDir = URL(fileURLWithPath: pkgPath).deletingLastPathComponent().path
@@ -136,11 +145,19 @@ public enum ProcessTreeResolver {
             }
         }
 
+        let resolvedProcessName: String
+        if current.pid != leaf.pid || usedRunnerEnvFallback || wasNormalized {
+            resolvedProcessName = resolveDisplayName(forRootProcess: current, resolvedCommand: resolvedCmd)
+        } else {
+            resolvedProcessName = current.name
+        }
+
         return ResolvedRootCommand(
             rootPID: current.pid,
             rootPGID: resolvedPGID,
             command: resolvedCmd,
-            workingDirectory: resolvedCwd
+            workingDirectory: resolvedCwd,
+            rootProcessName: resolvedProcessName
         )
     }
 
@@ -156,22 +173,177 @@ public enum ProcessTreeResolver {
             return command
         }
 
-        guard let first = nextToken(in: trimmed, from: trimmed.startIndex),
+        // Unwrap a single quoted proctitle string such as `"npm run dev"` if present.
+        let unquoted: String
+        if trimmed.count >= 2,
+           ((trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"")) || (trimmed.hasPrefix("'") && trimmed.hasSuffix("'"))),
+           let inner = unwrapSingleQuotedPackageManagerTitle(trimmed) {
+            unquoted = inner
+        } else {
+            unquoted = trimmed
+        }
+
+        guard let first = nextToken(in: unquoted, from: unquoted.startIndex),
               isNodeExecutable(first.value),
-              let second = nextToken(in: trimmed, from: first.endIndex) else {
-            return command
+              let second = nextToken(in: unquoted, from: first.endIndex) else {
+            return unquoted == trimmed ? command : unquoted
         }
 
         let scriptBase = URL(fileURLWithPath: second.value).lastPathComponent.lowercased()
         guard let canonicalCLI = nodeScriptManagerMap[scriptBase] else {
-            return command
+            return unquoted == trimmed ? command : unquoted
         }
 
-        let remainder = trimmed[second.endIndex...].drop(while: { $0 == " " || $0 == "\t" })
+        let remainder = unquoted[second.endIndex...].drop(while: { $0 == " " || $0 == "\t" })
         if remainder.isEmpty {
             return canonicalCLI
         }
         return "\(canonicalCLI) \(remainder)"
+    }
+
+    /// Derives a concise display name from a shell/runner command string (e.g. `"npm run dev"`,
+    /// `"PORT=3000 npm run dev"` -> `"npm run dev"`, `"pnpm --filter web dev"` -> `"pnpm --filter web dev"`).
+    public static func displayName(forCommand command: String) -> String? {
+        let normalized = normalizeRunnerCommand(command).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+
+        let tokens = tokenize(normalized)
+        guard !tokens.isEmpty else { return nil }
+
+        // Skip leading KEY=VALUE environment assignments (e.g. PORT=3000 npm run dev).
+        var startIndex = 0
+        while startIndex < tokens.count && isEnvAssignmentToken(tokens[startIndex]) {
+            startIndex += 1
+        }
+        guard startIndex < tokens.count else { return nil }
+
+        let effectiveTokens = Array(tokens[startIndex...])
+        if let runnerName = conciseRunnerDisplayName(fromTokens: effectiveTokens) {
+            return runnerName
+        }
+
+        let firstBase = URL(fileURLWithPath: effectiveTokens[0]).lastPathComponent
+        if isNodeExecutable(effectiveTokens[0]),
+           effectiveTokens.count >= 2,
+           let binTool = nodeModulesBinName(from: effectiveTokens[1]) {
+            return binTool
+        }
+        return firstBase.isEmpty ? nil : firstBase
+    }
+
+    private static func unwrapSingleQuotedPackageManagerTitle(_ trimmed: String) -> String? {
+        let quote = trimmed.first!
+        let inner = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !inner.isEmpty, !inner.contains(quote) else { return nil }
+        guard let first = nextToken(in: inner, from: inner.startIndex) else { return nil }
+        let base = URL(fileURLWithPath: first.value).lastPathComponent.lowercased()
+        guard packageManagerNames.contains(base) else { return nil }
+        return inner
+    }
+
+    private static func resolveDisplayName(
+        forRootProcess root: RawProcessInfo,
+        resolvedCommand: String?
+    ) -> String {
+        if let cmd = resolvedCommand {
+            let tokens = tokenize(cmd)
+            if let runnerName = conciseRunnerDisplayName(fromTokens: tokens) {
+                return runnerName
+            }
+            if isNodeExecutable(root.name),
+               tokens.count >= 2,
+               isNodeExecutable(tokens[0]),
+               let binTool = nodeModulesBinName(from: tokens[1]) {
+                return binTool
+            }
+        }
+        let trimmed = root.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "unknown" : trimmed
+    }
+
+    private static func conciseRunnerDisplayName(fromTokens tokens: [String]) -> String? {
+        guard let first = tokens.first else { return nil }
+        let manager = URL(fileURLWithPath: first).lastPathComponent.lowercased()
+        guard packageManagerNames.contains(manager) else { return nil }
+        guard tokens.count > 1 else { return manager }
+
+        var parts: [String] = [manager]
+        var idx = 1
+        var sawScriptName = false
+
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if tok == "--" {
+                break
+            }
+            if tok.hasPrefix("-") {
+                if sawScriptName {
+                    // Stop at trailing flags after script name (e.g. npm run dev --port=3000)
+                    break
+                }
+                // Preserve workspace/filter selector flags before script name (e.g. pnpm --filter web dev)
+                if tok == "--filter" || tok == "-F" || tok == "--workspace" || tok == "-w" || tok == "--cwd" {
+                    parts.append(tok)
+                    if idx + 1 < tokens.count {
+                        parts.append(tokens[idx + 1])
+                        idx += 2
+                        continue
+                    }
+                }
+                idx += 1
+                continue
+            }
+
+            if tok == "workspace" && idx + 1 < tokens.count {
+                parts.append(tok)
+                parts.append(tokens[idx + 1])
+                idx += 2
+                continue
+            }
+
+            parts.append(tok)
+            if tok == "run" || tok == "run-script" || tok == "exec" {
+                idx += 1
+                continue
+            }
+            sawScriptName = true
+            if manager == "npx" {
+                break
+            }
+            idx += 1
+            if sawScriptName {
+                break
+            }
+        }
+
+        return parts.joined(separator: " ")
+    }
+
+    private static func isEnvAssignmentToken(_ token: String) -> Bool {
+        guard let eqIndex = token.firstIndex(of: "="), eqIndex > token.startIndex else {
+            return false
+        }
+        let key = token[..<eqIndex]
+        return key.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+    }
+
+    private static func nodeModulesBinName(from path: String) -> String? {
+        let lower = path.lowercased()
+        guard lower.contains("/node_modules/.bin/") || lower.hasPrefix("node_modules/.bin/") else {
+            return nil
+        }
+        let base = URL(fileURLWithPath: path).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        return base.isEmpty ? nil : base
+    }
+
+    private static func tokenize(_ text: String) -> [String] {
+        var result: [String] = []
+        var cursor = text.startIndex
+        while let tok = nextToken(in: text, from: cursor) {
+            result.append(tok.value)
+            cursor = tok.endIndex
+        }
+        return result
     }
 
     private static func isHardBoundaryProcess(_ proc: RawProcessInfo, selfPID: Int32) -> Bool {
@@ -187,9 +359,9 @@ public enum ProcessTreeResolver {
             if hardBoundaryNames.contains(base) {
                 return true
             }
-            // GUI app main binaries inside .app/Contents/MacOS act as process-tree boundaries
-            // (whereas Node/Python CLI tools run outside .app bundles or inside toolchains).
-            if execPath.contains(".app/contents/macos/") && !execPath.contains("helper") {
+            // GUI app binaries & helpers inside .app/Contents/MacOS act as process-tree boundaries
+            // (excluding Python.framework's embedded Python.app interpreter bundle).
+            if execPath.contains(".app/contents/macos/") && !execPath.contains("python.framework/") {
                 return true
             }
         }
@@ -279,7 +451,7 @@ public enum ProcessTreeResolver {
         return false
     }
 
-    private static func isPackageManagerCommand(_ command: String?) -> Bool {
+    public static func isPackageManagerCommand(_ command: String?) -> Bool {
         guard let command else {
             return false
         }
@@ -292,11 +464,27 @@ public enum ProcessTreeResolver {
         return packageManagerNames.contains(base)
     }
 
+    private static func isCompletePackageManagerCommand(_ command: String?) -> Bool {
+        guard let command else {
+            return false
+        }
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let first = nextToken(in: trimmed, from: trimmed.startIndex) else {
+            return false
+        }
+        let base = URL(fileURLWithPath: first.value).lastPathComponent.lowercased()
+        guard packageManagerNames.contains(base) else {
+            return false
+        }
+        // Require at least a subcommand/script token; bare `"npm"` should still fall back to RunnerEnvironment.
+        return nextToken(in: trimmed, from: first.endIndex) != nil
+    }
+
     private static func firstValidRunnerEnvironment(
-        _ primary: RunnerEnvironment?,
-        _ secondary: RunnerEnvironment?
+        _ candidates: [RunnerEnvironment?]
     ) -> RunnerEnvironment? {
-        for candidate in [primary, secondary] {
+        for candidate in candidates {
             if let env = candidate,
                let event = env.lifecycleEvent?.trimmingCharacters(in: .whitespacesAndNewlines),
                !event.isEmpty,
@@ -617,11 +805,25 @@ public enum PortClassifier {
         preferences: AppPreferences,
         currentUID: UInt32 = getuid()
     ) -> ListeningPort {
-        let tier = classify(process: sample.process, workspaceMatch: workspaceMatch)
+        var tier = classify(process: sample.process, workspaceMatch: workspaceMatch)
         let workspacePath = workspaceMatch?.worktree.path
         let overrideCmd = workspacePath.flatMap { preferences.restartCommand(forWorkspace: $0) }
         let effectiveCommand = overrideCmd ?? root.command
         let effectiveCwd = workspacePath ?? root.workingDirectory ?? sample.process.workingDirectory
+
+        if tier == .systemNoise,
+           ProcessTreeResolver.isPackageManagerCommand(effectiveCommand),
+           !explicitSystemNoiseNames.contains(sample.process.name.lowercased()) {
+            tier = .unattachedDev
+        }
+
+        let displayProcessName: String
+        if let rootName = root.rootProcessName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rootName.isEmpty {
+            displayProcessName = rootName
+        } else {
+            displayProcessName = sample.process.name
+        }
 
         let sameUserOrRoot = (currentUID == 0 || sample.process.uid == currentUID)
         let hasValidCommand = !(effectiveCommand?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -634,7 +836,7 @@ public enum PortClassifier {
             ppid: sample.process.ppid,
             pgid: root.rootPGID > 0 ? root.rootPGID : sample.process.pgid,
             uid: sample.process.uid,
-            processName: sample.process.name,
+            processName: displayProcessName,
             executablePath: sample.process.executablePath,
             workingDirectory: sample.process.workingDirectory,
             rootCommand: effectiveCommand,

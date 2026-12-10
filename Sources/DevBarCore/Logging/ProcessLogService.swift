@@ -235,7 +235,7 @@ public actor ProcessLogService {
             if let tracked {
                 matched = processes.first { $0.id == tracked.supervisedID }
             } else {
-                matched = processes.first { $0.pid == pid }
+                matched = matchSupervisedProcess(forPID: pid, in: processes)
             }
             guard let proc = matched else { continue }
 
@@ -333,11 +333,11 @@ public actor ProcessLogService {
             self.streamInspection = inspection
         }
 
-        var matchedSupervised = providedSupervised.first { $0.pid == pid }
+        var matchedSupervised = matchSupervisedProcess(forPID: pid, in: providedSupervised)
         if matchedSupervised == nil, let supervisor {
             let supervisorProcs = await supervisor.allSupervisedProcesses()
             guard self.sessionToken == token, !Task.isCancelled else { return }
-            matchedSupervised = supervisorProcs.first { $0.pid == pid }
+            matchedSupervised = matchSupervisedProcess(forPID: pid, in: supervisorProcs)
         }
 
         if let proc = matchedSupervised {
@@ -701,6 +701,20 @@ public actor ProcessLogService {
         let formatted = effectiveDescriptor.map { "[\($0.serviceLabel)] \(trimmed)" } ?? trimmed
         guard !statusMessages.contains(formatted) else { return }
         statusMessages.append(formatted)
+    }
+
+    private func matchSupervisedProcess(forPID pid: Int32, in processes: [SupervisedProcess]) -> SupervisedProcess? {
+        if let exact = processes.first(where: { $0.pid == pid }) {
+            return exact
+        }
+        if let info = portProbe.inspectProcess(pid: pid), info.pgid > 1 {
+            if let byPGID = processes.first(where: {
+                ($0.state == .running || $0.state == .starting) && $0.pgid == info.pgid
+            }) {
+                return byPGID
+            }
+        }
+        return nil
     }
 
     private static func defaultServiceLabel(for target: ConsoleTarget) -> String {

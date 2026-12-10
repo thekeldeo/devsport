@@ -55,6 +55,7 @@ int devbar_pid_open_vnodes(int32_t pid, devbar_fd_vnode_t *out_entries, int max_
 int devbar_pid_is_alive(int32_t pid);
 int devbar_pgrp_has_alive(int32_t pgid);
 void devbar_signal_pgrp(int32_t pgid, int sig, int32_t exclude_pid);
+int devbar_collect_descendants(int32_t root_pid, int32_t *out_pids, int max_count);
 int devbar_spawn_session_command(
     const char *shell_path,
     const char *shell_flag,

@@ -37,7 +37,7 @@ public actor ProcessSupervisor {
     private let shellFlag: String
     private var processesByID: [String: SupervisedProcess] = [:]
     private var partialLinesByID: [String: String] = [:]
-    private var readPipesByID: [String: Pipe] = [:]
+    private var readPipesByID: [String: (pid: Int32, pipe: Pipe)] = [:]
     private var onChangeHandler: (@Sendable ([SupervisedProcess]) -> Void)?
 
     public init(
@@ -166,20 +166,36 @@ public actor ProcessSupervisor {
         port: ListeningPort,
         gracePeriod: TimeInterval = ProcessSupervisor.defaultGracePeriod
     ) async -> TerminationOutcome {
-        if let tracked = supervisedProcess(forPort: port.port, workspacePath: port.rootWorkingDirectory ?? port.workingDirectory) {
-            var updated = tracked
+        let tracked = supervisedProcess(forPort: port.port, workspacePath: port.rootWorkingDirectory ?? port.workingDirectory)
+            ?? processesByID.values.first(where: { proc in
+                guard proc.state == .running || proc.state == .starting else { return false }
+                if let pid = proc.pid, pid > 0, (pid == port.pid || pid == port.rootPID) {
+                    return true
+                }
+                if let pgid = proc.pgid, pgid > 1, pgid == port.pgid {
+                    return true
+                }
+                return false
+            })
+        if var updated = tracked {
             updated.state = .stopping
-            processesByID[tracked.id] = updated
+            processesByID[updated.id] = updated
             notifyChange()
         }
 
-        return await terminateTargets(
+        let outcome = await terminateTargets(
             pid: port.pid,
-            rootPID: port.rootPID,
-            pgid: port.pgid,
+            rootPID: tracked?.pid ?? port.rootPID,
+            pgid: tracked?.pgid ?? port.pgid,
             port: port.port,
             gracePeriod: gracePeriod
         )
+        if let tracked, var latest = processesByID[tracked.id], latest.state == .stopping {
+            latest.state = .exited
+            processesByID[tracked.id] = latest
+            notifyChange()
+        }
+        return outcome
     }
 
     @discardableResult
@@ -193,10 +209,18 @@ public actor ProcessSupervisor {
         let selfPID = getpid()
         let selfPGID = getpgrp()
 
-        let safePGID: Int32? = (pgid > 1 && pgid != selfPGID && pgid != selfPID) ? pgid : nil
+        // Only signal the whole process group when the target owns that group (leader is pid/rootPID,
+        // or the original leader already exited) so we never kill a shared IDE/shell process group.
+        let isOwnedProcessGroup = (pgid == pid || pgid == rootPID || devbar_pid_is_alive(pgid) == 0)
+        let safePGID: Int32? = (pgid > 1 && pgid != selfPGID && pgid != selfPID && isOwnedProcessGroup) ? pgid : nil
         var directPIDs = Set<Int32>()
         if pid > 1 && pid != selfPID { directPIDs.insert(pid) }
         if let rootPID, rootPID > 1 && rootPID != selfPID { directPIDs.insert(rootPID) }
+        for seed in Array(directPIDs) {
+            for descendant in Self.collectDescendantPIDs(of: seed, excluding: selfPID) {
+                directPIDs.insert(descendant)
+            }
+        }
 
         sendSignal(SIGTERM, safePGID: safePGID, directPIDs: directPIDs)
 
@@ -209,7 +233,12 @@ public actor ProcessSupervisor {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
 
-        // Escalate to SIGKILL on process group, direct PIDs, and any remaining socket-owning PID
+        // Escalate to SIGKILL on process group, direct PIDs, any newly spawned descendants, and any remaining socket-owning PID
+        for seed in Array(directPIDs) {
+            for descendant in Self.collectDescendantPIDs(of: seed, excluding: selfPID) {
+                directPIDs.insert(descendant)
+            }
+        }
         if let port {
             for listener in portProbe.scanListeners() where listener.port == port {
                 if listener.process.pid > 1 && listener.process.pid != selfPID {
@@ -303,9 +332,9 @@ public actor ProcessSupervisor {
         }
 
         let entryID = "\(normalizedCwd):\(port.map(String.init) ?? UUID().uuidString)"
-        if let existingPipe = readPipesByID.removeValue(forKey: entryID) {
-            existingPipe.fileHandleForReading.readabilityHandler = nil
-            try? existingPipe.fileHandleForReading.close()
+        if let existing = readPipesByID.removeValue(forKey: entryID) {
+            existing.pipe.fileHandleForReading.readabilityHandler = nil
+            try? existing.pipe.fileHandleForReading.close()
         }
 
         let supervised = SupervisedProcess(
@@ -322,7 +351,7 @@ public actor ProcessSupervisor {
 
         processesByID[entryID] = supervised
         partialLinesByID[entryID] = ""
-        readPipesByID[entryID] = outputPipe
+        readPipesByID[entryID] = (pid: spawnedPID, pipe: outputPipe)
         notifyChange()
 
         attachOutputReader(entryID: entryID, pipe: outputPipe, childPID: spawnedPID)
@@ -346,23 +375,39 @@ public actor ProcessSupervisor {
     private func attachOutputReader(entryID: String, pipe: Pipe, childPID: Int32) {
         let handle = pipe.fileHandleForReading
         handle.readabilityHandler = { [weak self] readableHandle in
-            let data = readableHandle.availableData
-            guard let self else { return }
-            if data.isEmpty {
+            let fd = readableHandle.fileDescriptor
+            guard fd >= 0 else {
+                readableHandle.readabilityHandler = nil
+                return
+            }
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            var bytesRead: Int
+            repeat {
+                bytesRead = Darwin.read(fd, &buffer, buffer.count)
+            } while bytesRead < 0 && errno == EINTR
+
+            guard let self else {
+                readableHandle.readabilityHandler = nil
+                return
+            }
+            if bytesRead > 0 {
+                let data = Data(buffer.prefix(bytesRead))
+                if let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
+                    Task {
+                        await self.appendStreamChunk(entryID: entryID, childPID: childPID, chunk: text)
+                    }
+                }
+            } else if bytesRead == 0 || (bytesRead < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
                 readableHandle.readabilityHandler = nil
                 Task {
                     await self.handleStreamEOF(entryID: entryID, childPID: childPID)
-                }
-            } else if let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
-                Task {
-                    await self.appendStreamChunk(entryID: entryID, chunk: text)
                 }
             }
         }
     }
 
-    private func appendStreamChunk(entryID: String, chunk: String) {
-        guard var proc = processesByID[entryID] else { return }
+    private func appendStreamChunk(entryID: String, childPID: Int32, chunk: String) {
+        guard var proc = processesByID[entryID], proc.pid == childPID else { return }
         let combined = (partialLinesByID[entryID] ?? "") + chunk
         let normalized = combined.replacingOccurrences(of: "\r\n", with: "\n")
         var segments = normalized.components(separatedBy: "\n")
@@ -377,12 +422,14 @@ public actor ProcessSupervisor {
     }
 
     private func handleStreamEOF(entryID: String, childPID: Int32) {
-        guard var proc = processesByID[entryID] else { return }
+        guard var proc = processesByID[entryID], proc.pid == childPID else { return }
         if let leftover = partialLinesByID.removeValue(forKey: entryID), !leftover.isEmpty {
             proc.logBuffer.append(leftover)
         }
-        if let pipe = readPipesByID.removeValue(forKey: entryID) {
-            try? pipe.fileHandleForReading.close()
+        if let entry = readPipesByID[entryID], entry.pid == childPID {
+            readPipesByID.removeValue(forKey: entryID)
+            entry.pipe.fileHandleForReading.readabilityHandler = nil
+            try? entry.pipe.fileHandleForReading.close()
         }
 
         var rawStatus: Int32 = 0
@@ -460,6 +507,14 @@ public actor ProcessSupervisor {
     private func isPortBound(_ port: UInt16?) -> Bool {
         guard let port else { return false }
         return portProbe.scanListeners().contains { $0.port == port }
+    }
+
+    private static func collectDescendantPIDs(of rootPID: Int32, excluding selfPID: Int32) -> [Int32] {
+        guard rootPID > 1 else { return [] }
+        var buffer = [Int32](repeating: 0, count: 256)
+        let count = devbar_collect_descendants(rootPID, &buffer, Int32(buffer.count))
+        guard count > 0 else { return [] }
+        return buffer.prefix(Int(count)).filter { $0 > 1 && $0 != selfPID }
     }
 
     private func notifyChange() {
