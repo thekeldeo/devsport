@@ -86,6 +86,7 @@ public enum ProcessTreeResolver {
     public static func resolveRoot(
         for leaf: RawProcessInfo,
         selfPID: Int32 = getpid(),
+        isExecutableFile: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) },
         lookup: (Int32) -> RawProcessInfo?
     ) -> ResolvedRootCommand {
         var current = leaf
@@ -126,7 +127,8 @@ public enum ProcessTreeResolver {
         let resolvedPGID = current.pgid > 0 ? current.pgid : leaf.pgid
         var usedRunnerEnvFallback = false
 
-        let orderedEnvs = walkedNodes.reversed().map(\.runnerEnvironment)
+        let orderedNodes = Array(walkedNodes.reversed())
+        let orderedEnvs = orderedNodes.map(\.runnerEnvironment)
         if !isCompletePackageManagerCommand(resolvedCmd),
            let runnerEnv = firstValidRunnerEnvironment(orderedEnvs),
            let event = runnerEnv.lifecycleEvent?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -134,15 +136,32 @@ public enum ProcessTreeResolver {
             let manager = detectPackageManager(from: runnerEnv)
             resolvedCmd = "\(manager) run \(event)"
             usedRunnerEnvFallback = true
-            if let pkgPath = runnerEnv.packageJSONPath?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !pkgPath.isEmpty {
-                let pkgDir = URL(fileURLWithPath: pkgPath).deletingLastPathComponent().path
-                if pkgDir.count > 1 && pkgDir.hasSuffix("/") {
-                    resolvedCwd = String(pkgDir.dropLast())
-                } else if !pkgDir.isEmpty {
+            if let pkgDir = packageDirectory(from: runnerEnv.packageJSONPath) {
+                resolvedCwd = pkgDir
+            }
+        } else if isPackageManagerCommand(resolvedCmd),
+                  !hasExplicitWorkspaceOrPrefixSelector(resolvedCmd),
+                  let scriptName = extractPackageManagerScriptName(from: resolvedCmd) {
+            // If npm was invoked in or targeting a subfolder (e.g. `Work/mentor-dmg/admin/package.json`
+            // or `npm --prefix admin run start` where `process.title` stripped `--prefix admin`),
+            // align workingDirectory with the matching lifecycle event's package.json directory.
+            for env in orderedEnvs.compactMap({ $0 }) {
+                let event = env.lifecycleEvent?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if event == scriptName, let pkgDir = packageDirectory(from: env.packageJSONPath) {
                     resolvedCwd = pkgDir
+                    break
                 }
             }
+        }
+
+        if let cmd = resolvedCmd {
+            resolvedCmd = qualifyVersionedPackageManagerCommand(
+                cmd,
+                rawCommand: rawCmd,
+                candidateExecutablePaths: orderedNodes.map(\.executablePath),
+                runnerEnvironments: orderedEnvs,
+                isExecutableFile: isExecutableFile
+            )
         }
 
         let resolvedProcessName: String
@@ -229,6 +248,223 @@ public enum ProcessTreeResolver {
             return binTool
         }
         return firstBase.isEmpty ? nil : firstBase
+    }
+
+    /// Returns true if two command strings represent the same executable and arguments, ignoring
+    /// leading `KEY=VALUE` environment assignments and executable directory prefixes (e.g.
+    /// `"/Users/user/.nvm/versions/node/v16.20.2/bin/npm run start"` matches `"npm run start"`).
+    public static func commandsAreEquivalent(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let normL = PortHistoryItem.normalizeCommand(lhs),
+              let normR = PortHistoryItem.normalizeCommand(rhs) else {
+            return false
+        }
+        if normL == normR {
+            return true
+        }
+        guard let canonL = canonicalComparableCommand(normL),
+              let canonR = canonicalComparableCommand(normR) else {
+            return false
+        }
+        return canonL == canonR
+    }
+
+    /// If the command's leading executable token is an absolute path outside standard system root
+    /// directories (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`), returns its parent `bin` directory
+    /// so shells can prepend it to `PATH` (critical for version-managed shims like `.nvm/.../bin/npm`
+    /// whose `#!/usr/bin/env node` shebang requires matching `node` first on `PATH`).
+    public static func leadingToolchainBinDirectory(in command: String) -> String? {
+        let tokens = tokenize(command.trimmingCharacters(in: .whitespacesAndNewlines))
+        var idx = 0
+        while idx < tokens.count && isEnvAssignmentToken(tokens[idx]) {
+            idx += 1
+        }
+        guard idx < tokens.count else { return nil }
+        let exe = tokens[idx]
+        guard exe.hasPrefix("/") else { return nil }
+        let binDir = URL(fileURLWithPath: exe).deletingLastPathComponent().path
+        let systemBins: Set<String> = ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/"]
+        guard !binDir.isEmpty, !systemBins.contains(binDir) else { return nil }
+        return binDir
+    }
+
+    private static func canonicalComparableCommand(_ raw: String) -> String? {
+        let normalized = normalizeRunnerCommand(raw)
+        let tokens = tokenize(normalized)
+        var idx = 0
+        while idx < tokens.count && isEnvAssignmentToken(tokens[idx]) {
+            idx += 1
+        }
+        guard idx < tokens.count else { return nil }
+        var effective = Array(tokens[idx...])
+        let baseExe = URL(fileURLWithPath: effective[0]).lastPathComponent.lowercased()
+        guard !baseExe.isEmpty else { return nil }
+        effective[0] = baseExe
+        return effective.joined(separator: " ")
+    }
+
+    private static func packageDirectory(from packageJSONPath: String?) -> String? {
+        guard let pkgPath = packageJSONPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !pkgPath.isEmpty else {
+            return nil
+        }
+        let pkgDir = URL(fileURLWithPath: pkgPath).deletingLastPathComponent().path
+        if pkgDir.count > 1 && pkgDir.hasSuffix("/") {
+            return String(pkgDir.dropLast())
+        }
+        return pkgDir.isEmpty ? nil : pkgDir
+    }
+
+    private static func hasExplicitWorkspaceOrPrefixSelector(_ command: String?) -> Bool {
+        guard let command else { return false }
+        let tokens = tokenize(command)
+        guard tokens.count > 1 else { return false }
+        let selectorFlags: Set<String> = [
+            "--filter", "-F",
+            "--workspace", "--workspaces", "-w", "-ws",
+            "--prefix", "-C", "--cwd"
+        ]
+        for idx in 1..<tokens.count {
+            let tok = tokens[idx]
+            if tok == "--" {
+                break
+            }
+            if selectorFlags.contains(tok) {
+                return true
+            }
+            if tok.hasPrefix("--filter=") || tok.hasPrefix("--workspace=")
+                || tok.hasPrefix("--prefix=") || tok.hasPrefix("--cwd=") {
+                return true
+            }
+            if idx == 1 && tok == "workspace" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func extractPackageManagerScriptName(from command: String?) -> String? {
+        guard let command else { return nil }
+        let tokens = tokenize(command)
+        guard tokens.count >= 2 else { return nil }
+        let manager = URL(fileURLWithPath: tokens[0]).lastPathComponent.lowercased()
+        guard packageManagerNames.contains(manager), manager != "npx" else { return nil }
+        var idx = 1
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if tok == "--" { break }
+            if tok.hasPrefix("-") {
+                idx += 1
+                continue
+            }
+            if tok == "run" || tok == "run-script" {
+                idx += 1
+                continue
+            }
+            return tok
+        }
+        return nil
+    }
+
+    private static func qualifyVersionedPackageManagerCommand(
+        _ command: String,
+        rawCommand: String?,
+        candidateExecutablePaths: [String?],
+        runnerEnvironments: [RunnerEnvironment?],
+        isExecutableFile: (String) -> Bool
+    ) -> String {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = nextToken(in: trimmed, from: trimmed.startIndex),
+              !first.value.contains("/") else {
+            return command
+        }
+        let manager = first.value.lowercased()
+        guard packageManagerNames.contains(manager) else {
+            return command
+        }
+
+        let rawFirstToken = rawCommand.flatMap { raw -> String? in
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return nextToken(in: t, from: t.startIndex)?.value
+        }
+        let envExecPaths = runnerEnvironments.compactMap { $0?.execPath?.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+        var probePaths: [String] = []
+        if let rawFirstToken, rawFirstToken.hasPrefix("/") {
+            probePaths.append(rawFirstToken)
+        }
+        for path in candidateExecutablePaths {
+            if let p = path?.trimmingCharacters(in: .whitespacesAndNewlines), p.hasPrefix("/") {
+                probePaths.append(p)
+            }
+        }
+        for path in envExecPaths where path.hasPrefix("/") {
+            probePaths.append(path)
+        }
+
+        for probePath in probePaths {
+            guard let toolchainRoot = extractVersionedNodeToolchainRoot(from: probePath) else {
+                continue
+            }
+            let qualifiedCLI = "\(toolchainRoot)/bin/\(manager)"
+            let hasEnvInToolchain = envExecPaths.contains { $0.hasPrefix(toolchainRoot + "/") }
+            let hasRawInToolchain = (rawCommand?.contains(toolchainRoot + "/") == true)
+            guard isExecutableFile(qualifiedCLI) || hasEnvInToolchain || hasRawInToolchain else {
+                continue
+            }
+
+            let formattedCLI = (qualifiedCLI.contains(" ") || qualifiedCLI.contains("\t"))
+                ? "\"\(qualifiedCLI)\""
+                : qualifiedCLI
+            let remainder = trimmed[first.endIndex...].drop(while: { $0 == " " || $0 == "\t" })
+            return remainder.isEmpty ? formattedCLI : "\(formattedCLI) \(remainder)"
+        }
+
+        return command
+    }
+
+    private static func extractVersionedNodeToolchainRoot(from path: String) -> String? {
+        let components = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard components.count >= 3 else { return nil }
+
+        for i in 0..<components.count {
+            // nvm & n: .../<nvm-or-n>/versions/node/<version>/...
+            if i + 2 < components.count,
+               components[i] == "versions",
+               components[i + 1] == "node" {
+                return "/" + components[0...(i + 2)].joined(separator: "/")
+            }
+            // fnm multishells: .../fnm_multishells/<id>/...
+            if i + 1 < components.count,
+               components[i] == "fnm_multishells" {
+                return "/" + components[0...(i + 1)].joined(separator: "/")
+            }
+            // fnm node-versions: .../node-versions/<version>/installation/...
+            if i + 2 < components.count,
+               components[i] == "node-versions",
+               components[i + 2] == "installation" {
+                return "/" + components[0...(i + 2)].joined(separator: "/")
+            }
+            // asdf / mise / rtx: .../installs/(node|nodejs)/<version>/...
+            if i + 2 < components.count,
+               components[i] == "installs",
+               (components[i + 1] == "node" || components[i + 1] == "nodejs") {
+                return "/" + components[0...(i + 2)].joined(separator: "/")
+            }
+            // volta: .../.volta/tools/image/node/<version>/...
+            if i + 3 < components.count,
+               components[i] == "tools",
+               components[i + 1] == "image",
+               components[i + 2] == "node" {
+                return "/" + components[0...(i + 3)].joined(separator: "/")
+            }
+            // nodenv: .../.nodenv/versions/<version>/...
+            if i + 2 < components.count,
+               components[i] == ".nodenv",
+               components[i + 1] == "versions" {
+                return "/" + components[0...(i + 2)].joined(separator: "/")
+            }
+        }
+        return nil
     }
 
     private static func unwrapSingleQuotedPackageManagerTitle(_ trimmed: String) -> String? {
@@ -807,9 +1043,19 @@ public enum PortClassifier {
     ) -> ListeningPort {
         var tier = classify(process: sample.process, workspaceMatch: workspaceMatch)
         let workspacePath = workspaceMatch?.worktree.path
-        let overrideCmd = workspacePath.flatMap { preferences.restartCommand(forWorkspace: $0) }
+        let processCwd = root.workingDirectory ?? sample.process.workingDirectory
+        let processDirOverride = processCwd.flatMap { preferences.restartCommand(forWorkspace: $0) }
+        let workspaceOverride = (processDirOverride == nil)
+            ? workspacePath.flatMap { preferences.restartCommand(forWorkspace: $0) }
+            : nil
+        let overrideCmd = processDirOverride ?? workspaceOverride
         let effectiveCommand = overrideCmd ?? root.command
-        let effectiveCwd = workspacePath ?? root.workingDirectory ?? sample.process.workingDirectory
+        let effectiveCwd: String?
+        if workspaceOverride != nil {
+            effectiveCwd = workspacePath ?? processCwd
+        } else {
+            effectiveCwd = processCwd ?? workspacePath
+        }
 
         if tier == .systemNoise,
            ProcessTreeResolver.isPackageManagerCommand(effectiveCommand),

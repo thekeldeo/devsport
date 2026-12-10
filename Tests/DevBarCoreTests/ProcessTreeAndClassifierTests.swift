@@ -1094,3 +1094,80 @@ import Testing
     #expect(built.rootCommand == "npm run dev")
     #expect(built.rootPID == process.processIdentifier)
 }
+
+@Test func processTreeResolverAndPortClassifierPreserveGitSubfolderCwdAndVersionedNvmNpmPath() {
+    let repoWorktree = WorktreeEntry(path: "/Users/user/Work/mentor-dmg", branch: "main", isMainWorktree: true)
+    let repo = WorkspaceRepo(rootPath: "/Users/user/Work/mentor-dmg", worktrees: [repoWorktree])
+    let match = WorkspaceMatch(repo: repo, worktree: repoWorktree)
+
+    // Case 1: npm launched inside subfolder `Work/mentor-dmg/admin` under nvm Node v16.20.2
+    // (npm overwrites process.title/argv[0] to `"npm run start"`)
+    let npmParent = RawProcessInfo(
+        pid: 8100,
+        ppid: 1,
+        pgid: 8100,
+        uid: 501,
+        name: "npm run start",
+        executablePath: "/Users/user/.nvm/versions/node/v16.20.2/bin/node",
+        workingDirectory: "/Users/user/Work/mentor-dmg/admin",
+        commandLine: "npm run start"
+    )
+    let nodeChild = RawProcessInfo(
+        pid: 8120,
+        ppid: 8100,
+        pgid: 8100,
+        uid: 501,
+        name: "node",
+        executablePath: "/Users/user/.nvm/versions/node/v16.20.2/bin/node",
+        workingDirectory: "/Users/user/Work/mentor-dmg/admin",
+        commandLine: "node scripts/start.js",
+        runnerEnvironment: RunnerEnvironment(
+            lifecycleEvent: "start",
+            userAgent: "npm/8.19.4 node/v16.20.2 darwin arm64",
+            execPath: "/Users/user/.nvm/versions/node/v16.20.2/lib/node_modules/npm/bin/npm-cli.js",
+            packageJSONPath: "/Users/user/Work/mentor-dmg/admin/package.json"
+        )
+    )
+    let table1: [Int32: RawProcessInfo] = [8100: npmParent, 8120: nodeChild]
+    let root1 = ProcessTreeResolver.resolveRoot(
+        for: nodeChild,
+        selfPID: 9999,
+        isExecutableFile: { $0 == "/Users/user/.nvm/versions/node/v16.20.2/bin/npm" }
+    ) { table1[$0] }
+
+    #expect(root1.rootPID == 8100)
+    #expect(root1.workingDirectory == "/Users/user/Work/mentor-dmg/admin")
+    #expect(root1.command == "/Users/user/.nvm/versions/node/v16.20.2/bin/npm run start")
+    #expect(root1.rootProcessName == "npm run start")
+
+    let built1 = PortClassifier.buildListeningPort(
+        from: RawPortSample(port: 3000, process: nodeChild, cpuPercent: 2.0),
+        root: root1,
+        workspaceMatch: match,
+        preferences: AppPreferences(),
+        currentUID: 501
+    )
+    // Must preserve `Work/mentor-dmg/admin`, NOT overwrite with Git root `Work/mentor-dmg`!
+    #expect(built1.rootWorkingDirectory == "/Users/user/Work/mentor-dmg/admin")
+    #expect(built1.rootCommand == "/Users/user/.nvm/versions/node/v16.20.2/bin/npm run start")
+    #expect(built1.processName == "npm run start")
+    #expect(built1.workspaceID == "/Users/user/Work/mentor-dmg")
+    #expect(
+        ProcessTreeResolver.leadingToolchainBinDirectory(in: built1.rootCommand ?? "")
+            == "/Users/user/.nvm/versions/node/v16.20.2/bin"
+    )
+    #expect(ProcessTreeResolver.commandsAreEquivalent(built1.rootCommand, "npm run start"))
+
+    // Case 2: `npm --prefix admin run start` started from repo root `Work/mentor-dmg`
+    // (npm sets process.title to `"npm run start"`, stripping `--prefix admin`, while child runs `admin/package.json`)
+    var npmPrefixParent = npmParent
+    npmPrefixParent.workingDirectory = "/Users/user/Work/mentor-dmg"
+    let table2: [Int32: RawProcessInfo] = [8100: npmPrefixParent, 8120: nodeChild]
+    let root2 = ProcessTreeResolver.resolveRoot(
+        for: nodeChild,
+        selfPID: 9999,
+        isExecutableFile: { _ in false } // Even via RunnerEnvironment.execPath match alone
+    ) { table2[$0] }
+    #expect(root2.workingDirectory == "/Users/user/Work/mentor-dmg/admin")
+    #expect(root2.command == "/Users/user/.nvm/versions/node/v16.20.2/bin/npm run start")
+}

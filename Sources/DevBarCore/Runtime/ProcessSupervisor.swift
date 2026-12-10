@@ -96,7 +96,7 @@ public actor ProcessSupervisor {
             if let port, proc.port == port {
                 return true
             }
-            if let normalizedCmd, PortHistoryItem.normalizeCommand(proc.command) == normalizedCmd {
+            if normalizedCmd != nil && ProcessTreeResolver.commandsAreEquivalent(proc.command, command) {
                 return true
             }
             return false
@@ -302,13 +302,24 @@ public actor ProcessSupervisor {
         }
 
         let shellPath = resolveLoginShell()
+        let effectiveShellCmd: String
+        if let binDir = ProcessTreeResolver.leadingToolchainBinDirectory(in: trimmedCmd) {
+            let escapedBin = binDir
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "$", with: "\\$")
+                .replacingOccurrences(of: "`", with: "\\`")
+            effectiveShellCmd = "export PATH=\"\(escapedBin):$PATH\"; \(trimmedCmd)"
+        } else {
+            effectiveShellCmd = trimmedCmd
+        }
         let outputPipe = Pipe()
         let writeFD = outputPipe.fileHandleForWriting.fileDescriptor
 
         var spawnedPID: Int32 = 0
         let spawnRC = shellPath.withCString { shellCStr in
             shellFlag.withCString { flagCStr in
-                trimmedCmd.withCString { cmdCStr in
+                effectiveShellCmd.withCString { cmdCStr in
                     normalizedCwd.withCString { cwdCStr in
                         devbar_spawn_session_command(
                             shellCStr,

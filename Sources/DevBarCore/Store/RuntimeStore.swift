@@ -453,6 +453,8 @@ public final class RuntimeStore {
             return (listeners, allProcs)
         }.value
 
+        self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+
         var rawProcessMap: [Int32: RawProcessInfo] = [:]
         var rawProcessSampleMap: [Int32: RawProcessSample] = [:]
         if includeAllProcesses {
@@ -769,9 +771,17 @@ public final class RuntimeStore {
 
     // MARK: - Port History
 
+    private func effectiveRestartCommandOverride(for port: ListeningPort) -> String? {
+        let portDir = port.rootWorkingDirectory ?? port.workingDirectory
+        if let portDir, let dirOverride = preferences.restartCommand(forWorkspace: portDir) {
+            return dirOverride
+        }
+        return port.workspaceID.flatMap { preferences.restartCommand(forWorkspace: $0) }
+    }
+
     public nonisolated static func historyKey(for port: ListeningPort) -> String {
         let workingDirectory = PortHistoryItem.normalizeWorkingDirectory(
-            port.workspaceID ?? port.rootWorkingDirectory ?? port.workingDirectory
+            port.rootWorkingDirectory ?? port.workingDirectory ?? port.workspaceID
         )
         let command = PortHistoryItem.normalizeCommand(port.rootCommand)
         return PortHistoryItem.deduplicationKey(
@@ -803,7 +813,7 @@ public final class RuntimeStore {
                 }
             }
             let workingDirectory = PortHistoryItem.normalizeWorkingDirectory(
-                port.workspaceID ?? port.rootWorkingDirectory ?? port.workingDirectory
+                port.rootWorkingDirectory ?? port.workingDirectory ?? port.workspaceID
             )
             let command = PortHistoryItem.normalizeCommand(port.rootCommand)
             let isDocker = PortClassifier.isDockerPort(port)
@@ -902,8 +912,8 @@ public final class RuntimeStore {
             return false
         }
         let procDir = PortHistoryItem.normalizeWorkingDirectory(proc.workspacePath)
-        let procCmd = PortHistoryItem.normalizeCommand(proc.command)
-        return procDir == historyItem.workingDirectory && procCmd == historyItem.command
+        return procDir == historyItem.workingDirectory
+            && ProcessTreeResolver.commandsAreEquivalent(proc.command, historyItem.command)
     }
 
     private func persistPreferencesSilently() {
@@ -998,10 +1008,9 @@ public final class RuntimeStore {
         containsEquivalentProcess process: SavedProjectProcess
     ) -> Bool {
         let targetDir = PortHistoryItem.normalizeWorkingDirectory(process.workingDirectory)
-        let targetCmd = PortHistoryItem.normalizeCommand(process.command)
         return project.processes.contains { existing in
             PortHistoryItem.normalizeWorkingDirectory(existing.workingDirectory) == targetDir
-                && PortHistoryItem.normalizeCommand(existing.command) == targetCmd
+                && ProcessTreeResolver.commandsAreEquivalent(existing.command, process.command)
                 && existing.port == process.port
         }
     }
@@ -1033,15 +1042,15 @@ public final class RuntimeStore {
 
         if let proc {
             if let matchingPort {
-                let overrideCmd = matchingPort.workspaceID.flatMap { preferences.restartCommand(forWorkspace: $0) }
+                let overrideCmd = effectiveRestartCommandOverride(for: matchingPort)
                 let cmd = PortHistoryItem.normalizeCommand(
                     overrideCmd ?? matchingPort.rootCommand ?? proc.commandLine ?? proc.executablePath
                 ) ?? ""
                 let cwd = PortHistoryItem.normalizeWorkingDirectory(
-                    matchingPort.workspaceID
-                        ?? matchingPort.rootWorkingDirectory
+                    matchingPort.rootWorkingDirectory
                         ?? matchingPort.workingDirectory
                         ?? proc.workingDirectory
+                        ?? matchingPort.workspaceID
                 ) ?? ""
                 let trimmedName = proc.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 let portName = matchingPort.processName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1074,10 +1083,9 @@ public final class RuntimeStore {
         for proc in processes {
             let candidate = resolvedProcessDefinition(forHostPID: proc.pid) ?? Self.processDefinition(from: proc)
             let targetDir = PortHistoryItem.normalizeWorkingDirectory(candidate.workingDirectory)
-            let targetCmd = PortHistoryItem.normalizeCommand(candidate.command)
             let duplicate = built.contains { existing in
                 PortHistoryItem.normalizeWorkingDirectory(existing.workingDirectory) == targetDir
-                    && PortHistoryItem.normalizeCommand(existing.command) == targetCmd
+                    && ProcessTreeResolver.commandsAreEquivalent(existing.command, candidate.command)
                     && existing.port == candidate.port
             }
             if !duplicate {
@@ -1317,7 +1325,7 @@ public final class RuntimeStore {
 
     public nonisolated static func processDefinition(from port: ListeningPort) -> SavedProjectProcess {
         let cwd = PortHistoryItem.normalizeWorkingDirectory(
-            port.workspaceID ?? port.rootWorkingDirectory ?? port.workingDirectory
+            port.rootWorkingDirectory ?? port.workingDirectory ?? port.workspaceID
         ) ?? ""
         let cmd = PortHistoryItem.normalizeCommand(port.rootCommand) ?? ""
         let name = port.processName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1437,7 +1445,7 @@ public final class RuntimeStore {
     ) -> Bool {
         let procDir = PortHistoryItem.normalizeWorkingDirectory(process.workingDirectory)
         let portDir = PortHistoryItem.normalizeWorkingDirectory(
-            port.workspaceID ?? port.rootWorkingDirectory ?? port.workingDirectory
+            port.rootWorkingDirectory ?? port.workingDirectory ?? port.workspaceID
         )
         guard let procDir, let portDir, procDir == portDir else {
             return false
@@ -1445,9 +1453,7 @@ public final class RuntimeStore {
         if let expectedPort = process.port, expectedPort == port.port {
             return true
         }
-        if let procCmd = PortHistoryItem.normalizeCommand(process.command),
-           let portCmd = PortHistoryItem.normalizeCommand(port.rootCommand),
-           procCmd == portCmd {
+        if ProcessTreeResolver.commandsAreEquivalent(process.command, port.rootCommand) {
             return true
         }
         return false
@@ -1465,9 +1471,7 @@ public final class RuntimeStore {
         if let expectedPort = process.port, expectedPort == item.port {
             return true
         }
-        if let procCmd = PortHistoryItem.normalizeCommand(process.command),
-           let itemCmd = PortHistoryItem.normalizeCommand(item.command),
-           procCmd == itemCmd {
+        if ProcessTreeResolver.commandsAreEquivalent(process.command, item.command) {
             return true
         }
         return false
@@ -1485,9 +1489,7 @@ public final class RuntimeStore {
         if let expectedPort = process.port, let supPort = supervised.port, expectedPort == supPort {
             return true
         }
-        if let procCmd = PortHistoryItem.normalizeCommand(process.command),
-           let supCmd = PortHistoryItem.normalizeCommand(supervised.command),
-           procCmd == supCmd {
+        if ProcessTreeResolver.commandsAreEquivalent(process.command, supervised.command) {
             return true
         }
         return false
@@ -1505,9 +1507,7 @@ public final class RuntimeStore {
         if let expectedPort = process.port, sysProc.listeningPorts.contains(expectedPort) {
             return true
         }
-        if let procCmd = PortHistoryItem.normalizeCommand(process.command),
-           let sysCmd = PortHistoryItem.normalizeCommand(sysProc.commandLine ?? sysProc.executablePath),
-           procCmd == sysCmd {
+        if ProcessTreeResolver.commandsAreEquivalent(process.command, sysProc.commandLine ?? sysProc.executablePath) {
             return true
         }
         return false
@@ -1541,7 +1541,7 @@ public final class RuntimeStore {
                 return false
             }
             return procCmd != nil
-                && PortHistoryItem.normalizeCommand(candidate.commandLine ?? candidate.executablePath) == procCmd
+                && ProcessTreeResolver.commandsAreEquivalent(candidate.commandLine ?? candidate.executablePath, process.command)
         }) {
             return exactBoth
         }
@@ -1675,9 +1675,8 @@ public final class RuntimeStore {
     public func matchingLivePort(for process: SavedProjectProcess) -> ListeningPort? {
         let candidates = matchingLivePorts(for: process)
         guard !candidates.isEmpty else { return nil }
-        let procCmd = PortHistoryItem.normalizeCommand(process.command)
         if let exactBoth = candidates.first(where: {
-            $0.port == process.port && PortHistoryItem.normalizeCommand($0.rootCommand) == procCmd
+            $0.port == process.port && ProcessTreeResolver.commandsAreEquivalent($0.rootCommand, process.command)
         }) {
             return exactBoth
         }
@@ -1697,12 +1696,12 @@ public final class RuntimeStore {
         let pool = active.isEmpty ? candidates : active
         let procCmd = PortHistoryItem.normalizeCommand(process.command)
         if let exactBoth = pool.first(where: {
-            $0.port == process.port && PortHistoryItem.normalizeCommand($0.command) == procCmd
+            $0.port == process.port && ProcessTreeResolver.commandsAreEquivalent($0.command, process.command)
         }) {
             return exactBoth
         }
         if let cmdMatch = pool.first(where: {
-            procCmd != nil && PortHistoryItem.normalizeCommand($0.command) == procCmd
+            procCmd != nil && ProcessTreeResolver.commandsAreEquivalent($0.command, process.command)
         }) {
             return cmdMatch
         }
@@ -1981,7 +1980,7 @@ public final class RuntimeStore {
         await ensureSupervisorCallbackConfigured()
 
         if let port = row.livePort {
-            let overrideCmd = port.workspaceID.flatMap { preferences.restartCommand(forWorkspace: $0) }
+            let overrideCmd = effectiveRestartCommandOverride(for: port)
             do {
                 _ = try await supervisor.restart(port: port, commandOverride: overrideCmd)
                 self.supervisedProcesses = await supervisor.allSupervisedProcesses()
@@ -2038,7 +2037,7 @@ public final class RuntimeStore {
     public func restartPort(_ port: ListeningPort) async {
         busyPortIDs.insert(port.id)
         defer { busyPortIDs.remove(port.id) }
-        let overrideCmd = port.workspaceID.flatMap { preferences.restartCommand(forWorkspace: $0) }
+        let overrideCmd = effectiveRestartCommandOverride(for: port)
         do {
             _ = try await supervisor.restart(port: port, commandOverride: overrideCmd)
             try? await Task.sleep(nanoseconds: 250_000_000)
@@ -2053,7 +2052,7 @@ public final class RuntimeStore {
         if let treeMatch = activeFirst.first(where: { self.port(port, belongsToSupervised: $0) }) {
             return treeMatch
         }
-        let cwd = port.workspaceID ?? port.rootWorkingDirectory ?? port.workingDirectory
+        let cwd = port.rootWorkingDirectory ?? port.workingDirectory ?? port.workspaceID
         let normCmd = PortHistoryItem.normalizeCommand(port.rootCommand)
         if let cwd {
             let norm = CanonicalPath.resolve(cwd)
@@ -2062,9 +2061,9 @@ public final class RuntimeStore {
             }) {
                 return exact
             }
-            if let normCmd, let cmdMatch = supervisedProcesses.first(where: {
+            if normCmd != nil, let cmdMatch = supervisedProcesses.first(where: {
                 CanonicalPath.resolve($0.workspacePath) == norm
-                    && PortHistoryItem.normalizeCommand($0.command) == normCmd
+                    && ProcessTreeResolver.commandsAreEquivalent($0.command, port.rootCommand)
             }) {
                 return cmdMatch
             }
@@ -2234,7 +2233,7 @@ public final class RuntimeStore {
             matchedHistoryIDs.insert(key)
             let historyEntry = historyByID[key]
             let workingDir = PortHistoryItem.normalizeWorkingDirectory(
-                port.workspaceID ?? port.rootWorkingDirectory ?? port.workingDirectory
+                port.rootWorkingDirectory ?? port.workingDirectory ?? port.workspaceID
             )
             let command = PortHistoryItem.normalizeCommand(port.rootCommand)
 
@@ -3583,7 +3582,7 @@ public final class RuntimeStore {
     public var resolvedCommandForSelectedProcess: String? {
         guard let proc = selectedConsoleProcess else { return nil }
         if let matchingPort = hostPorts.first(where: { $0.pid == proc.pid || $0.rootPID == proc.pid }) {
-            let overrideCmd = matchingPort.workspaceID.flatMap { preferences.restartCommand(forWorkspace: $0) }
+            let overrideCmd = effectiveRestartCommandOverride(for: matchingPort)
             return overrideCmd ?? matchingPort.rootCommand ?? proc.commandLine ?? proc.executablePath
         }
         return proc.commandLine ?? proc.executablePath
@@ -3595,7 +3594,7 @@ public final class RuntimeStore {
         guard currentUID == 0 || proc.uid == currentUID else { return nil }
 
         if let matchingPort = hostPorts.first(where: { $0.pid == proc.pid || $0.rootPID == proc.pid }) {
-            let overrideCmd = matchingPort.workspaceID.flatMap { preferences.restartCommand(forWorkspace: $0) }
+            let overrideCmd = effectiveRestartCommandOverride(for: matchingPort)
             let command = (overrideCmd ?? matchingPort.rootCommand ?? proc.commandLine ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let cwd = matchingPort.rootWorkingDirectory ?? matchingPort.workingDirectory ?? proc.workingDirectory ?? ""

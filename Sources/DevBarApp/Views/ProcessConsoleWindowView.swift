@@ -487,12 +487,31 @@ struct ProcessConsoleWindowView: View {
         let branch: String?
     }
 
-    private func flattenedGroupContext(for group: RuntimeGroup) -> FlattenedGroupContext? {
+    private func relativeSubfolder(of workingDirectory: String?, inside groupFolderPath: String?) -> String? {
+        guard let rawDir = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawDir.isEmpty,
+              let rawRoot = groupFolderPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawRoot.isEmpty else {
+            return nil
+        }
+        let resolvedDir = CanonicalPath.resolve(rawDir)
+        let resolvedRoot = CanonicalPath.resolve(rawRoot)
+        let prefix = resolvedRoot == "/" ? "/" : resolvedRoot + "/"
+        guard resolvedDir != resolvedRoot, resolvedDir.hasPrefix(prefix) else {
+            return nil
+        }
+        let relative = String(resolvedDir.dropFirst(prefix.count))
+        return relative.isEmpty ? nil : relative
+    }
+
+    private func flattenedGroupContext(for group: RuntimeGroup, workingDirectory: String? = nil) -> FlattenedGroupContext? {
         switch group.kind {
         case .project:
+            let sub = relativeSubfolder(of: workingDirectory, inside: group.folder?.folderPath)
+            let displayTitle = sub.map { "\(group.title)/\($0)" } ?? group.title
             return FlattenedGroupContext(
                 iconName: sidebarGroupIconName(for: .project),
-                title: group.title,
+                title: displayTitle,
                 branch: group.folder?.worktree?.branch
             )
         case .app:
@@ -510,11 +529,23 @@ struct ProcessConsoleWindowView: View {
         }
     }
 
+    private func expandedSubfolderContext(for group: RuntimeGroup, workingDirectory: String?) -> FlattenedGroupContext? {
+        guard group.kind == .project,
+              let sub = relativeSubfolder(of: workingDirectory, inside: group.folder?.folderPath) else {
+            return nil
+        }
+        return FlattenedGroupContext(
+            iconName: "folder.fill",
+            title: sub,
+            branch: nil
+        )
+    }
+
     @ViewBuilder
     private func sidebarGroupRows(_ group: RuntimeGroup, queryActive: Bool) -> some View {
         if group.shouldFlattenInConsoleSidebar {
-            let groupContext = flattenedGroupContext(for: group)
             if let container = group.containers.first {
+                let groupContext = flattenedGroupContext(for: group, workingDirectory: container.workingDirectory)
                 let item = container.target.sidebarItem
                 containerSidebarRow(container, groupContext: groupContext)
                     .tag(item)
@@ -522,6 +553,7 @@ struct ProcessConsoleWindowView: View {
                         liveItemsContextMenu(for: item)
                     }
             } else if let proc = group.processes.first {
+                let groupContext = flattenedGroupContext(for: group, workingDirectory: proc.workingDirectory)
                 let item = ConsoleSidebarItem.hostProcess(pid: proc.pid)
                 processSidebarRow(proc, groupContext: groupContext)
                     .tag(item)
@@ -548,7 +580,10 @@ struct ProcessConsoleWindowView: View {
             if isExpanded {
                 ForEach(group.containers) { container in
                     let item = container.target.sidebarItem
-                    containerSidebarRow(container)
+                    containerSidebarRow(
+                        container,
+                        groupContext: expandedSubfolderContext(for: group, workingDirectory: container.workingDirectory)
+                    )
                         .padding(.leading, 14)
                         .tag(item)
                         .contextMenu {
@@ -558,7 +593,10 @@ struct ProcessConsoleWindowView: View {
 
                 ForEach(group.processes) { proc in
                     let item = ConsoleSidebarItem.hostProcess(pid: proc.pid)
-                    processSidebarRow(proc)
+                    processSidebarRow(
+                        proc,
+                        groupContext: expandedSubfolderContext(for: group, workingDirectory: proc.workingDirectory)
+                    )
                         .padding(.leading, 14)
                         .tag(item)
                         .draggable(dragPayload(for: item))

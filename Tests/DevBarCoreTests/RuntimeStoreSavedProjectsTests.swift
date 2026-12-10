@@ -682,3 +682,198 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
     #expect(!store.hostPorts.contains(where: { $0.port == serverPort }))
     #expect(store.matchingLivePort(for: savedProc) == nil)
 }
+
+@MainActor
+@Test func runtimeStoreGitSubfolderNvmNpmRunStartPreservesSubfolderCwdAndNodeVersion() async throws {
+    // Prefer an actual `.nvm` Node v16 install if present on this machine to mirror real multi-version setups
+    let home = NSHomeDirectory()
+    let nvmVersionsDir = "\(home)/.nvm/versions/node"
+    var selectedNpmPath: String?
+    var expectedNodeVersionPrefix: String?
+    if let entries = try? FileManager.default.contentsOfDirectory(atPath: nvmVersionsDir).sorted() {
+        let preferred = entries.first(where: { $0.hasPrefix("v16.") }) ?? entries.first
+        if let ver = preferred {
+            let candidate = "\(nvmVersionsDir)/\(ver)/bin/npm"
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                selectedNpmPath = candidate
+                expectedNodeVersionPrefix = ver
+            }
+        }
+    }
+    guard let nvmNpmPath = selectedNpmPath, let expectedVer = expectedNodeVersionPrefix else {
+        return
+    }
+    let nvmBinDir = URL(fileURLWithPath: nvmNpmPath).deletingLastPathComponent().path
+
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-mentor-dmg-\(UUID().uuidString)", isDirectory: true)
+    let repoDir = tempBase.appendingPathComponent("mentor-dmg", isDirectory: true)
+    let adminDir = repoDir.appendingPathComponent("admin", isDirectory: true)
+    try FileManager.default.createDirectory(at: adminDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    // Initialize Git repository at `mentor-dmg` root (NOT inside `admin`)
+    let gitInit = Process()
+    gitInit.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    gitInit.arguments = ["init", "-q"]
+    gitInit.currentDirectoryURL = repoDir
+    try gitInit.run()
+    gitInit.waitUntilExit()
+
+    func allocateFreePort() throws -> UInt16 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: "Test", code: 1) }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else { throw NSError(domain: "Test", code: 2) }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard nameRes == 0 else { throw NSError(domain: "Test", code: 3) }
+        return UInt16(bigEndian: addr.sin_port)
+    }
+
+    let serverPort = try allocateFreePort()
+    let canonicalRepoDir = CanonicalPath.resolve(repoDir.path)
+    let canonicalAdminDir = CanonicalPath.resolve(adminDir.path)
+
+    // Put an incompatible/empty root package.json at `mentor-dmg/package.json` WITH NO `start` script,
+    // proving DevBar MUST execute inside `mentor-dmg/admin` or relaunch will immediately fail!
+    try """
+    {
+      "name": "mentor-dmg-root",
+      "private": true
+    }
+    """.write(to: repoDir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+
+    try """
+    {
+      "name": "mentor-dmg-admin",
+      "scripts": {
+        "start": "node server.js"
+      }
+    }
+    """.write(to: adminDir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+
+    try """
+    const http = require('http');
+    const server = http.createServer((req, res) => res.end('ok'));
+    server.listen(\(serverPort), '127.0.0.1', () => {
+      console.log('ADMIN_NODE_VER=' + process.version + ' CWD=' + process.cwd());
+    });
+    """.write(to: adminDir.appendingPathComponent("server.js"), atomically: true, encoding: .utf8)
+
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let probe = PortProbe()
+    // Use default `-lic` interactive login shell so user ~/.zshrc runs (which normally sets a newer default Node!)
+    let supervisor = ProcessSupervisor(portProbe: probe, shellPathOverride: "/bin/zsh", shellFlag: "-lic")
+    let store = RuntimeStore(
+        preferencesStore: prefsStore,
+        portProbe: probe,
+        supervisor: supervisor
+    )
+    store.setConsoleWindowOpen(true)
+    store.consoleTab = .dev
+
+    // Launch external `/Users/.../.nvm/versions/node/<v16>/bin/npm run start` inside `mentor-dmg/admin`
+    let extNpm = Process()
+    extNpm.executableURL = URL(fileURLWithPath: nvmNpmPath)
+    extNpm.arguments = ["run", "start"]
+    extNpm.currentDirectoryURL = adminDir
+    var extEnv = ProcessInfo.processInfo.environment
+    extEnv["PATH"] = "\(nvmBinDir):/usr/bin:/bin"
+    extNpm.environment = extEnv
+    extNpm.standardOutput = Pipe()
+    extNpm.standardError = Pipe()
+    try extNpm.run()
+    defer {
+        if extNpm.isRunning {
+            extNpm.terminate()
+            extNpm.waitUntilExit()
+        }
+    }
+
+    for _ in 0..<80 {
+        await store.refreshNow()
+        if store.hostPorts.contains(where: { $0.port == serverPort }) { break }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+
+    let livePort = try #require(store.hostPorts.first(where: { $0.port == serverPort }))
+    // 1. Workspace attribution still finds the parent Git repo (`mentor-dmg`),
+    //    WHILE cwd is preserved as `mentor-dmg/admin` and command preserves the exact `.nvm` npm binary!
+    #expect(livePort.workspaceID == canonicalRepoDir)
+    #expect(livePort.rootWorkingDirectory == canonicalAdminDir)
+    #expect(livePort.rootCommand == "\(nvmNpmPath) run start")
+    #expect(livePort.processName == "npm run start")
+
+    // 2. Popover & Console both show `mentor-dmg/admin` and `<nvm>/bin/npm run start`
+    let popRow = try #require(store.popoverProjection.historyItems.first(where: { $0.port == serverPort }))
+    #expect(popRow.workingDirectory == canonicalAdminDir)
+    #expect(popRow.command == "\(nvmNpmPath) run start")
+
+    let repoGroup = try #require(store.consoleRuntimeLayout.projects.first { $0.folder?.folderPath == canonicalRepoDir })
+    #expect(repoGroup.processes.count == 1)
+    let adminProc = try #require(repoGroup.processes.first)
+    #expect(adminProc.workingDirectory == canonicalAdminDir)
+    #expect(adminProc.commandLine == "\(nvmNpmPath) run start")
+
+    // 3. Relaunch Supervised under `/bin/zsh -lic` succeeds in `mentor-dmg/admin` AND runs with the exact nvm Node v16!
+    store.selectConsoleTarget(.hostProcess(pid: adminProc.pid))
+    let candidate = try #require(store.relaunchCandidateForSelectedProcess)
+    #expect(candidate.workingDirectory == canonicalAdminDir)
+    #expect(candidate.command == "\(nvmNpmPath) run start")
+
+    await store.relaunchSelectedProcessSupervised()
+
+    for _ in 0..<80 {
+        await store.refreshNow()
+        if store.logSession.entries.contains(where: { $0.message.contains("ADMIN_NODE_VER=") }) {
+            break
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+
+    let verEntry = try #require(store.logSession.entries.first(where: { $0.message.contains("ADMIN_NODE_VER=") }))
+    #expect(verEntry.message.contains("ADMIN_NODE_VER=\(expectedVer)"))
+    let loggedCwd = verEntry.message.components(separatedBy: "CWD=").last.map {
+        CanonicalPath.resolve($0.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    #expect(loggedCwd == canonicalAdminDir)
+
+    // 4. Saving a process with bare `npm run start` in `mentor-dmg/admin` ALSO matches the versioned nvm process without duplicate `node` rows
+    let savedAdmin = SavedProjectProcess(
+        name: "admin",
+        command: "npm run start",
+        workingDirectory: canonicalAdminDir,
+        port: nil
+    )
+    let savedProject = store.createSavedProject(name: "Mentor DMG", processes: [savedAdmin])
+    await store.refreshNow()
+
+    let projProjection = try #require(store.consoleSavedProjects.first { $0.project.id == savedProject.id })
+    #expect(projProjection.runningCount == 1)
+    #expect(projProjection.processes.first?.livePort?.port == serverPort)
+    #expect(!store.consoleRuntimeLayout.projects.contains { $0.folder?.folderPath == canonicalRepoDir })
+    #expect(!store.popoverProjection.historyItems.contains { $0.port == serverPort })
+
+    await store.stopProject(id: savedProject.id)
+    for _ in 0..<40 {
+        await store.refreshNow()
+        if !store.hostPorts.contains(where: { $0.port == serverPort }) { break }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    #expect(!store.hostPorts.contains(where: { $0.port == serverPort }))
+}
