@@ -3265,14 +3265,18 @@ public final class RuntimeStore {
     }
 
     public var filteredConsoleLogEntries: [LogEntry] {
-        filteredLogCache.resolve(
+        let hasDirectProcessSources = logSession.activeSources.contains { $0 != .unifiedLog }
+        let hasUnifiedSource = logSession.activeSources.contains(.unifiedLog)
+        return filteredLogCache.resolve(
             entries: logSession.entries,
             logSearchQuery: logSearchQuery,
             logSearchMode: logSearchMode,
             logSourceFilter: logSourceFilter,
             minimumLogSeverity: minimumLogSeverity,
             mutedLogTargetIDs: mutedLogTargetIDs,
-            processLogsOnly: processLogsOnly
+            processLogsOnly: processLogsOnly,
+            hasDirectProcessSources: hasDirectProcessSources,
+            hasUnifiedSource: hasUnifiedSource
         )
     }
 
@@ -4353,6 +4357,7 @@ private final class RuntimeStoreFilteredLogCache: @unchecked Sendable {
         let minimumSeverity: LogSeverity
         let mutedIDs: Set<String>
         let processOnly: Bool
+        let hasDirectProcessSources: Bool
     }
 
     private var lastParams: Params?
@@ -4368,7 +4373,9 @@ private final class RuntimeStoreFilteredLogCache: @unchecked Sendable {
         logSourceFilter: LogSourceFilter,
         minimumLogSeverity: LogSeverity,
         mutedLogTargetIDs: Set<String>,
-        processLogsOnly: Bool
+        processLogsOnly: Bool,
+        hasDirectProcessSources: Bool,
+        hasUnifiedSource: Bool
     ) -> [LogEntry] {
         let trimmed = logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let isFilterQueryActive = logSearchMode == .filter && !trimmed.isEmpty
@@ -4377,7 +4384,7 @@ private final class RuntimeStoreFilteredLogCache: @unchecked Sendable {
         if mutedLogTargetIDs.isEmpty
             && minimumLogSeverity == .debug
             && logSourceFilter == .all
-            && !processLogsOnly
+            && (!processLogsOnly || !hasUnifiedSource)
             && !isFilterQueryActive {
             return entries
         }
@@ -4387,7 +4394,8 @@ private final class RuntimeStoreFilteredLogCache: @unchecked Sendable {
             sourceFilter: logSourceFilter,
             minimumSeverity: minimumLogSeverity,
             mutedIDs: mutedLogTargetIDs,
-            processOnly: processLogsOnly
+            processOnly: processLogsOnly,
+            hasDirectProcessSources: hasDirectProcessSources
         )
         let firstSeq = entries.first?.sequence
         let lastSeq = entries.last?.sequence
@@ -4458,7 +4466,14 @@ private final class RuntimeStoreFilteredLogCache: @unchecked Sendable {
             return false
         }
         guard entry.severity >= params.minimumSeverity else { return false }
-        if params.processOnly, entry.source == .unifiedLog { return false }
+        if params.processOnly, entry.source == .unifiedLog {
+            if params.hasDirectProcessSources {
+                return false
+            }
+            if let sub = entry.subsystem?.lowercased(), sub.hasPrefix("com.apple.") {
+                return false
+            }
+        }
         if case let .specific(expectedSource) = params.sourceFilter, entry.source != expectedSource {
             return false
         }

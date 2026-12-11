@@ -1062,3 +1062,98 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     await store.refreshNow()
     #expect(store.consoleRuntimeLayout.projects.first?.processes.map(\.pid) == [1002, 1000, 1001])
 }
+
+@MainActor
+@Test func runtimeStoreProcessLogsOnlyFiltersAppleSubsystemsInFallbackModeAndHidesUnifiedWhenDirectSourcePresent() async throws {
+    let probe = SpyConsolePortProbe()
+    let proc = RawProcessInfo(
+        pid: 4921,
+        ppid: 1,
+        pgid: 4921,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/tmp",
+        commandLine: "node server.js"
+    )
+    probe.listenerSamples = [RawPortSample(port: 3000, process: proc)]
+    probe.openFilesByPID[4921] = [
+        ProcessOpenFile(fd: 1, kind: .characterDevice, path: "/dev/ttys004")
+    ]
+
+    let unified = MockConsoleUnifiedLogStreamer()
+    unified.recentByPID[4921] = [
+        UnifiedLogEntryPayload(timestamp: Date(), severity: .info, subsystem: "com.apple.network", message: "nw_socket_handle"),
+        UnifiedLogEntryPayload(timestamp: Date(), severity: .info, subsystem: "app.node", message: "listening on 3000"),
+        UnifiedLogEntryPayload(timestamp: Date(), severity: .default, subsystem: nil, message: "console.log hello")
+    ]
+
+    let logService = ProcessLogService(
+        portProbe: probe,
+        unifiedLogStreamer: unified,
+        fileTailer: DiskFileLogTailer(),
+        flushInterval: 0.01
+    )
+
+    let store = RuntimeStore(
+        preferencesStore: InMemoryConsolePrefsStore(),
+        portProbe: probe,
+        processLogService: logService,
+        currentUIDProvider: { 501 }
+    )
+    #expect(store.processLogsOnly == true)
+
+    store.setConsoleWindowOpen(true)
+    store.openConsole(for: ListeningPort(port: 3000, pid: 4921, processName: "node", tier: .workspaceOwned))
+
+    for _ in 0..<40 {
+        if store.logSession.entries.count >= 3 { break }
+        try await Task.sleep(nanoseconds: 20_000_000)
+    }
+
+    // Fallback mode (only unifiedLog active): com.apple.* filtered out, non-Apple/nil subsystems kept
+    let filteredFallback = store.filteredConsoleLogEntries
+    #expect(filteredFallback.map(\.message) == ["listening on 3000", "console.log hello"])
+
+    // When processLogsOnly is turned off, com.apple.* entries become visible too
+    store.processLogsOnly = false
+    #expect(store.filteredConsoleLogEntries.count == 3)
+
+    // Now test with a direct .file source present -> all .unifiedLog entries hidden when processLogsOnly == true
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-store-direct-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    let logFile = tempDir.appendingPathComponent("app.log")
+    try "direct-file-log\n".write(to: logFile, atomically: true, encoding: .utf8)
+
+    let proc2 = RawProcessInfo(
+        pid: 4922,
+        ppid: 1,
+        pgid: 4922,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: tempDir.path,
+        commandLine: "node worker.js"
+    )
+    probe.listenerSamples = [RawPortSample(port: 3001, process: proc2)]
+    probe.openFilesByPID[4922] = [
+        ProcessOpenFile(fd: 4, kind: .regularFile, path: logFile.path)
+    ]
+    unified.recentByPID[4922] = [
+        UnifiedLogEntryPayload(timestamp: Date(), severity: .info, subsystem: "app.node", message: "unified-entry")
+    ]
+
+    store.processLogsOnly = true
+    store.openConsole(for: ListeningPort(port: 3001, pid: 4922, processName: "node", tier: .workspaceOwned))
+
+    for _ in 0..<40 {
+        if store.logSession.entries.contains(where: { $0.message == "direct-file-log" }) { break }
+        try await Task.sleep(nanoseconds: 20_000_000)
+    }
+
+    let filteredDirect = store.filteredConsoleLogEntries
+    #expect(filteredDirect.contains(where: { $0.message == "direct-file-log" }))
+    #expect(!filteredDirect.contains(where: { $0.source == .unifiedLog }))
+}

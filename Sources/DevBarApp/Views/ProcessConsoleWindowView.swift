@@ -544,10 +544,13 @@ struct ProcessConsoleWindowView: View {
     }
 
     private func externalTTYBanner(ttyPath: String) -> some View {
-        M3Banner(
+        let detail = store.processLogsOnly
+            ? "System com.apple.* logs are filtered. Relaunch Supervised to capture full stdout/stderr."
+            : "Unified Logs continue streaming below."
+        return M3Banner(
             tone: .warning,
             systemImage: "info.circle.fill",
-            message: "Standard output (FD 1 / FD 2) is attached to external terminal \(ttyPath). Unified Logs continue streaming below.",
+            message: "Standard output (FD 1 / FD 2) is attached to external terminal \(ttyPath). \(detail)",
             trailingAction: {
                 if store.relaunchCandidateForSelectedProcess != nil {
                     Button("Relaunch Supervised") {
@@ -2181,7 +2184,7 @@ private struct ConsoleLogStreamView: View {
                     proxy.scrollTo(lastSequence, anchor: .bottom)
                 } else {
                     let added = entries.reversed().prefix { $0.sequence > (follow.lastSeenSequence ?? lastSequence) }.count
-                    follow.unseenLogCount += max(added, 1)
+                    follow.unseenLogCount = max(added, 1)
                 }
             }
             .onChange(of: entries.last?.sequence, initial: true) { _, seq in

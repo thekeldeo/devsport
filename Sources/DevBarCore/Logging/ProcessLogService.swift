@@ -388,7 +388,8 @@ public actor ProcessLogService {
             activeTasks.append(task)
         }
 
-        guard includeUnifiedLog else {
+        let hasDirectProcessSource = (matchedSupervised != nil) || !inspection.readableLogFilePaths.isEmpty
+        guard includeUnifiedLog || !hasDirectProcessSource else {
             publishSnapshot()
             return
         }
@@ -717,12 +718,21 @@ public actor ProcessLogService {
         if let exact = processes.first(where: { $0.pid == pid }) {
             return exact
         }
-        if let info = portProbe.inspectProcess(pid: pid), info.pgid > 1 {
-            if let byPGID = processes.first(where: {
-                ($0.state == .running || $0.state == .starting) && $0.pgid == info.pgid
+        let activeProcesses = processes.filter { $0.state == .running || $0.state == .starting }
+        guard !activeProcesses.isEmpty else { return nil }
+
+        var visited: Set<Int32> = [pid]
+        var currentPID = pid
+        for _ in 0..<16 {
+            guard let info = portProbe.inspectProcess(pid: currentPID) else { break }
+            if let matched = activeProcesses.first(where: { proc in
+                proc.pid == info.pid || (info.pgid > 1 && proc.pgid == info.pgid)
             }) {
-                return byPGID
+                return matched
             }
+            let parentPID = info.ppid
+            guard parentPID > 1, visited.insert(parentPID).inserted else { break }
+            currentPID = parentPID
         }
         return nil
     }

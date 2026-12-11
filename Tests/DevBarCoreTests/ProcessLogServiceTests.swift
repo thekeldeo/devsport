@@ -454,3 +454,132 @@ private actor SnapshotCollector {
 
     await service.stop()
 }
+
+private struct StubProcessTreePortProbe: PortProbing {
+    var openFilesByPID: [Int32: [ProcessOpenFile]] = [:]
+    var processInfoByPID: [Int32: RawProcessInfo] = [:]
+
+    func scanListeners() -> [RawPortSample] { [] }
+    func inspectProcess(pid: Int32) -> RawProcessInfo? { processInfoByPID[pid] }
+    func inspectOpenFiles(pid: Int32) -> [ProcessOpenFile] { openFilesByPID[pid] ?? [] }
+}
+
+@Test func processLogServiceSkipsUnifiedLogWhenDirectSourceExistsAndFallsBackForExternalProcess() async throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-log-fallback-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let diskLog = tempDir.appendingPathComponent("node.log")
+    try "node-file-line\n".write(to: diskLog, atomically: true, encoding: .utf8)
+
+    let probe = StubLogPortProbe(openFilesByPID: [
+        701: [
+            ProcessOpenFile(fd: 1, kind: .characterDevice, path: "/dev/ttys009"),
+            ProcessOpenFile(fd: 4, kind: .regularFile, path: diskLog.path)
+        ],
+        702: [
+            ProcessOpenFile(fd: 1, kind: .characterDevice, path: "/dev/ttys010")
+        ]
+    ])
+
+    let unified = MockUnifiedLogStreamer()
+    unified.recentByPID[701] = ([UnifiedLogEntryPayload(timestamp: Date(), severity: .info, message: "unified-701")], nil)
+    unified.recentByPID[702] = ([UnifiedLogEntryPayload(timestamp: Date(), severity: .info, message: "unified-702")], nil)
+
+    let service = ProcessLogService(
+        portProbe: probe,
+        unifiedLogStreamer: unified,
+        fileTailer: DiskFileLogTailer(pollInterval: 0.02),
+        dockerRunner: MockDockerStreamRunner(),
+        flushInterval: 0.01
+    )
+    await service.setIncludeUnifiedLog(false)
+
+    let collector = SnapshotCollector()
+    await service.setOnUpdate { snap in
+        Task { await collector.update(snap) }
+    }
+
+    // 1. Direct file source exists -> unified log is skipped
+    await service.selectTarget(.hostProcess(pid: 701))
+    for _ in 0..<40 {
+        let snap = await collector.latest
+        if snap.entries.contains(where: { $0.message == "node-file-line" }) { break }
+        try await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let snap701 = await collector.latest
+    #expect(!snap701.activeSources.contains(.unifiedLog))
+    #expect(!unified.hasContinuation(forPID: 701))
+    #expect(snap701.entries.contains(where: { $0.message == "node-file-line" }))
+
+    // 2. External process with no direct source -> unified log starts as fallback
+    await service.selectTarget(.hostProcess(pid: 702))
+    for _ in 0..<40 {
+        let snap = await collector.latest
+        if snap.entries.contains(where: { $0.message == "unified-702" }) { break }
+        try await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let snap702 = await collector.latest
+    #expect(snap702.activeSources.contains(.unifiedLog))
+    #expect(snap702.entries.contains(where: { $0.message == "unified-702" }))
+
+    await service.stop()
+}
+
+@Test func processLogServiceMatchesSupervisedDescendantWithDifferentPGIDViaParentChain() async throws {
+    let supervised = SupervisedProcess(
+        id: "sup-npm",
+        port: 3000,
+        workspacePath: "/tmp/app",
+        command: "npm run dev",
+        pid: 800,
+        pgid: 800,
+        state: .running,
+        startedAt: Date(),
+        logBuffer: {
+            var buf = LogRingBuffer(capacity: 50)
+            buf.append("vite ready on http://localhost:3000")
+            return buf
+        }()
+    )
+
+    // Child node process 802 spawned by npm 800 via shell 801 in a new process group (pgid 802)
+    let probe = StubProcessTreePortProbe(
+        openFilesByPID: [:],
+        processInfoByPID: [
+            802: RawProcessInfo(pid: 802, ppid: 801, pgid: 802, uid: 501, name: "node"),
+            801: RawProcessInfo(pid: 801, ppid: 800, pgid: 801, uid: 501, name: "sh"),
+            800: RawProcessInfo(pid: 800, ppid: 1, pgid: 800, uid: 501, name: "npm")
+        ]
+    )
+
+    let unified = MockUnifiedLogStreamer()
+    let service = ProcessLogService(
+        portProbe: probe,
+        unifiedLogStreamer: unified,
+        fileTailer: DiskFileLogTailer(),
+        dockerRunner: MockDockerStreamRunner(),
+        flushInterval: 0.01
+    )
+    await service.setIncludeUnifiedLog(false)
+
+    let collector = SnapshotCollector()
+    await service.setOnUpdate { snap in
+        Task { await collector.update(snap) }
+    }
+
+    await service.selectTarget(.hostProcess(pid: 802), supervisedProcesses: [supervised])
+    for _ in 0..<40 {
+        let snap = await collector.latest
+        if snap.entries.contains(where: { $0.source == .supervised }) { break }
+        try await Task.sleep(nanoseconds: 15_000_000)
+    }
+
+    let snap = await collector.latest
+    #expect(snap.activeSources.contains(.supervised))
+    #expect(!snap.activeSources.contains(.unifiedLog))
+    #expect(snap.entries.contains(where: { $0.message == "vite ready on http://localhost:3000" }))
+
+    await service.stop()
+}
