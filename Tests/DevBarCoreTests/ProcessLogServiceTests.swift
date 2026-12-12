@@ -1,3 +1,4 @@
+import os
 import Foundation
 import Testing
 @testable import DevBarCore
@@ -353,7 +354,7 @@ private actor SnapshotCollector {
     )
 
     for _ in 0..<40 {
-        if unified.hasContinuation(forPID: 401) && unified.hasContinuation(forPID: 402) { break }
+        if unified.hasContinuation(forPID: 401) { break }
         try await Task.sleep(nanoseconds: 10_000_000)
     }
 
@@ -396,6 +397,7 @@ private actor SnapshotCollector {
     #expect(snap.entries.first { $0.message == "migrator-retained-1" }?.targetID == "saved:stopped")
     #expect(snap.entries.first { $0.message == "migrator-retained-1" }?.serviceColorIndex == 3)
 
+    #expect(!unified.hasContinuation(forPID: 402))
     // Switch targets -> previous streams cancel cleanly and stale events are ignored
     await service.selectTargets([])
     unified.emit(
@@ -408,7 +410,7 @@ private actor SnapshotCollector {
     #expect(clearedSnap.entries.isEmpty)
     #expect(!clearedSnap.isStreaming)
     #expect(unified.cancelledPIDs.contains(401))
-    #expect(unified.cancelledPIDs.contains(402))
+    #expect(!unified.cancelledPIDs.contains(402))
 
     await service.stop()
 }
@@ -606,4 +608,61 @@ private struct StubProcessTreePortProbe: PortProbing {
     await service.selectTarget(.hostProcess(pid: 303))
     await service.appendSupervisedOutput(id: proc.id, lines: ["stale"], total: 2403)
     #expect(await service.currentSnapshot().entries.isEmpty)
+}
+
+@Test func nodeOutputRejectsUnrelatedSourcesEvenWithUnifiedLoggingEnabled() async throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).log")
+    try "unrelated\n".write(to: file, atomically: true, encoding: .utf8)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let probe = StubProcessTreePortProbe(
+        openFilesByPID: [70: [
+            ProcessOpenFile(fd: 1, kind: .characterDevice, path: "/dev/ttys010"),
+            ProcessOpenFile(fd: 2, kind: .regularFile, path: file.path),
+            ProcessOpenFile(fd: 4, kind: .regularFile, path: file.path)
+        ]],
+        processInfoByPID: [70: RawProcessInfo(pid: 70, ppid: 1, pgid: 70, uid: 501, name: "node")]
+    )
+    let unified = MockUnifiedLogStreamer()
+    let service = ProcessLogService(portProbe: probe, unifiedLogStreamer: unified)
+    let descriptor = ProcessLogTargetDescriptor(target: .hostProcess(pid: 70), serviceLabel: "app")
+    await service.selectTargets([descriptor], retainedEntries: [
+        LogEntry(sequence: 1, source: .unifiedLog, message: "noise", targetID: descriptor.id)
+    ])
+    let external = await service.currentSnapshot()
+    #expect(external.attachedTTYPath == "/dev/ttys010")
+    #expect(external.activeSources.isEmpty)
+    #expect(external.entries.isEmpty)
+    let wrapper = SupervisedProcess(workspacePath: "/tmp", command: "./wrapper", pid: 70, state: .running,
+                                    logBuffer: LogRingBuffer(lines: ["mixed"]))
+    await service.selectTargets([descriptor], supervisedProcesses: [wrapper])
+    await service.notifySupervisedProcesses([wrapper])
+    #expect(await service.currentSnapshot().entries.isEmpty)
+    let proc = SupervisedProcess(workspacePath: "/tmp", command: "npm run build", pid: 70, state: .running,
+                                 logBuffer: LogRingBuffer(lines: ["build"]))
+    await service.selectTargets([descriptor], supervisedProcesses: [proc])
+    let snapshot = await service.currentSnapshot()
+    #expect(snapshot.activeSources == [.supervised])
+    #expect(snapshot.entries.map(\.message) == ["build"])
+    #expect(!unified.hasContinuation(forPID: 70))
+}
+
+@Test func npmBurstCoalescesSnapshotsAndPreservesTail() async throws {
+    let service = ProcessLogService(portProbe: StubLogPortProbe(openFilesByPID: [:]), flushInterval: 0.1)
+    let proc = SupervisedProcess(workspacePath: "/tmp", command: "npm run build", pid: 72, state: .running)
+    await service.selectTarget(.hostProcess(pid: 72), supervisedProcesses: [proc])
+    let publications = OSAllocatedUnfairLock(initialState: 0)
+    await service.setOnUpdate { _ in publications.withLock { $0 += 1 } }
+    let lines = (1...50_000).map(String.init)
+    for end in stride(from: 250, through: lines.count, by: 250) {
+        await service.appendSupervisedOutput(id: proc.id, lines: Array(lines[(end - 250)..<end]), total: UInt64(end))
+    }
+    for _ in 0..<100 {
+        if await service.currentSnapshot().entries.last?.message == lines.last { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    let count = publications.withLock { $0 }
+    print("npm burst: 50000 lines, \(count) publications")
+    let entries = await service.currentSnapshot().entries
+    #expect(entries.map(\.message) == Array(lines.suffix(5_000)))
+    #expect(count > 0 && count < 20)
 }

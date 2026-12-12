@@ -326,7 +326,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
         openCallbackInvokedCount += 1
     }
 
-    let hostPort = ListeningPort(port: 3000, pid: 4821, processName: "node", tier: .workspaceOwned)
+    let hostPort = ListeningPort(port: 3000, pid: 4821, processName: "python3", tier: .workspaceOwned)
     store.setConsoleWindowOpen(true)
     store.consoleTab = .other
     store.openConsole(for: hostPort)
@@ -797,7 +797,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
                 uid: 501,
                 name: "api-server",
                 workingDirectory: "/tmp/api",
-                commandLine: "node api.js"
+                commandLine: "python3 api.py"
             )
         )
     ]
@@ -1092,10 +1092,10 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
         ppid: 1,
         pgid: 4921,
         uid: 501,
-        name: "node",
-        executablePath: "/opt/homebrew/bin/node",
+        name: "python3",
+        executablePath: "/opt/homebrew/bin/python3",
         workingDirectory: "/tmp",
-        commandLine: "node server.js"
+        commandLine: "python3 server.py"
     )
     probe.listenerSamples = [RawPortSample(port: 3000, process: proc)]
     probe.openFilesByPID[4921] = [
@@ -1105,7 +1105,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     let unified = MockConsoleUnifiedLogStreamer()
     unified.recentByPID[4921] = [
         UnifiedLogEntryPayload(timestamp: Date(), severity: .info, subsystem: "com.apple.network", message: "nw_socket_handle"),
-        UnifiedLogEntryPayload(timestamp: Date(), severity: .info, subsystem: "app.node", message: "listening on 3000"),
+        UnifiedLogEntryPayload(timestamp: Date(), severity: .info, subsystem: "app.python3", message: "listening on 3000"),
         UnifiedLogEntryPayload(timestamp: Date(), severity: .default, subsystem: nil, message: "console.log hello")
     ]
 
@@ -1125,7 +1125,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     #expect(store.processLogsOnly == true)
 
     store.setConsoleWindowOpen(true)
-    store.openConsole(for: ListeningPort(port: 3000, pid: 4921, processName: "node", tier: .workspaceOwned))
+    store.openConsole(for: ListeningPort(port: 3000, pid: 4921, processName: "python3", tier: .workspaceOwned))
 
     for _ in 0..<40 {
         if store.logSession.entries.count >= 3 { break }
@@ -1140,7 +1140,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     store.processLogsOnly = false
     #expect(store.filteredConsoleLogEntries.count == 3)
 
-    // Now test with a direct .file source present -> all .unifiedLog entries hidden when processLogsOnly == true
+    // Node accepts a separate FD 1 file even when direct output is unavailable elsewhere.
     let tempDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("devbar-store-direct-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -1160,7 +1160,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     )
     probe.listenerSamples = [RawPortSample(port: 3001, process: proc2)]
     probe.openFilesByPID[4922] = [
-        ProcessOpenFile(fd: 4, kind: .regularFile, path: logFile.path)
+        ProcessOpenFile(fd: 1, kind: .regularFile, path: logFile.path)
     ]
     unified.recentByPID[4922] = [
         UnifiedLogEntryPayload(timestamp: Date(), severity: .info, subsystem: "app.node", message: "unified-entry")
@@ -1177,6 +1177,8 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     let filteredDirect = store.filteredConsoleLogEntries
     #expect(filteredDirect.contains(where: { $0.message == "direct-file-log" }))
     #expect(!filteredDirect.contains(where: { $0.source == .unifiedLog }))
+    #expect(store.logSession.targets.first?.stdoutOnly == true)
+    #expect(!unified.hasContinuation(forPID: 4922))
 }
 
 @MainActor
@@ -1248,13 +1250,13 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     let unified = MockConsoleUnifiedLogStreamer()
     let logs = ProcessLogService(portProbe: probe, unifiedLogStreamer: unified, dockerRunner: StubOfflineDockerRunner())
     let store = RuntimeStore(preferencesStore: InMemoryConsolePrefsStore(), portProbe: probe, processLogService: logs)
-    let node = RawProcessInfo(pid: 1234, ppid: 1, pgid: 1234, uid: 501, name: "node")
+    let host = RawProcessInfo(pid: 1234, ppid: 1, pgid: 1234, uid: 501, name: "python3")
     await store.applyComposeSnapshot(stacks: [
         ComposeStack(projectName: "demo", workingDirectory: "/tmp", status: .running,
                      services: [ComposeServiceInstance(containerID: "db", serviceName: "db", state: "running", publishedPorts: [])])
     ], ports: [], daemonOnline: true)
-    probe.listenerSamples = [RawPortSample(port: 3000, process: node)]
-    probe.allProcessSamples = [RawProcessSample(process: node)]
+    probe.listenerSamples = [RawPortSample(port: 3000, process: host)]
+    probe.allProcessSamples = [RawProcessSample(process: host)]
     store.setConsoleWindowOpen(true)
     store.selectConsoleTarget(.hostProcess(pid: 1234))
     let gate = probe.delayNextInventory()

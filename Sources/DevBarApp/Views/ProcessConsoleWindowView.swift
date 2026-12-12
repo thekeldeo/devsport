@@ -549,13 +549,15 @@ struct ProcessConsoleWindowView: View {
     }
 
     private func externalTTYBanner(ttyPath: String) -> some View {
-        let detail = store.processLogsOnly
+        let detail = store.logSession.targets.first?.stdoutOnly == true
+            ? "Relaunch Supervised to capture stdout."
+            : store.processLogsOnly
             ? "System com.apple.* logs are filtered. Relaunch Supervised to capture full stdout/stderr."
             : "Unified Logs continue streaming below."
         return M3Banner(
             tone: .warning,
             systemImage: "info.circle.fill",
-            message: "Standard output (FD 1 / FD 2) is attached to external terminal \(ttyPath). \(detail)",
+            message: "Process output is attached to external terminal \(ttyPath). \(detail)",
             trailingAction: {
                 if store.relaunchCandidateForSelectedProcess != nil {
                     Button("Relaunch Supervised") {
@@ -2000,9 +2002,13 @@ private struct ConsoleFilterToolbarView: View {
                 }
                 .frame(width: 118)
 
-                Toggle("Process only", isOn: $store.processLogsOnly)
-                    .toggleStyle(.checkbox)
-                    .help("Show only process output (npm, node, ...) and hide system os_log noise")
+                if !store.logSession.targets.isEmpty && store.logSession.targets.allSatisfy(\.stdoutOnly) {
+                    Text("Stdout only")
+                } else {
+                    Toggle("Process only", isOn: $store.processLogsOnly)
+                        .toggleStyle(.checkbox)
+                        .help("Prefer process output over system logs. Node and npm always use stdout only.")
+                }
 
                 Button {
                     store.isLogTailPaused.toggle()
@@ -2160,7 +2166,6 @@ private struct ConsoleLogStreamView: View {
                                 }
                             )
                             .equatable()
-                            .id(entry.sequence)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2176,9 +2181,9 @@ private struct ConsoleLogStreamView: View {
             }
             .trackScrollBottom { atBottom, contentChanged in
                 if atBottom {
-                    follow.isFollowingTail = true
-                    follow.unseenLogCount = 0
-                } else if !contentChanged {
+                    if !follow.isFollowingTail { follow.isFollowingTail = true }
+                    if follow.unseenLogCount != 0 { follow.unseenLogCount = 0 }
+                } else if !contentChanged && follow.isFollowingTail {
                     // Content unchanged but offset moved away from bottom: the user scrolled.
                     follow.isFollowingTail = false
                 }
@@ -2294,7 +2299,8 @@ private struct ConsoleLogRowView: View, Equatable {
     let onSelect: () -> Void
 
     nonisolated static func == (lhs: ConsoleLogRowView, rhs: ConsoleLogRowView) -> Bool {
-        lhs.entry == rhs.entry
+        // Published entries are immutable and sequences span target changes.
+        lhs.entry.sequence == rhs.entry.sequence
             && lhs.showServiceBadge == rhs.showServiceBadge
             && lhs.isSelected == rhs.isSelected
             && lhs.isExpanded == rhs.isExpanded

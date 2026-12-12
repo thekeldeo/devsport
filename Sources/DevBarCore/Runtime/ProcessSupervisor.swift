@@ -36,7 +36,7 @@ public actor ProcessSupervisor {
     private let shellPathOverride: String?
     private let shellFlag: String
     private var processesByID: [String: SupervisedProcess] = [:]
-    private var partialLinesByID: [String: String] = [:]
+    private var partialLinesByID: [String: [UInt8]] = [:]
     private var readPipesByID: [String: (pid: Int32, pipe: Pipe)] = [:]
     private var outputHandler: (@Sendable (String, [String], UInt64) async -> Void)?
     private var outputPublication: Task<Void, Never>?
@@ -58,7 +58,7 @@ public actor ProcessSupervisor {
             processesByID["fixture"] = SupervisedProcess(id: "fixture", port: 3000, workspacePath: "/tmp",
                 command: "node", pid: 100000, pgid: 100000, state: .running)
         }
-        await appendStreamChunk(entryID: "fixture", childPID: 100000, chunk: chunk)
+        await appendStreamChunk(entryID: "fixture", childPID: 100000, chunk: Array(chunk.utf8)[...])
     }
     #endif
 
@@ -329,13 +329,17 @@ public actor ProcessSupervisor {
         } else {
             effectiveShellCmd = trimmedCmd
         }
+        let stdoutOnly = ProcessTreeResolver.usesNodeStdout(trimmedCmd)
+        // Login scripts run before the command. Keep their output off the app pipe.
+        let deferCapture = stdoutOnly && ["sh", "zsh", "bash", "dash", "ksh"].contains((shellPath as NSString).lastPathComponent)
+        let shellCommand = deferCapture ? "exec 1>&3 3>&-; \(effectiveShellCmd)" : effectiveShellCmd
         let outputPipe = Pipe()
         let writeFD = outputPipe.fileHandleForWriting.fileDescriptor
 
         var spawnedPID: Int32 = 0
         let spawnRC = shellPath.withCString { shellCStr in
             shellFlag.withCString { flagCStr in
-                effectiveShellCmd.withCString { cmdCStr in
+                shellCommand.withCString { cmdCStr in
                     normalizedCwd.withCString { cwdCStr in
                         devbar_spawn_session_command(
                             shellCStr,
@@ -343,6 +347,8 @@ public actor ProcessSupervisor {
                             cmdCStr,
                             cwdCStr,
                             writeFD,
+                            stdoutOnly ? 1 : 0,
+                            deferCapture ? 3 : STDOUT_FILENO,
                             &spawnedPID
                         )
                     }
@@ -377,7 +383,7 @@ public actor ProcessSupervisor {
         )
 
         processesByID[entryID] = supervised
-        partialLinesByID[entryID] = ""
+        partialLinesByID[entryID] = []
         readPipesByID[entryID] = (pid: spawnedPID, pipe: outputPipe)
         notifyChange()
 
@@ -402,48 +408,57 @@ public actor ProcessSupervisor {
     private func attachOutputReader(entryID: String, pipe: Pipe, childPID: Int32) {
         let handle = pipe.fileHandleForReading
         handle.readabilityHandler = { [weak self] readableHandle in
-            let fd = readableHandle.fileDescriptor
-            guard fd >= 0 else {
-                readableHandle.readabilityHandler = nil
-                return
-            }
-            var buffer = [UInt8](repeating: 0, count: 65_536)
-            var bytesRead: Int
-            repeat {
-                bytesRead = Darwin.read(fd, &buffer, buffer.count)
-            } while bytesRead < 0 && errno == EINTR
-
-            guard let self else {
-                readableHandle.readabilityHandler = nil
-                return
-            }
-            if bytesRead > 0 {
-                let data = Data(buffer.prefix(bytesRead))
-                if let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
-                    Task {
-                        await self.appendStreamChunk(entryID: entryID, childPID: childPID, chunk: text)
-                    }
-                }
-            } else if bytesRead == 0 || (bytesRead < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                readableHandle.readabilityHandler = nil
-                Task {
-                    await self.handleStreamEOF(entryID: entryID, childPID: childPID)
-                }
-            }
+            // Keep at most one chunk in flight. Re-arm only after the service
+            // acknowledges it so a later read (or EOF) cannot overtake it.
+            readableHandle.readabilityHandler = nil
+            Task { await self?.readOutput(entryID: entryID, childPID: childPID) }
         }
     }
 
-    private func appendStreamChunk(entryID: String, childPID: Int32, chunk: String) async {
-        guard var proc = processesByID[entryID], proc.pid == childPID else { return }
-        let combined = (partialLinesByID[entryID] ?? "") + chunk
-        let normalized = combined.replacingOccurrences(of: "\r\n", with: "\n")
-        var segments = normalized.components(separatedBy: "\n")
-        let trailing = segments.popLast() ?? ""
-        partialLinesByID[entryID] = trailing
+    private func readOutput(entryID: String, childPID: Int32) async {
+        guard let entry = readPipesByID[entryID], entry.pid == childPID else { return }
+        let fd = entry.pipe.fileHandleForReading.fileDescriptor
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        var count: Int
+        repeat {
+            count = Darwin.read(fd, &buffer, buffer.count)
+        } while count < 0 && errno == EINTR
+        if count > 0 {
+            await appendStreamChunk(entryID: entryID, childPID: childPID, chunk: buffer.prefix(count))
+        } else if count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) {
+            if partialLinesByID[entryID]?.isEmpty == false {
+                await appendStreamChunk(entryID: entryID, childPID: childPID, chunk: [10])
+            }
+            handleStreamEOF(entryID: entryID, childPID: childPID)
+            return
+        }
+        guard readPipesByID[entryID]?.pid == childPID else { return }
+        attachOutputReader(entryID: entryID, pipe: entry.pipe, childPID: childPID)
+    }
+
+    private func appendStreamChunk(entryID: String, childPID: Int32, chunk: ArraySlice<UInt8>) async {
+        guard processesByID[entryID]?.pid == childPID else { return }
+        // Split bytes before decoding so reads may safely bisect a UTF-8 scalar.
+        var partial = partialLinesByID.removeValue(forKey: entryID) ?? []
+        var segments: [String] = []
+        var start = chunk.startIndex
+        for index in chunk.indices where chunk[index] == 10 {
+            var line = chunk[start..<index]
+            if !partial.isEmpty {
+                partial.append(contentsOf: line)
+                line = partial[...]
+                partial = []
+            }
+            if line.last == 13 { line = line.dropLast() }
+            segments.append(String(decoding: line, as: UTF8.self))
+            start = index + 1
+        }
+        partial.append(contentsOf: chunk[start...])
+        partialLinesByID[entryID] = partial
 
         if !segments.isEmpty {
-            proc.logBuffer.appendContents(of: segments)
-            processesByID[entryID] = proc
+            processesByID[entryID]?.logBuffer.appendContents(of: segments)
+            guard let total = processesByID[entryID]?.logBuffer.totalAppendedCount else { return }
             guard let outputHandler else { notifyChange(); return }
             // Keep live output independent of the sidebar and drawer snapshot cadence.
             if outputPublication == nil {
@@ -453,15 +468,13 @@ public actor ProcessSupervisor {
                     self.notifyChange()
                 }
             }
-            await outputHandler(entryID, segments, proc.logBuffer.totalAppendedCount)
+            await outputHandler(entryID, segments, total)
         }
     }
 
     private func handleStreamEOF(entryID: String, childPID: Int32) {
         guard var proc = processesByID[entryID], proc.pid == childPID else { return }
-        if let leftover = partialLinesByID.removeValue(forKey: entryID), !leftover.isEmpty {
-            proc.logBuffer.append(leftover)
-        }
+        partialLinesByID.removeValue(forKey: entryID)
         if let entry = readPipesByID[entryID], entry.pid == childPID {
             readPipesByID.removeValue(forKey: entryID)
             entry.pipe.fileHandleForReading.readabilityHandler = nil

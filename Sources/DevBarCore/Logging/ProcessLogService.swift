@@ -36,7 +36,7 @@ public struct ProcessLogSessionSnapshot: Equatable, Sendable {
 public actor ProcessLogService {
     public static let defaultMaxEntries = 5_000
     public static let multiTargetMaxEntries = 10_000
-    public static let defaultFlushInterval: TimeInterval = 0.25
+    public static let defaultFlushInterval: TimeInterval = 0.1
 
     private let portProbe: any PortProbing
     private let unifiedLogStreamer: any UnifiedLogStreaming
@@ -55,7 +55,21 @@ public actor ProcessLogService {
     private var nextSequence: UInt64 = 1
 
     private var entries: [LogEntry] = []
-    private var pendingEntries: [LogEntry] = []
+    // Keep raw chunks until flush. A build can overwrite the entire visible tail
+    // several times within one frame, so avoid formatting discarded lines.
+    private enum Batch {
+        case ready([LogEntry])
+        case output(ArraySlice<String>, ProcessLogTargetDescriptor, Date, UInt64)
+
+        var count: Int {
+            switch self {
+            case .ready(let entries): return entries.count
+            case .output(let lines, _, _, _): return lines.count
+            }
+        }
+    }
+    private var pending: ArraySlice<Batch> = []
+    private var pendingCount = 0
     private var activeSources: [LogSourceKind] = []
     private var statusMessages: [String] = []
     private var streamInspection: ProcessLogDescriptorInspection?
@@ -148,10 +162,24 @@ public actor ProcessLogService {
         sessionToken = UUID()
         let token = sessionToken
 
+        let targets = targets.map { original in
+            var descriptor = original
+            if case let .hostProcess(pid) = original.target, !original.stdoutOnly {
+                let command = matchSupervisedProcess(forPID: pid, in: supervisedProcesses)?.command
+                if ProcessTreeResolver.usesNodeStdout(command) {
+                    descriptor.stdoutOnly = true
+                } else if let info = portProbe.inspectProcess(pid: pid) {
+                    descriptor.stdoutOnly = [info.name, info.executablePath, info.commandLine]
+                        .contains(where: ProcessTreeResolver.usesNodeStdout)
+                }
+            }
+            return descriptor
+        }
         currentTargets = targets
         currentTarget = targets.count == 1 ? targets.first?.target : nil
         entries.removeAll(keepingCapacity: false)
-        pendingEntries.removeAll(keepingCapacity: false)
+        pending = []
+        pendingCount = 0
         activeSources.removeAll(keepingCapacity: false)
         statusMessages.removeAll(keepingCapacity: false)
         streamInspection = nil
@@ -170,7 +198,10 @@ public actor ProcessLogService {
         isStreaming = hasLiveTargets
 
         if !retainedEntries.isEmpty {
-            let mappedRetained = retainedEntries.map { entry in
+            let strictIDs = Set(targets.filter(\.stdoutOnly).map(\.targetID))
+            let mappedRetained = retainedEntries.compactMap { entry -> LogEntry? in
+                if entry.source != .supervised,
+                   entry.targetID.map(strictIDs.contains) ?? !strictIDs.isEmpty { return nil }
                 if !activeSources.contains(entry.source) {
                     activeSources.append(entry.source)
                 }
@@ -246,9 +277,10 @@ public actor ProcessLogService {
                   tracked.supervisedID == id, total > tracked.totalAppended else { continue }
             let count = min(UInt64(lines.count), total - tracked.totalAppended)
             trackedSupervisedByTargetID[descriptor.targetID] = (id, total)
-            enqueueEntries(lines.suffix(Int(count)).map {
-                makeEntry(source: .supervised, severity: .default, message: $0, descriptor: descriptor)
-            })
+            guard count > 0 else { continue }
+            let first = nextSequence
+            nextSequence &+= count
+            enqueue(.output(lines.suffix(Int(count)), descriptor, Date(), first))
         }
     }
 
@@ -268,6 +300,7 @@ public actor ProcessLogService {
             guard let proc = matched else { continue }
 
             if tracked == nil {
+                guard !descriptor.stdoutOnly || ProcessTreeResolver.usesNodeStdout(proc.command) else { continue }
                 trackedSupervisedByTargetID[descriptor.targetID] = (
                     supervisedID: proc.id,
                     totalAppended: proc.logBuffer.totalAppendedCount
@@ -318,7 +351,8 @@ public actor ProcessLogService {
 
     public func clearLogs() {
         entries.removeAll(keepingCapacity: false)
-        pendingEntries.removeAll(keepingCapacity: false)
+        pending = []
+        pendingCount = 0
         publishSnapshot()
     }
 
@@ -329,7 +363,8 @@ public actor ProcessLogService {
         currentTarget = nil
         currentTargets.removeAll(keepingCapacity: false)
         entries.removeAll(keepingCapacity: false)
-        pendingEntries.removeAll(keepingCapacity: false)
+        pending = []
+        pendingCount = 0
         activeSources.removeAll(keepingCapacity: false)
         statusMessages.removeAll(keepingCapacity: false)
         streamInspection = nil
@@ -369,6 +404,20 @@ public actor ProcessLogService {
             matchedSupervised = matchSupervisedProcess(forPID: pid, in: supervisorProcs) ?? matchedSupervised
         }
 
+        var resolvedDescriptor = descriptor
+        if let proc = matchedSupervised {
+            if ProcessTreeResolver.usesNodeStdout(proc.command) {
+                resolvedDescriptor.stdoutOnly = true
+                if let index = currentTargets.firstIndex(where: { $0.id == resolvedDescriptor.id }) {
+                    currentTargets[index] = resolvedDescriptor
+                }
+            } else if resolvedDescriptor.stdoutOnly {
+                // An arbitrary ancestor may already have merged stdout and stderr.
+                matchedSupervised = nil
+            }
+        }
+        let descriptor = resolvedDescriptor
+
         if let proc = matchedSupervised, trackedSupervisedByTargetID[descriptor.targetID] == nil {
             trackedSupervisedByTargetID[descriptor.targetID] = (
                 supervisedID: proc.id,
@@ -388,12 +437,26 @@ public actor ProcessLogService {
             }
             if !seeded.isEmpty {
                 enqueueEntries(seeded, flushImmediately: true)
+                if descriptor.stdoutOnly { return }
             }
         } else if isSingleTarget && trackedSupervisedByTargetID[descriptor.targetID] == nil {
-            attachedTTYPath = inspection.attachedTTYPath
+            attachedTTYPath = descriptor.stdoutOnly ? inspection.stdout.ttyPath : inspection.attachedTTYPath
         }
 
-        for path in inspection.readableLogFilePaths {
+        var paths = inspection.readableLogFilePaths
+        if descriptor.stdoutOnly {
+            // Only a separate FD 1 file can represent stdout outside supervision.
+            paths = paths.filter { path in
+                trackedSupervisedByTargetID[descriptor.targetID] == nil
+                    && path == inspection.stdout.regularFilePath
+                    && inspection.stderr.regularFilePath.map { CanonicalPath.resolve($0) != CanonicalPath.resolve(path) } != false
+            }
+            if paths.isEmpty && trackedSupervisedByTargetID[descriptor.targetID] == nil && attachedTTYPath == nil {
+                appendStatusMessage("Stdout unavailable. Launch this command under DevBar supervision to capture it.",
+                                    descriptor: isSingleTarget ? nil : descriptor)
+            }
+        }
+        for path in paths {
             let source = LogSourceKind.file(path: path)
             appendActiveSource(source)
             let tailer = self.fileTailer
@@ -412,7 +475,7 @@ public actor ProcessLogService {
         }
 
         let hasDirectProcessSource = (matchedSupervised != nil) || !inspection.readableLogFilePaths.isEmpty
-        guard includeUnifiedLog || !hasDirectProcessSource else {
+        guard !descriptor.stdoutOnly && (includeUnifiedLog || !hasDirectProcessSource) else {
             publishSnapshot()
             return
         }
@@ -679,9 +742,22 @@ public actor ProcessLogService {
 
     private func enqueueEntries(_ newEntries: [LogEntry], flushImmediately: Bool = false) {
         guard !newEntries.isEmpty else { return }
-        pendingEntries.append(contentsOf: newEntries)
+        enqueue(.ready(newEntries), flushImmediately: flushImmediately)
+    }
 
-        if flushImmediately || pendingEntries.count >= 200 {
+    private func enqueue(_ batch: Batch, flushImmediately: Bool = false) {
+        pending.append(batch)
+        pendingCount += batch.count
+        let cap = effectiveMaxEntries
+        while let first = pending.first, pendingCount - first.count >= cap {
+            pendingCount -= pending.removeFirst().count
+        }
+        // ArraySlice retains its backing storage. Compact amortized, including
+        // during a burst longer than the entire retention window.
+        if pending.startIndex >= pending.count {
+            pending = Array(pending)[...]
+        }
+        if flushImmediately {
             flushTask?.cancel()
             flushTask = nil
             flushPendingEntries(forcePublish: true)
@@ -700,22 +776,39 @@ public actor ProcessLogService {
     }
 
     private func flushIfCurrentSession(token: UUID) {
-        flushTask = nil
         guard self.sessionToken == token else { return }
+        flushTask = nil
         flushPendingEntries(forcePublish: true)
     }
 
     private func flushPendingEntries(forcePublish: Bool) {
-        guard !pendingEntries.isEmpty else {
+        guard !pending.isEmpty else {
             if forcePublish { publishSnapshot() }
             return
         }
-        entries.append(contentsOf: pendingEntries)
-        pendingEntries.removeAll(keepingCapacity: true)
         let cap = effectiveMaxEntries
-        if entries.count > cap {
-            entries.removeFirst(entries.count - cap)
+        let keep = max(0, cap - pendingCount)
+        var result = Array(entries.suffix(keep))
+        result.reserveCapacity(min(cap, result.count + pendingCount))
+        var skip = max(0, pendingCount - cap)
+        for batch in pending {
+            switch batch {
+            case .ready(let prepared):
+                result.append(contentsOf: prepared.dropFirst(skip))
+            case let .output(lines, descriptor, timestamp, first):
+                var sequence = first &+ UInt64(skip)
+                for line in lines.dropFirst(skip) {
+                    result.append(LogEntry(sequence: sequence, timestamp: timestamp, source: .supervised,
+                                           message: line, targetID: descriptor.targetID,
+                                           serviceLabel: descriptor.serviceLabel, serviceColorIndex: descriptor.colorIndex))
+                    sequence &+= 1
+                }
+            }
+            skip = 0
         }
+        entries = result
+        pending = []
+        pendingCount = 0
         publishSnapshot()
     }
 

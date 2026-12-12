@@ -92,17 +92,20 @@ public struct ProcessLogTargetDescriptor: Identifiable, Equatable, Hashable, Sen
     public var targetID: String
     public var serviceLabel: String
     public var colorIndex: Int
+    public var stdoutOnly: Bool
 
     public init(
         target: ConsoleTarget?,
         targetID: String? = nil,
         serviceLabel: String,
-        colorIndex: Int = 0
+        colorIndex: Int = 0,
+        stdoutOnly: Bool = false
     ) {
         self.target = target
         self.targetID = targetID ?? target?.id ?? serviceLabel
         self.serviceLabel = serviceLabel
         self.colorIndex = colorIndex
+        self.stdoutOnly = stdoutOnly
     }
 }
 

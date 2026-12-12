@@ -675,6 +675,30 @@ public enum ProcessTreeResolver {
         return false
     }
 
+    static func usesNodeStdout(_ command: String?) -> Bool {
+        guard var command else { return false }
+        if command.count > 2, command.first == command.last,
+           command.first == "'" || command.first == "\"" {
+            command = unwrapSingleQuotedPackageManagerTitle(command) ?? command
+        }
+        // Check command positions, including "cd app && npm run build" and env prefixes.
+        for segment in command.split(whereSeparator: { ";&|\n".contains($0) }) {
+            let tokens = tokenize(String(segment))
+            for (index, token) in tokens.enumerated() {
+                let base = (token as NSString).lastPathComponent.lowercased()
+                if isEnvAssignmentToken(token) || ["env", "exec", "command"].contains(base) { continue }
+                if ["sh", "zsh", "bash", "dash"].contains(base),
+                   index + 2 < tokens.count, tokens[index + 1].hasSuffix("c") {
+                    if usesNodeStdout(tokens[index + 2]) { return true }
+                }
+                if isNodeExecutable(token) || ["npm", "npx", "npm-cli.js", "npx-cli.js"].contains(base)
+                    || nodeModulesBinName(from: token) != nil { return true }
+                break
+            }
+        }
+        return false
+    }
+
     private static func isNodeExecutable(_ token: String) -> Bool {
         let base = URL(fileURLWithPath: token).lastPathComponent.lowercased()
         if base == "node" || base == "nodejs" {

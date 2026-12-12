@@ -3655,13 +3655,16 @@ public final class RuntimeStore {
             case let .hostProcess(pid):
                 let target = ConsoleTarget.hostProcess(pid: pid)
                 guard seenTargetIDs.insert(target.id).inserted else { continue }
-                let label = resolveHostProcess(pid: pid)?.name ?? "PID \(pid)"
+                let process = resolveHostProcess(pid: pid)
+                let label = process?.name ?? "PID \(pid)"
                 targets.append(
                     ProcessLogTargetDescriptor(
                         target: target,
                         targetID: target.id,
                         serviceLabel: label,
-                        colorIndex: colorIndex
+                        colorIndex: colorIndex,
+                        stdoutOnly: [process?.name, process?.executablePath, process?.commandLine]
+                            .contains(where: ProcessTreeResolver.usesNodeStdout)
                     )
                 )
 
@@ -3693,7 +3696,8 @@ public final class RuntimeStore {
                             target: resolvedTarget,
                             targetID: resolvedTarget.id,
                             serviceLabel: proc.name,
-                            colorIndex: colorIndex
+                            colorIndex: colorIndex,
+                            stdoutOnly: ProcessTreeResolver.usesNodeStdout(proc.command)
                         )
                     )
                 } else if let sup = matchingSupervisedProcess(for: proc), !sup.logLines.isEmpty {
@@ -3703,7 +3707,8 @@ public final class RuntimeStore {
                             target: nil,
                             targetID: item.id,
                             serviceLabel: proc.name,
-                            colorIndex: colorIndex
+                            colorIndex: colorIndex,
+                            stdoutOnly: ProcessTreeResolver.usesNodeStdout(proc.command)
                         )
                     )
                     for line in sup.logLines {

@@ -184,3 +184,42 @@ import Testing
     let missingOutcome = await supervisor.terminateSupervised(id: "missing-id", gracePeriod: 0.2)
     #expect(missingOutcome == nil)
 }
+
+@Test func npmLaunchKeepsOnlyStdout() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let npm = directory.appendingPathComponent("npm")
+    try "#!/bin/sh\necho build\necho diagnostic >&2\n".write(to: npm, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: npm.path)
+    let shell = directory.appendingPathComponent("sh")
+    try "#!/bin/sh\necho shell-noise\nexec /bin/sh \"$@\"\n".write(to: shell, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shell.path)
+    let supervisor = ProcessSupervisor(shellPathOverride: shell.path, shellFlag: "-c")
+    let proc = try await supervisor.launchSupervised(
+        command: "env MODE=test '\(npm.path)' run build", workingDirectory: directory.path
+    )
+    for _ in 0..<100 {
+        if await supervisor.supervisedProcess(id: proc.id)?.state == .exited { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(await supervisor.supervisedProcess(id: proc.id)?.logLines == ["build"])
+    #expect(ProcessTreeResolver.usesNodeStdout("cd project && /opt/bin/node app.js"))
+    #expect(!ProcessTreeResolver.usesNodeStdout("echo npm run build"))
+}
+
+@Test func buildPipePreservesOrderAndFinalUnterminatedLine() async throws {
+    let supervisor = ProcessSupervisor(shellPathOverride: "/bin/sh", shellFlag: "-c")
+    let proc = try await supervisor.launchSupervised(
+        command: "/usr/bin/awk 'BEGIN {for(i=1;i<=30000;i++) print i; printf \"done\"}'",
+        workingDirectory: "/tmp"
+    )
+    for _ in 0..<300 {
+        if await supervisor.supervisedProcess(id: proc.id)?.state == .exited { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    let result = try #require(await supervisor.supervisedProcess(id: proc.id))
+    #expect(result.logBuffer.totalAppendedCount == 30_001)
+    let expected = (28_002...30_000).map(String.init) + ["done"]
+    #expect(result.logLines == expected)
+}

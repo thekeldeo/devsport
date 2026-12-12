@@ -527,6 +527,8 @@ int devbar_spawn_session_command(
     const char *command,
     const char *cwd,
     int output_write_fd,
+    int stdout_only,
+    int capture_fd,
     int32_t *out_pid
 ) {
     if (shell_path == NULL || shell_flag == NULL || command == NULL || out_pid == NULL) {
@@ -559,9 +561,16 @@ int devbar_spawn_session_command(
 
     posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     if (output_write_fd >= 0) {
-        posix_spawn_file_actions_adddup2(&actions, output_write_fd, STDOUT_FILENO);
-        posix_spawn_file_actions_adddup2(&actions, output_write_fd, STDERR_FILENO);
-        if (output_write_fd > STDERR_FILENO) {
+        posix_spawn_file_actions_adddup2(&actions, output_write_fd, capture_fd);
+        if (capture_fd != STDOUT_FILENO) {
+            posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        }
+        if (stdout_only) {
+            posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        } else {
+            posix_spawn_file_actions_adddup2(&actions, output_write_fd, STDERR_FILENO);
+        }
+        if (output_write_fd > STDERR_FILENO && output_write_fd != capture_fd) {
             posix_spawn_file_actions_addclose(&actions, output_write_fd);
         }
     }
