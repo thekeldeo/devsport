@@ -26,6 +26,11 @@ struct ProcessConsoleWindowView: View {
             }
             store.setConsoleWindowOpen(true)
         }
+        #if CONSOLE_BENCHMARK
+        .onChange(of: store.consoleTab) { ConsoleTrace.event("TabUpdate") }
+        .onChange(of: store.consoleSearchQuery) { ConsoleTrace.event("InputUpdate") }
+        .onChange(of: store.refreshCount) { ConsoleTrace.event("SidebarUpdate") }
+        #endif
         .onDisappear {
             store.setConsoleWindowOpen(false)
         }
@@ -909,75 +914,75 @@ private struct ConsoleSidebarView: View {
                 )
             }
 
-            List(selection: $store.selectedConsoleItems) {
-                let savedProjects = store.consoleSavedProjects
-                let layout = store.consoleRuntimeLayout
-                let queryActive = !store.consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
-                if !savedProjects.isEmpty {
-                    Section {
-                        ForEach(savedProjects) { projection in
-                            savedProjectRows(projection, queryActive: queryActive)
+            // Avoid constructing an AppKit table just to display an empty state.
+            let savedProjects = store.consoleSavedProjects
+            let layout = store.consoleRuntimeLayout
+            let queryActive = !store.consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if savedProjects.isEmpty && layout.projects.isEmpty && layout.other.isEmpty {
+                VStack(spacing: M3Spacing.xs) {
+                    Image(systemName: queryActive ? "line.3.horizontal.decrease.circle" : store.consoleTab.systemImage)
+                        .font(.system(size: 20))
+                        .foregroundStyle(M3Color.onSurfaceVariant.opacity(0.65))
+                    Text(queryActive ? "No matching processes" : "No processes in \(store.consoleTab.displayName)")
+                        .font(M3Typography.labelMedium)
+                        .foregroundStyle(M3Color.onSurface)
+                    Text(queryActive
+                         ? "Try clearing the search query."
+                         : "Switch tabs or create a Saved Project to get started.")
+                        .font(M3Typography.bodySmall)
+                        .foregroundStyle(M3Color.onSurfaceVariant)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, M3Spacing.lg)
+                .padding(.horizontal, M3Spacing.sm)
+                .frame(maxHeight: .infinity, alignment: .top)
+            } else {
+                List(selection: $store.selectedConsoleItems) {
+                    if !savedProjects.isEmpty {
+                        Section {
+                            ForEach(savedProjects) { projection in
+                                savedProjectRows(projection, queryActive: queryActive)
+                            }
+                        } header: {
+                            Text("Saved Projects")
+                                .font(M3Typography.labelSmall)
+                                .foregroundStyle(M3Color.onSurfaceVariant)
+                                .textCase(.uppercase)
                         }
-                    } header: {
-                        Text("Saved Projects")
-                            .font(M3Typography.labelSmall)
-                            .foregroundStyle(M3Color.onSurfaceVariant)
-                            .textCase(.uppercase)
                     }
-                }
 
-                if !layout.projects.isEmpty {
-                    Section {
-                        ForEach(layout.projects) { group in
-                            sidebarGroupRows(group, queryActive: queryActive)
+                    if !layout.projects.isEmpty {
+                        Section {
+                            ForEach(layout.projects) { group in
+                                sidebarGroupRows(group, queryActive: queryActive)
+                            }
+                        } header: {
+                            Text("Workspaces")
+                                .font(M3Typography.labelSmall)
+                                .foregroundStyle(M3Color.onSurfaceVariant)
+                                .textCase(.uppercase)
                         }
-                    } header: {
-                        Text("Workspaces")
-                            .font(M3Typography.labelSmall)
-                            .foregroundStyle(M3Color.onSurfaceVariant)
-                            .textCase(.uppercase)
                     }
-                }
 
-                if !layout.other.isEmpty {
-                    Section {
-                        ForEach(layout.other) { group in
-                            sidebarGroupRows(group, queryActive: queryActive)
+                    if !layout.other.isEmpty {
+                        Section {
+                            ForEach(layout.other) { group in
+                                sidebarGroupRows(group, queryActive: queryActive)
+                            }
+                        } header: {
+                            Text("Other")
+                                .font(M3Typography.labelSmall)
+                                .foregroundStyle(M3Color.onSurfaceVariant)
+                                .textCase(.uppercase)
                         }
-                    } header: {
-                        Text("Other")
-                            .font(M3Typography.labelSmall)
-                            .foregroundStyle(M3Color.onSurfaceVariant)
-                            .textCase(.uppercase)
                     }
                 }
-
-                if savedProjects.isEmpty && layout.projects.isEmpty && layout.other.isEmpty {
-                    VStack(spacing: M3Spacing.xs) {
-                        Image(systemName: queryActive ? "line.3.horizontal.decrease.circle" : store.consoleTab.systemImage)
-                            .font(.system(size: 20))
-                            .foregroundStyle(M3Color.onSurfaceVariant.opacity(0.65))
-                        Text(queryActive ? "No matching processes" : "No processes in \(store.consoleTab.displayName)")
-                            .font(M3Typography.labelMedium)
-                            .foregroundStyle(M3Color.onSurface)
-                        Text(queryActive
-                             ? "Try clearing the search query."
-                             : "Switch tabs or create a Saved Project to get started.")
-                            .font(M3Typography.bodySmall)
-                            .foregroundStyle(M3Color.onSurfaceVariant)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, M3Spacing.lg)
-                    .padding(.horizontal, M3Spacing.sm)
-                    .listRowSeparator(.hidden)
+                .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
+                .onDeleteCommand {
+                    performDeleteKeyAction(on: store.selectedConsoleItems)
                 }
-            }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
-            .onDeleteCommand {
-                performDeleteKeyAction(on: store.selectedConsoleItems)
             }
         }
         .padding(.top, M3Spacing.sm)
@@ -2178,6 +2183,13 @@ private struct ConsoleLogStreamView: View {
                     follow.isFollowingTail = false
                 }
             }
+            .onChange(of: store.isLogTailPaused) { paused, nowPaused in
+                guard paused, !nowPaused, let last = entries.last?.sequence else { return }
+                follow.isFollowingTail = true
+                follow.unseenLogCount = 0
+                follow.lastSeenSequence = last
+                proxy.scrollTo(last, anchor: .bottom)
+            }
             .onChange(of: entries.last?.sequence) { _, lastSequence in
                 guard let lastSequence else { return }
                 if follow.isFollowingTail && !store.isLogTailPaused {
@@ -2234,6 +2246,9 @@ private final class LogFollowState: ObservableObject {
 private struct ScrollBottomState: Equatable {
     var atBottom: Bool
     var contentHeight: CGFloat
+    #if CONSOLE_BENCHMARK
+    var offset: CGFloat = 0
+    #endif
 }
 
 private extension View {
@@ -2243,11 +2258,18 @@ private extension View {
         if #available(macOS 15.0, *) {
             self.onScrollGeometryChange(for: ScrollBottomState.self) { geo in
                 let maxOffset = geo.contentSize.height - geo.containerSize.height
-                return ScrollBottomState(
+                var state = ScrollBottomState(
                     atBottom: geo.contentOffset.y >= maxOffset - 24,
                     contentHeight: geo.contentSize.height
                 )
+                #if CONSOLE_BENCHMARK
+                state.offset = geo.contentOffset.y
+                #endif
+                return state
             } action: { old, new in
+                #if CONSOLE_BENCHMARK
+                ConsoleBenchmark.offset = new.offset
+                #endif
                 handler(new.atBottom, old.contentHeight != new.contentHeight)
             }
         } else {

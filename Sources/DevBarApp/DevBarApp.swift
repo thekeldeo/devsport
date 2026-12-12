@@ -28,7 +28,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+#if !CONSOLE_BENCHMARK
 @main
+#endif
 struct DevBarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 

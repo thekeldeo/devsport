@@ -296,6 +296,8 @@ public final class RuntimeStore {
     private let aiCLIDiscoverer: @Sendable () -> [InstalledAIAgentCLI]
 
     private var pollLoopTask: Task<Void, Never>?
+    @ObservationIgnored private var windowGeneration = 0
+    @ObservationIgnored private var logRequestID: UUID?
     private var logTargetTask: Task<Void, Never>?
     private var logServiceCallbackConfigured = false
     private var supervisorCallbackConfigured = false
@@ -358,6 +360,14 @@ public final class RuntimeStore {
     }
 
     // MARK: - Lifecycle & Adaptive Polling
+
+    #if CONSOLE_BENCHMARK
+    public func prepareConsoleBenchmark() async {
+        await ensureSupervisorCallbackConfigured()
+        await ensureLogServiceCallbackConfigured()
+        isRunning = true
+    }
+    #endif
 
     public func start() {
         guard !isRunning else { return }
@@ -427,6 +437,7 @@ public final class RuntimeStore {
     public func setConsoleWindowOpen(_ isOpen: Bool) {
         let wasActive = isActiveUI
         let wasConsoleOpen = isConsoleWindowOpen
+        if wasConsoleOpen != isOpen { windowGeneration &+= 1 }
         isConsoleWindowOpen = isOpen
         updatePollingAfterUIVisibilityChange(wasActive: wasActive, becameOpenNow: isOpen && !wasConsoleOpen)
 
@@ -437,10 +448,12 @@ public final class RuntimeStore {
             }
         } else if !isOpen && wasConsoleOpen {
             logTargetTask?.cancel()
-            logTargetTask = nil
+            logRequestID = nil
+            logSession = ProcessLogSessionSnapshot()
             lastDispatchedLogTargets = []
             lastDispatchedRetainedCount = 0
-            Task { [processLogService] in
+            logTargetTask = Task { [processLogService] in
+                guard !Task.isCancelled else { return }
                 await processLogService.stop()
             }
         }
@@ -463,20 +476,46 @@ public final class RuntimeStore {
         _ = wasActive
     }
 
+    @ObservationIgnored private var refreshing = false
+    @ObservationIgnored private var pendingRefresh: [CheckedContinuation<Void, Never>] = []
+
+    /// Keep a single trailing refresh. Requests that arrive during a probe
+    /// need a snapshot taken after their changes (e.g. a new Compose stack).
     public func refreshNow() async {
+        await withCheckedContinuation { continuation in
+            pendingRefresh.append(continuation)
+            guard !refreshing else { return }
+            refreshing = true
+            Task {
+                while !pendingRefresh.isEmpty {
+                    let waiters = pendingRefresh
+                    pendingRefresh = []
+                    await performRefresh()
+                    for waiter in waiters { waiter.resume() }
+                }
+                refreshing = false
+            }
+        }
+    }
+
+    private func performRefresh() async {
         let probe = self.portProbe
         let prefsSnapshot = self.preferences
         let composeAttributedPorts = Set(composePorts.map(\.port))
+        let generation = windowGeneration
         let includeAllProcesses = self.isConsoleWindowOpen
 
         let (rawSamples, rawAllProcesses) = await Task.detached(priority: .utility) {
+            ConsoleTrace.event("ScanBegin")
             let listeners = probe.scanListeners()
             let allProcs = includeAllProcesses ? probe.scanAllProcesses() : []
+            ConsoleTrace.event("ScanEnd")
             return (listeners, allProcs)
         }.value
 
         self.supervisedProcesses = await supervisor.allSupervisedProcesses()
 
+        ConsoleTrace.event("MapBegin")
         var rawProcessMap: [Int32: RawProcessInfo] = [:]
         var rawProcessSampleMap: [Int32: RawProcessSample] = [:]
         if includeAllProcesses {
@@ -515,7 +554,7 @@ public final class RuntimeStore {
             resolvedPorts.append(portModel)
         }
 
-        if includeAllProcesses {
+        if includeAllProcesses && generation == windowGeneration {
             let activeSupervised = supervisedProcesses.filter {
                 $0.state == .running || $0.state == .starting
             }
@@ -667,6 +706,7 @@ public final class RuntimeStore {
             }
         }
 
+        ConsoleTrace.event("MapEnd")
         for stack in activeComposeStacks {
             activeWorktreeCandidatePaths.insert(stack.workingDirectory)
         }
@@ -675,8 +715,11 @@ public final class RuntimeStore {
         self.repositories = await repoIndex.allRepositories()
         self.hostPorts = resolvedPorts
         recordPortHistory(for: allCombinedPorts, at: dateProvider())
-        pruneStaleConsoleSelection(includeAllProcesses: includeAllProcesses)
-        syncSavedProcessTargetsIfNeeded()
+        if generation == windowGeneration {
+            pruneStaleConsoleSelection(includeAllProcesses: includeAllProcesses)
+            syncSavedProcessTargetsIfNeeded()
+        }
+        ConsoleTrace.event("Publish")
         self.refreshCount += 1
     }
 
@@ -2540,12 +2583,15 @@ public final class RuntimeStore {
     }
 
     public var consoleRuntimeLayout: (projects: [RuntimeGroup], other: [RuntimeGroup]) {
+        ConsoleTrace.event("LayoutBegin")
+        defer { ConsoleTrace.event("LayoutEnd") }
         let ownedPIDs = savedProjectOwnedPIDs()
         let scoped = sortConsoleProcesses(scopedConsoleProcesses()).filter { !ownedPIDs.contains($0.pid) }
         let visibleProcesses = showIgnoredConsoleItems ? scoped : scoped.filter { !isIgnored($0) }
         let visibleContainers: [ConsoleSidebarContainerItem] = consoleTab == .docker
             ? (showIgnoredConsoleItems ? allConsoleContainers : allConsoleContainers.filter { !isIgnored($0) })
             : []
+        guard !visibleProcesses.isEmpty || !visibleContainers.isEmpty else { return ([], []) }
         let base = buildRuntimeLayout(
             processes: visibleProcesses,
             containers: visibleContainers,
@@ -2804,11 +2850,6 @@ public final class RuntimeStore {
             return nil
         }
 
-        var processesByPID: [Int32: SystemProcess] = [:]
-        for proc in allProcesses {
-            processesByPID[proc.pid] = proc
-        }
-
         var otherBuckets: [RuntimeGroupID: RuntimeGroup] = [:]
 
         func ensureOtherBucket(
@@ -2828,6 +2869,9 @@ public final class RuntimeStore {
         }
 
         if includePorts {
+            // Only the menu bar resolves background ports through the full inventory.
+            var processesByPID: [Int32: SystemProcess] = [:]
+            for proc in allProcesses { processesByPID[proc.pid] = proc }
             for port in grouping.backgroundPorts + systemNoisePorts {
                 if port.source == .composeService,
                    let projectName = port.composeProjectName,
@@ -2942,6 +2986,7 @@ public final class RuntimeStore {
     // MARK: - Console Window Actions & Projections
 
     public func openConsoleWindow() {
+        ConsoleTrace.event("Open")
         onOpenConsoleWindow?()
     }
 
@@ -3009,6 +3054,7 @@ public final class RuntimeStore {
     }
 
     public func openConsole(for target: ConsoleTarget) {
+        ConsoleTrace.event("OpenTarget")
         if let targetTab = inferredConsoleTab(for: target) {
             consoleTab = targetTab
         }
@@ -4201,6 +4247,8 @@ public final class RuntimeStore {
         }
 
         logTargetTask?.cancel()
+        let requestID = UUID()
+        logRequestID = requestID
         let procsSnapshot = self.supervisedProcesses
         let targetsSnapshot = resolved.targets
         let retainedSnapshot = resolved.retainedEntries
@@ -4210,10 +4258,13 @@ public final class RuntimeStore {
             await self.ensureLogServiceCallbackConfigured()
             guard !Task.isCancelled else { return }
             await self.processLogService.setIncludeUnifiedLog(!skipUnified)
+            guard !Task.isCancelled else { return }
+            ConsoleTrace.event("StreamBegin")
             await self.processLogService.selectTargets(
                 targetsSnapshot,
                 supervisedProcesses: procsSnapshot,
-                retainedEntries: retainedSnapshot
+                retainedEntries: retainedSnapshot,
+                requestID: requestID
             )
         }
     }
@@ -4223,10 +4274,11 @@ public final class RuntimeStore {
         logServiceCallbackConfigured = true
         await processLogService.setOnUpdate { [weak self] snapshot in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, let requestID = self.logRequestID, snapshot.requestID == requestID else { return }
                 let currentIDs = self.lastDispatchedLogTargets.map(\.targetID)
                 let snapshotIDs = snapshot.targets.map(\.targetID)
                 if currentIDs == snapshotIDs || (currentIDs.isEmpty && snapshotIDs.isEmpty) {
+                    ConsoleTrace.event("StreamUpdate")
                     self.logSession = snapshot
                 }
             }
@@ -4236,6 +4288,9 @@ public final class RuntimeStore {
     private func ensureSupervisorCallbackConfigured() async {
         guard !supervisorCallbackConfigured else { return }
         supervisorCallbackConfigured = true
+        await supervisor.setOutputHandler { [weak processLogService] id, lines, total in
+            await processLogService?.appendSupervisedOutput(id: id, lines: lines, total: total)
+        }
         await supervisor.setOnChange { [weak self] updatedProcs in
             Task { @MainActor [weak self] in
                 guard let self else { return }

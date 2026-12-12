@@ -583,3 +583,27 @@ private struct StubProcessTreePortProbe: PortProbing {
 
     await service.stop()
 }
+
+@Test func supervisedChunksSurviveBurstSnapshotExitAndSwitch() async throws {
+    let service = ProcessLogService(portProbe: StubLogPortProbe(openFilesByPID: [:]),
+                                    unifiedLogStreamer: MockUnifiedLogStreamer(), flushInterval: 0.01)
+    var proc = SupervisedProcess(workspacePath: "/tmp", command: "node", pid: 202, state: .running,
+                                 logBuffer: LogRingBuffer(capacity: 20, lines: ["0"]))
+    await service.selectTarget(.hostProcess(pid: 202), supervisedProcesses: [proc])
+    let lines = (0...2400).map(String.init)
+    await service.appendSupervisedOutput(id: proc.id, lines: lines, total: 2401)
+    proc.logBuffer.appendContents(of: lines.dropFirst())
+    proc.logBuffer.append("last")
+    proc.state = .exited
+    await service.notifySupervisedProcesses([proc])
+    await service.appendSupervisedOutput(id: proc.id, lines: ["last"], total: 2402)
+    for _ in 0..<100 {
+        if await service.currentSnapshot().entries.last?.message == "last" { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    let messages = await service.currentSnapshot().entries.map(\.message)
+    #expect(messages == lines + ["last"])
+    await service.selectTarget(.hostProcess(pid: 303))
+    await service.appendSupervisedOutput(id: proc.id, lines: ["stale"], total: 2403)
+    #expect(await service.currentSnapshot().entries.isEmpty)
+}

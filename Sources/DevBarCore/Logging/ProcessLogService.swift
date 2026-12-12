@@ -1,6 +1,8 @@
 import Foundation
 
 public struct ProcessLogSessionSnapshot: Equatable, Sendable {
+    // Identifies the selection even when reopening the same PID.
+    var requestID: UUID?
     public var target: ConsoleTarget?
     public var targets: [ProcessLogTargetDescriptor]
     public var entries: [LogEntry]
@@ -49,6 +51,7 @@ public actor ProcessLogService {
     private var currentTarget: ConsoleTarget?
     private var currentTargets: [ProcessLogTargetDescriptor] = []
     private var sessionToken = UUID()
+    private var requestID: UUID?
     private var nextSequence: UInt64 = 1
 
     private var entries: [LogEntry] = []
@@ -102,7 +105,7 @@ public actor ProcessLogService {
     }
 
     public func currentSnapshot() -> ProcessLogSessionSnapshot {
-        ProcessLogSessionSnapshot(
+        var snapshot = ProcessLogSessionSnapshot(
             target: currentTarget,
             targets: currentTargets,
             entries: entries,
@@ -112,6 +115,8 @@ public actor ProcessLogService {
             attachedTTYPath: attachedTTYPath,
             isStreaming: isStreaming
         )
+        snapshot.requestID = requestID
+        return snapshot
     }
 
     public func selectTarget(
@@ -134,8 +139,11 @@ public actor ProcessLogService {
     public func selectTargets(
         _ targets: [ProcessLogTargetDescriptor],
         supervisedProcesses: [SupervisedProcess] = [],
-        retainedEntries: [LogEntry] = []
+        retainedEntries: [LogEntry] = [],
+        requestID: UUID? = nil
     ) async {
+        guard !Task.isCancelled else { return }
+        self.requestID = requestID
         cancelActiveStreams()
         sessionToken = UUID()
         let token = sessionToken
@@ -230,6 +238,20 @@ public actor ProcessLogService {
         }
     }
 
+    /// Apply each completed chunk once, even when it overlaps an initial seed
+    /// or a later lifecycle snapshot from the supervisor.
+    func appendSupervisedOutput(id: String, lines: [String], total: UInt64) {
+        for descriptor in currentTargets {
+            guard let tracked = trackedSupervisedByTargetID[descriptor.targetID],
+                  tracked.supervisedID == id, total > tracked.totalAppended else { continue }
+            let count = min(UInt64(lines.count), total - tracked.totalAppended)
+            trackedSupervisedByTargetID[descriptor.targetID] = (id, total)
+            enqueueEntries(lines.suffix(Int(count)).map {
+                makeEntry(source: .supervised, severity: .default, message: $0, descriptor: descriptor)
+            })
+        }
+    }
+
     public func notifySupervisedProcesses(_ processes: [SupervisedProcess]) {
         guard !currentTargets.isEmpty else { return }
 
@@ -301,6 +323,7 @@ public actor ProcessLogService {
     }
 
     public func stop() {
+        requestID = nil
         cancelActiveStreams()
         sessionToken = UUID()
         currentTarget = nil
@@ -340,13 +363,13 @@ public actor ProcessLogService {
         }
 
         var matchedSupervised = matchSupervisedProcess(forPID: pid, in: providedSupervised)
-        if matchedSupervised == nil, let supervisor {
+        if let supervisor {
             let supervisorProcs = await supervisor.allSupervisedProcesses()
             guard self.sessionToken == token, !Task.isCancelled else { return }
-            matchedSupervised = matchSupervisedProcess(forPID: pid, in: supervisorProcs)
+            matchedSupervised = matchSupervisedProcess(forPID: pid, in: supervisorProcs) ?? matchedSupervised
         }
 
-        if let proc = matchedSupervised {
+        if let proc = matchedSupervised, trackedSupervisedByTargetID[descriptor.targetID] == nil {
             trackedSupervisedByTargetID[descriptor.targetID] = (
                 supervisedID: proc.id,
                 totalAppended: proc.logBuffer.totalAppendedCount
@@ -366,7 +389,7 @@ public actor ProcessLogService {
             if !seeded.isEmpty {
                 enqueueEntries(seeded, flushImmediately: true)
             }
-        } else if isSingleTarget {
+        } else if isSingleTarget && trackedSupervisedByTargetID[descriptor.targetID] == nil {
             attachedTTYPath = inspection.attachedTTYPath
         }
 

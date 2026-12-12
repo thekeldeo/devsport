@@ -7,10 +7,28 @@ private final class SpyConsolePortProbe: PortProbing, @unchecked Sendable {
     var listenerSamples: [RawPortSample] = []
     var allProcessSamples: [RawProcessSample] = []
     var openFilesByPID: [Int32: [ProcessOpenFile]] = [:]
-    var scanAllProcessesCallCount = 0
+    private var scans = 0
+    private var listenerScans = 0
+    private var gate: DispatchSemaphore?
+    var scanAllProcessesCallCount: Int { lock.withLock { scans } }
+    var scanListenersCallCount: Int { lock.withLock { listenerScans } }
+
+    func delayNextInventory() -> DispatchSemaphore {
+        let signal = DispatchSemaphore(value: 0)
+        lock.withLock { gate = signal }
+        return signal
+    }
+
+    @MainActor func waitForScan(_ number: Int) async throws {
+        for _ in 0..<200 {
+            if scanAllProcessesCallCount >= number { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        Issue.record("Inventory did not start")
+    }
 
     func scanListeners() -> [RawPortSample] {
-        lock.withLock { listenerSamples }
+        lock.withLock { listenerScans += 1; return listenerSamples }
     }
 
     func inspectProcess(pid: Int32) -> RawProcessInfo? {
@@ -21,10 +39,13 @@ private final class SpyConsolePortProbe: PortProbing, @unchecked Sendable {
     }
 
     func scanAllProcesses() -> [RawProcessSample] {
-        lock.withLock {
-            scanAllProcessesCallCount += 1
-            return allProcessSamples
+        let (samples, signal) = lock.withLock {
+            scans += 1
+            defer { gate = nil }
+            return (allProcessSamples, gate)
         }
+        if signal?.wait(timeout: .now() + 5) == .timedOut { Issue.record("Inventory gate timed out") }
+        return samples
     }
 
     func inspectOpenFiles(pid: Int32) -> [ProcessOpenFile] {
@@ -1156,4 +1177,104 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     let filteredDirect = store.filteredConsoleLogEntries
     #expect(filteredDirect.contains(where: { $0.message == "direct-file-log" }))
     #expect(!filteredDirect.contains(where: { $0.source == .unifiedLog }))
+}
+
+@MainActor
+@Test func overlappingConsoleRefreshesUseLatestScopeAndAwaitPublication() async throws {
+    let probe = SpyConsolePortProbe()
+    let store = RuntimeStore(preferencesStore: InMemoryConsolePrefsStore(), portProbe: probe)
+    store.setConsoleWindowOpen(true)
+    let gate = probe.delayNextInventory()
+    let first = Task { await store.refreshNow() }
+    try await probe.waitForScan(1)
+    var completed = 0
+    let requests = (0..<8).map { _ in
+        Task { @MainActor in
+            await store.refreshNow()
+            #expect(store.refreshCount == 2)
+            completed += 1
+        }
+    }
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(probe.scanListenersCallCount == 1)
+    #expect(completed == 0)
+    store.setConsoleWindowOpen(false)
+    gate.signal()
+    await first.value
+    for request in requests { await request.value }
+    #expect(completed == 8)
+    #expect(probe.scanListenersCallCount == 2)
+    #expect(probe.scanAllProcessesCallCount == 1)
+    #expect(store.currentPollInterval == store.closedPollInterval)
+}
+
+@MainActor
+@Test func pendingInventoryPreservesCurrentSidebarIntent() async throws {
+    let probe = SpyConsolePortProbe()
+    let node = RawProcessInfo(pid: 100, ppid: 1, pgid: 100, uid: 501, name: "node")
+    let other = RawProcessInfo(pid: 101, ppid: 1, pgid: 101, uid: 501, name: "Figma",
+                               executablePath: "/Applications/Figma.app/Contents/MacOS/Figma")
+    probe.listenerSamples = [RawPortSample(port: 3000, process: node), RawPortSample(port: 44950, process: other)]
+    probe.allProcessSamples = [RawProcessSample(process: node), RawProcessSample(process: other)]
+    let logs = ProcessLogService(portProbe: probe, unifiedLogStreamer: MockConsoleUnifiedLogStreamer())
+    let store = RuntimeStore(preferencesStore: InMemoryConsolePrefsStore(), portProbe: probe, processLogService: logs)
+    store.setConsoleWindowOpen(true)
+    let first = probe.delayNextInventory()
+    let opening = Task { await store.refreshNow() }
+    try await probe.waitForScan(1)
+    store.consoleSearchQuery = "node"
+    #expect(store.selectedConsoleItems.isEmpty)
+    first.signal()
+    await opening.value
+    #expect(store.filteredConsoleProcesses.map(\.pid) == [100])
+    let next = probe.delayNextInventory()
+    let refreshing = Task { await store.refreshNow() }
+    try await probe.waitForScan(2)
+    store.consoleSearchQuery = "figma"
+    store.consoleTab = .other
+    #expect(store.filteredConsoleProcesses.map(\.pid) == [101])
+    store.selectConsoleTarget(.hostProcess(pid: 101))
+    next.signal()
+    await refreshing.value
+    #expect(store.consoleSearchQuery == "figma")
+    #expect(store.consoleTab == .other)
+    #expect(store.selectedConsoleTarget == .hostProcess(pid: 101))
+    store.setConsoleWindowOpen(false)
+}
+
+@MainActor
+@Test func rapidReopenIgnoresOldInventoryAndLateHostOutput() async throws {
+    let probe = SpyConsolePortProbe()
+    let unified = MockConsoleUnifiedLogStreamer()
+    let logs = ProcessLogService(portProbe: probe, unifiedLogStreamer: unified, dockerRunner: StubOfflineDockerRunner())
+    let store = RuntimeStore(preferencesStore: InMemoryConsolePrefsStore(), portProbe: probe, processLogService: logs)
+    let node = RawProcessInfo(pid: 1234, ppid: 1, pgid: 1234, uid: 501, name: "node")
+    await store.applyComposeSnapshot(stacks: [
+        ComposeStack(projectName: "demo", workingDirectory: "/tmp", status: .running,
+                     services: [ComposeServiceInstance(containerID: "db", serviceName: "db", state: "running", publishedPorts: [])])
+    ], ports: [], daemonOnline: true)
+    probe.listenerSamples = [RawPortSample(port: 3000, process: node)]
+    probe.allProcessSamples = [RawProcessSample(process: node)]
+    store.setConsoleWindowOpen(true)
+    store.selectConsoleTarget(.hostProcess(pid: 1234))
+    let gate = probe.delayNextInventory()
+    let opening = Task { await store.refreshNow() }
+    try await probe.waitForScan(1)
+    for _ in 0..<100 where !unified.hasContinuation(forPID: 1234) { try await Task.sleep(for: .milliseconds(5)) }
+    #expect(unified.hasContinuation(forPID: 1234))
+    store.setConsoleWindowOpen(false)
+    let docker = ConsoleTarget.container(containerID: "db", projectName: "demo", serviceName: "db")
+    store.openConsole(for: docker)
+    store.setConsoleWindowOpen(true)
+    unified.emit(.entry(UnifiedLogEntryPayload(timestamp: Date(), severity: .info, message: "late host")), forPID: 1234)
+    gate.signal()
+    await opening.value
+    for _ in 0..<100 where store.logSession.target != docker { try await Task.sleep(for: .milliseconds(5)) }
+    #expect(store.consoleTab == .docker)
+    #expect(store.selectedConsoleTarget == docker)
+    #expect(store.logSession.target == docker)
+    #expect(store.logSession.entries.isEmpty)
+    #expect(store.allProcesses.isEmpty)
+    #expect(store.hostPorts.map(\.port) == [3000])
+    store.setConsoleWindowOpen(false)
 }

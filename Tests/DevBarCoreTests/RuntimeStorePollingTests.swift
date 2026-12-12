@@ -19,7 +19,7 @@ private struct InMemoryPreferencesStore: PreferencesPersisting {
     func save(_ preferences: AppPreferences) throws {}
 }
 
-private struct StubOfflineDockerRunner: DockerCLIRunning {
+struct StubOfflineDockerRunner: DockerCLIRunning {
     func resolveDockerExecutable() -> String? { nil }
 
     func runCommand(

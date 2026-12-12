@@ -38,6 +38,8 @@ public actor ProcessSupervisor {
     private var processesByID: [String: SupervisedProcess] = [:]
     private var partialLinesByID: [String: String] = [:]
     private var readPipesByID: [String: (pid: Int32, pipe: Pipe)] = [:]
+    private var outputHandler: (@Sendable (String, [String], UInt64) async -> Void)?
+    private var outputPublication: Task<Void, Never>?
     private var onChangeHandler: (@Sendable ([SupervisedProcess]) -> Void)?
 
     public init(
@@ -48,6 +50,20 @@ public actor ProcessSupervisor {
         self.portProbe = portProbe
         self.shellPathOverride = shellPathOverride
         self.shellFlag = shellFlag
+    }
+
+    #if CONSOLE_BENCHMARK
+    public func benchmarkChunk(_ chunk: String) async {
+        if processesByID["fixture"] == nil {
+            processesByID["fixture"] = SupervisedProcess(id: "fixture", port: 3000, workspacePath: "/tmp",
+                command: "node", pid: 100000, pgid: 100000, state: .running)
+        }
+        await appendStreamChunk(entryID: "fixture", childPID: 100000, chunk: chunk)
+    }
+    #endif
+
+    func setOutputHandler(_ handler: @escaping @Sendable (String, [String], UInt64) async -> Void) {
+        outputHandler = handler
     }
 
     public func setOnChange(_ handler: (@Sendable ([SupervisedProcess]) -> Void)?) {
@@ -417,7 +433,7 @@ public actor ProcessSupervisor {
         }
     }
 
-    private func appendStreamChunk(entryID: String, childPID: Int32, chunk: String) {
+    private func appendStreamChunk(entryID: String, childPID: Int32, chunk: String) async {
         guard var proc = processesByID[entryID], proc.pid == childPID else { return }
         let combined = (partialLinesByID[entryID] ?? "") + chunk
         let normalized = combined.replacingOccurrences(of: "\r\n", with: "\n")
@@ -428,7 +444,16 @@ public actor ProcessSupervisor {
         if !segments.isEmpty {
             proc.logBuffer.appendContents(of: segments)
             processesByID[entryID] = proc
-            notifyChange()
+            guard let outputHandler else { notifyChange(); return }
+            // Keep live output independent of the sidebar and drawer snapshot cadence.
+            if outputPublication == nil {
+                outputPublication = Task {
+                    do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    self.notifyChange()
+                }
+            }
+            await outputHandler(entryID, segments, proc.logBuffer.totalAppendedCount)
         }
     }
 
@@ -529,6 +554,8 @@ public actor ProcessSupervisor {
     }
 
     private func notifyChange() {
+        outputPublication?.cancel()
+        outputPublication = nil
         guard let onChangeHandler else { return }
         onChangeHandler(allSupervisedProcesses())
     }
