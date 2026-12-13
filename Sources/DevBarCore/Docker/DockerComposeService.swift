@@ -237,11 +237,18 @@ public enum DockerComposeError: Error, LocalizedError, Equatable, Sendable {
 public struct ComposeRuntimeUpdate: Equatable, Sendable {
     public var stacks: [ComposeStack]
     public var ports: [ListeningPort]
+    public var standaloneContainers: [ConsoleSidebarContainerItem]
     public var isDaemonOnline: Bool
 
-    public init(stacks: [ComposeStack], ports: [ListeningPort], isDaemonOnline: Bool) {
+    public init(
+        stacks: [ComposeStack],
+        ports: [ListeningPort],
+        standaloneContainers: [ConsoleSidebarContainerItem] = [],
+        isDaemonOnline: Bool
+    ) {
         self.stacks = stacks
         self.ports = ports
+        self.standaloneContainers = standaloneContainers
         self.isDaemonOnline = isDaemonOnline
     }
 }
@@ -332,6 +339,7 @@ public actor DockerComposeService {
             let online = ComposeRuntimeUpdate(
                 stacks: parsed.stacks,
                 ports: parsed.ports,
+                standaloneContainers: parsed.standaloneContainers,
                 isDaemonOnline: true
             )
             publish(online)

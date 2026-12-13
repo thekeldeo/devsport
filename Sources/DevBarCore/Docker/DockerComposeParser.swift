@@ -81,10 +81,16 @@ public struct DockerCLIResolver: Sendable {
 public struct ParsedComposeSnapshot: Equatable, Sendable {
     public var stacks: [ComposeStack]
     public var ports: [ListeningPort]
+    public var standaloneContainers: [ConsoleSidebarContainerItem]
 
-    public init(stacks: [ComposeStack], ports: [ListeningPort]) {
+    public init(
+        stacks: [ComposeStack],
+        ports: [ListeningPort],
+        standaloneContainers: [ConsoleSidebarContainerItem] = []
+    ) {
         self.stacks = stacks
         self.ports = ports
+        self.standaloneContainers = standaloneContainers
     }
 }
 
@@ -119,6 +125,7 @@ public enum DockerComposeParser {
 
         var groupsByKey: [GroupKey: MutableStackGroup] = [:]
         var standalonePorts: [ListeningPort] = []
+        var standaloneContainers: [ConsoleSidebarContainerItem] = []
 
         for rawLine in output.components(separatedBy: .newlines) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -133,6 +140,8 @@ public enum DockerComposeParser {
             let state = (row.State ?? (row.Status?.lowercased().hasPrefix("up") == true ? "running" : "stopped")).lowercased()
             let isRunning = (state == "running")
             let publishedPorts = isRunning ? parsePublishedTCPPorts(row.Ports ?? "") : []
+            let rawImage = row.Image?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let imageName = (rawImage?.isEmpty == false) ? rawImage : nil
 
             if let project = labels["com.docker.compose.project"],
                let rawWorkingDir = labels["com.docker.compose.project.working_dir"],
@@ -157,26 +166,42 @@ public enum DockerComposeParser {
                     ComposeServiceInstance(
                         containerID: row.ID,
                         serviceName: serviceName,
+                        imageName: imageName,
                         state: state,
                         publishedPorts: publishedPorts
                     )
                 )
                 groupsByKey[key] = group
-            } else if isRunning, !publishedPorts.isEmpty {
-                let containerLabel = row.Names ?? row.Image ?? row.ID
-                for hostPort in publishedPorts {
-                    standalonePorts.append(
-                        ListeningPort(
-                            id: "compose:\(hostPort):\(row.ID)",
-                            port: hostPort,
-                            pid: 0,
-                            processName: "\(containerLabel) (container)",
-                            tier: .unattachedDev,
-                            source: .composeService,
-                            composeServiceName: containerLabel,
-                            isRestartable: false
-                        )
+            } else {
+                let trimmedName = row.Names?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let containerLabel = (trimmedName?.isEmpty == false ? trimmedName : nil) ?? imageName ?? row.ID
+                standaloneContainers.append(
+                    ConsoleSidebarContainerItem(
+                        containerID: row.ID,
+                        projectName: "Standalone",
+                        serviceName: containerLabel,
+                        imageName: imageName,
+                        state: state,
+                        publishedPorts: publishedPorts,
+                        workingDirectory: ""
                     )
+                )
+                if isRunning, !publishedPorts.isEmpty {
+                    for hostPort in publishedPorts {
+                        standalonePorts.append(
+                            ListeningPort(
+                                id: "compose:\(hostPort):\(row.ID)",
+                                port: hostPort,
+                                pid: 0,
+                                processName: "\(containerLabel) (container)",
+                                tier: .unattachedDev,
+                                source: .composeService,
+                                composeServiceName: containerLabel,
+                                containerImageName: imageName,
+                                isRestartable: false
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -224,6 +249,7 @@ public enum DockerComposeParser {
                             repoID: match?.repo.id,
                             composeProjectName: group.projectName,
                             composeServiceName: service.serviceName,
+                            containerImageName: service.imageName,
                             isRestartable: false
                         )
                     )
@@ -233,7 +259,12 @@ public enum DockerComposeParser {
 
         stacks.sort { $0.projectName.localizedCaseInsensitiveCompare($1.projectName) == .orderedAscending }
         attributedPorts.sort { $0.port < $1.port }
-        return ParsedComposeSnapshot(stacks: stacks, ports: attributedPorts)
+        standaloneContainers.sort { $0.serviceName.localizedCaseInsensitiveCompare($1.serviceName) == .orderedAscending }
+        return ParsedComposeSnapshot(
+            stacks: stacks,
+            ports: attributedPorts,
+            standaloneContainers: standaloneContainers
+        )
     }
 
     public static func parseLabels(_ rawLabels: String) -> [String: String] {

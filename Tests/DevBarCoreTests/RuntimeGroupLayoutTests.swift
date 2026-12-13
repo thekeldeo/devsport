@@ -369,12 +369,17 @@ private final class InMemoryLayoutPrefsStore: PreferencesPersisting, @unchecked 
     store.searchQuery = ""
     #expect(store.effectiveExpansion(for: redisMenuGroup.id, kind: redisMenuGroup.kind, hasMatches: true, queryActive: false) == false)
 
-    // 2. Desktop console layout: Dev tab shows my-saas + redis-server; Other tab shows listening Google Chrome (pid 201) and excludes non-listening Chrome Helper (pid 202)
+    // 2. Desktop console layout: Dev tab shows my-saas; DB tab shows redis-server; Other tab shows listening Google Chrome (pid 201) and excludes non-listening Chrome Helper (pid 202)
     store.consoleTab = .dev
     store.consoleSortOrder = .cpu
     let devConsole = store.consoleRuntimeLayout
     #expect(devConsole.projects.map(\.title) == ["my-saas"])
-    #expect(devConsole.other.map(\.title) == ["redis-server"])
+    #expect(devConsole.other.isEmpty)
+
+    store.consoleTab = .databases
+    let dbConsole = store.consoleRuntimeLayout
+    #expect(dbConsole.projects.isEmpty)
+    #expect(dbConsole.other.map(\.title) == ["redis-server"])
 
     store.consoleTab = .other
     let otherConsole = store.consoleRuntimeLayout

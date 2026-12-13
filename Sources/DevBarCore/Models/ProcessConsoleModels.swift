@@ -459,3 +459,145 @@ public enum IgnoredProcessRule: Codable, Equatable, Hashable, Identifiable, Send
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
+
+public enum ConsoleDetailTab: String, CaseIterable, Equatable, Hashable, Sendable {
+    case logs
+    case notes
+
+    public var displayName: String {
+        switch self {
+        case .logs: return "Logs"
+        case .notes: return "Notes"
+        }
+    }
+}
+
+public struct FormattedStructuredPayload: Equatable, Hashable, Sendable {
+    public var formatted: String
+    public var tokens: [StructuredToken]
+
+    public init(formatted: String, tokens: [StructuredToken]) {
+        self.formatted = formatted
+        self.tokens = tokens
+    }
+}
+
+public struct LogNoteStructuredContent: Equatable, Hashable, Sendable {
+    public var parsed: ParsedStructuredLogContent
+    public var nestedJSON: FormattedStructuredPayload?
+
+    public init(
+        parsed: ParsedStructuredLogContent,
+        nestedJSON: FormattedStructuredPayload? = nil
+    ) {
+        self.parsed = parsed
+        self.nestedJSON = nestedJSON
+    }
+
+    public static func parse(_ message: String) -> LogNoteStructuredContent? {
+        guard let parsed = LogStructuredContentParser.parse(message) else {
+            return nil
+        }
+        let nestedJSON: FormattedStructuredPayload?
+        if parsed.kind == .json && parsed.hasEmbeddedJSON,
+           let expanded = LogStructuredContentParser.formatJSONWithExpandedNestedStrings(parsed.rawPayload) {
+            nestedJSON = FormattedStructuredPayload(
+                formatted: expanded.formatted,
+                tokens: expanded.tokens
+            )
+        } else {
+            nestedJSON = nil
+        }
+        return LogNoteStructuredContent(parsed: parsed, nestedJSON: nestedJSON)
+    }
+}
+
+public struct LogNoteEntry: Identifiable, Equatable, Hashable, Sendable {
+    public let id: UUID
+    public let capturedAt: Date
+    public let entryTimestamp: Date
+    public let formattedTimestamp: String
+    public let source: LogSourceKind
+    public let severity: LogSeverity
+    public let subsystem: String?
+    public let category: String?
+    public let message: String
+    public let targetID: String?
+    public let serviceLabel: String?
+    public let serviceColorIndex: Int?
+    public var annotation: String
+    public var expandNestedJSON: Bool
+    public let sourceSessionID: UUID?
+    public let sourceClearEpoch: UInt64
+    public let sourceSequence: UInt64?
+
+    public init(
+        id: UUID = UUID(),
+        capturedAt: Date = Date(),
+        entryTimestamp: Date,
+        formattedTimestamp: String? = nil,
+        source: LogSourceKind,
+        severity: LogSeverity = .default,
+        subsystem: String? = nil,
+        category: String? = nil,
+        message: String,
+        targetID: String? = nil,
+        serviceLabel: String? = nil,
+        serviceColorIndex: Int? = nil,
+        annotation: String = "",
+        expandNestedJSON: Bool = true,
+        sourceSessionID: UUID? = nil,
+        sourceClearEpoch: UInt64 = 0,
+        sourceSequence: UInt64? = nil
+    ) {
+        self.id = id
+        self.capturedAt = capturedAt
+        self.entryTimestamp = entryTimestamp
+        self.formattedTimestamp = formattedTimestamp ?? LogTimestampFormatter.format(entryTimestamp)
+        self.source = source
+        self.severity = severity
+        self.subsystem = subsystem
+        self.category = category
+        self.message = message
+        self.targetID = targetID
+        self.serviceLabel = serviceLabel
+        self.serviceColorIndex = serviceColorIndex
+        self.annotation = annotation
+        self.expandNestedJSON = expandNestedJSON
+        self.sourceSessionID = sourceSessionID
+        self.sourceClearEpoch = sourceClearEpoch
+        self.sourceSequence = sourceSequence
+    }
+
+    public init(
+        id: UUID = UUID(),
+        entry: LogEntry,
+        capturedAt: Date = Date(),
+        serviceLabel: String? = nil,
+        serviceColorIndex: Int? = nil,
+        annotation: String = "",
+        expandNestedJSON: Bool = true,
+        sourceSessionID: UUID? = nil,
+        sourceClearEpoch: UInt64 = 0
+    ) {
+        self.init(
+            id: id,
+            capturedAt: capturedAt,
+            entryTimestamp: entry.timestamp,
+            formattedTimestamp: entry.formattedTimestamp,
+            source: entry.source,
+            severity: entry.severity,
+            subsystem: entry.subsystem,
+            category: entry.category,
+            message: entry.message,
+            targetID: entry.targetID,
+            serviceLabel: serviceLabel ?? entry.serviceLabel,
+            serviceColorIndex: serviceColorIndex ?? entry.serviceColorIndex,
+            annotation: annotation,
+            expandNestedJSON: expandNestedJSON,
+            sourceSessionID: sourceSessionID,
+            sourceClearEpoch: sourceClearEpoch,
+            sourceSequence: entry.sequence
+        )
+    }
+}

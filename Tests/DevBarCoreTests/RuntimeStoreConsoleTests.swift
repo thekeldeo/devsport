@@ -239,29 +239,53 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
                 workingDirectory: "/Users/dev/web",
                 status: .running,
                 services: [
-                    ComposeServiceInstance(containerID: "pg-1", serviceName: "postgres", state: "running", publishedPorts: [5432])
+                    ComposeServiceInstance(
+                        containerID: "pg-1",
+                        serviceName: "postgres",
+                        imageName: "postgres:16-alpine",
+                        state: "running",
+                        publishedPorts: [5432]
+                    ),
+                    ComposeServiceInstance(
+                        containerID: "web-1",
+                        serviceName: "nginx",
+                        imageName: "nginx:alpine",
+                        state: "running",
+                        publishedPorts: [8080]
+                    )
                 ]
             )
         ],
         ports: [],
+        standaloneContainers: [
+            ConsoleSidebarContainerItem(
+                containerID: "minio-1",
+                projectName: "Standalone",
+                serviceName: "storage",
+                imageName: "minio/minio:latest",
+                state: "running",
+                publishedPorts: [9000],
+                workingDirectory: ""
+            )
+        ],
         daemonOnline: true
     )
 
-    // 0. Default tab is .dev, excludes non-listening processes (88, 900), Docker items, and Other app ports
+    // 0. Default tab is .dev, excludes non-listening processes (88, 900), DBs (redis), Docker items, and Other app ports
     #expect(store.consoleTab == .dev)
     #expect(store.consoleSavedProjects.map(\.project.name) == ["My SaaS"])
-    #expect(store.filteredConsoleProcesses.map(\.pid) == [4821, 4822])
+    #expect(store.filteredConsoleProcesses.map(\.pid) == [4821])
     #expect(store.filteredConsoleContainers.isEmpty)
 
     // 1. Sort by memory, name, pid within .dev tab
     store.consoleSortOrder = .memory
-    #expect(store.filteredConsoleProcesses.map(\.pid) == [4821, 4822])
+    #expect(store.filteredConsoleProcesses.map(\.pid) == [4821])
     store.consoleSortOrder = .name
-    #expect(store.filteredConsoleProcesses.map(\.name) == ["node", "redis-server"])
+    #expect(store.filteredConsoleProcesses.map(\.name) == ["node"])
     store.consoleSortOrder = .pid
-    #expect(store.filteredConsoleProcesses.map(\.pid) == [4821, 4822])
+    #expect(store.filteredConsoleProcesses.map(\.pid) == [4821])
 
-    // 2. Search within .dev does not leak Docker or Other items
+    // 2. Search within .dev does not leak DB, Docker, or Other items
     store.consoleSearchQuery = "postgres"
     #expect(store.filteredConsoleProcesses.isEmpty)
     #expect(store.filteredConsoleContainers.isEmpty)
@@ -275,20 +299,35 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     #expect(store.consoleRuntimeLayout.other.isEmpty)
     store.consoleSearchQuery = ""
 
-    // 3. Docker tab omits Saved Projects, shows containers + Docker proxy ports
+    // 3. DB tab omits Saved Projects, shows host DBs (redis-server) + Docker DB containers (Compose postgres + standalone minio)
+    store.consoleTab = .databases
+    #expect(store.consoleSavedProjects.isEmpty)
+    #expect(store.filteredConsoleProcesses.map(\.pid) == [4822])
+    #expect(Set(store.filteredConsoleContainers.map(\.containerID)) == ["pg-1", "minio-1"])
+    let dbLayout = store.consoleRuntimeLayout
+    #expect(dbLayout.projects.first { $0.title == "web" }?.containers.map(\.containerID) == ["pg-1"])
+    #expect(dbLayout.other.contains { $0.containers.map(\.containerID) == ["minio-1"] })
+    #expect((dbLayout.projects + dbLayout.other).flatMap(\.processes).map(\.pid) == [4822])
+
+    store.consoleSearchQuery = "minio"
+    #expect(store.filteredConsoleProcesses.isEmpty)
+    #expect(store.filteredConsoleContainers.map(\.containerID) == ["minio-1"])
+    store.consoleSearchQuery = ""
+
+    // 4. Docker tab omits Saved Projects and DB containers, shows non-DB containers + Docker proxy ports
     store.consoleTab = .docker
     #expect(store.consoleSavedProjects.isEmpty)
     #expect(store.filteredConsoleProcesses.map(\.pid) == [4900])
-    #expect(store.filteredConsoleContainers.map(\.serviceName) == ["postgres"])
+    #expect(store.filteredConsoleContainers.map(\.serviceName) == ["nginx"])
 
-    store.consoleSearchQuery = "postgres"
+    store.consoleSearchQuery = "nginx"
     #expect(store.filteredConsoleProcesses.isEmpty)
-    #expect(store.filteredConsoleContainers.map(\.containerID) == ["pg-1"])
+    #expect(store.filteredConsoleContainers.map(\.containerID) == ["web-1"])
     #expect(store.consoleRuntimeLayout.projects.map(\.title) == ["web"])
-    #expect(store.consoleRuntimeLayout.projects.first?.containers.map(\.containerID) == ["pg-1"])
+    #expect(store.consoleRuntimeLayout.projects.first?.containers.map(\.containerID) == ["web-1"])
     store.consoleSearchQuery = ""
 
-    // 4. Other tab omits Saved Projects and containers, shows Other app listening ports (Figma)
+    // 5. Other tab omits Saved Projects and containers, shows Other app listening ports (Figma)
     store.consoleTab = .other
     #expect(store.consoleSavedProjects.isEmpty)
     #expect(store.filteredConsoleContainers.isEmpty)
@@ -368,7 +407,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     store.clearConsoleLogs()
     #expect(store.logSession.entries.isEmpty)
 
-    // Deep-link to Compose service port routes to .container target
+    // Deep-link to Compose DB service port routes to .databases and .container target
     let composePort = ListeningPort(
         id: "compose:5432:c-db-1:postgres",
         port: 5432,
@@ -378,12 +417,62 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
         source: .composeService,
         composeProjectName: "my-saas",
         composeServiceName: "postgres",
+        containerImageName: "postgres:16-alpine",
         isRestartable: false
     )
     store.openConsole(for: composePort)
     #expect(openCallbackInvokedCount == 2)
-    #expect(store.consoleTab == .docker)
+    #expect(store.consoleTab == .databases)
     #expect(store.selectedConsoleTarget == .container(containerID: "c-db-1", projectName: "my-saas", serviceName: "postgres"))
+
+    // Deep-link to standalone 3-part DB container port resolves target and routes to .databases
+    let standaloneMinioPort = ListeningPort(
+        id: "compose:9000:c-minio-1",
+        port: 9000,
+        pid: 0,
+        processName: "storage (container)",
+        tier: .unattachedDev,
+        source: .composeService,
+        composeServiceName: "storage",
+        containerImageName: "minio/minio:latest",
+        isRestartable: false
+    )
+    await store.applyComposeSnapshot(
+        stacks: [],
+        ports: [standaloneMinioPort],
+        standaloneContainers: [
+            ConsoleSidebarContainerItem(
+                containerID: "c-minio-1",
+                projectName: "Standalone",
+                serviceName: "storage",
+                imageName: "minio/minio:latest",
+                state: "running",
+                publishedPorts: [9000],
+                workingDirectory: ""
+            )
+        ],
+        daemonOnline: true
+    )
+    store.openConsole(for: standaloneMinioPort)
+    #expect(store.consoleTab == .databases)
+    #expect(store.selectedConsoleTarget == .container(containerID: "c-minio-1", projectName: "Standalone", serviceName: "storage"))
+
+    // Deep-link to non-DB Compose service port routes to .docker
+    let nginxPort = ListeningPort(
+        id: "compose:8080:c-web-1:nginx",
+        port: 8080,
+        pid: 0,
+        processName: "nginx (compose)",
+        tier: .workspaceOwned,
+        source: .composeService,
+        composeProjectName: "my-saas",
+        composeServiceName: "nginx",
+        containerImageName: "nginx:alpine",
+        isRestartable: false
+    )
+    store.openConsole(for: nginxPort)
+    #expect(store.consoleTab == .docker)
+    #expect(store.selectedConsoleTarget == .container(containerID: "c-web-1", projectName: "my-saas", serviceName: "nginx"))
 
     // Deep-link to Other app port switches Console tab to .other
     let otherPort = ListeningPort(
@@ -394,7 +483,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
         tier: .systemNoise
     )
     store.openConsole(for: otherPort)
-    #expect(openCallbackInvokedCount == 3)
+    #expect(openCallbackInvokedCount == 5)
     #expect(store.consoleTab == .other)
     #expect(store.selectedConsoleTarget == .hostProcess(pid: 5100))
 }
@@ -653,15 +742,15 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     #expect(projectPIDsFiltered.contains(1001))
     #expect(!projectPIDsFiltered.contains(1002))
 
-    store.consoleTab = .docker
-    let dockerLayoutFiltered = store.consoleRuntimeLayout
-    let projectContainersFiltered = dockerLayoutFiltered.projects.flatMap { $0.containers.map(\.containerID) }
+    store.consoleTab = .databases
+    let dbLayoutFiltered = store.consoleRuntimeLayout
+    let projectContainersFiltered = dbLayoutFiltered.projects.flatMap { $0.containers.map(\.containerID) }
     #expect(projectContainersFiltered == ["c-pg"])
 
     // 3. showIgnoredConsoleItems = true reveals ignored items
     store.showIgnoredConsoleItems = true
-    let dockerLayoutRevealed = store.consoleRuntimeLayout
-    let projectContainersRevealed = dockerLayoutRevealed.projects.flatMap { $0.containers.map(\.containerID) }
+    let dbLayoutRevealed = store.consoleRuntimeLayout
+    let projectContainersRevealed = dbLayoutRevealed.projects.flatMap { $0.containers.map(\.containerID) }
     #expect(Set(projectContainersRevealed) == Set(["c-pg", "c-redis"]))
 
     store.consoleTab = .dev
@@ -674,7 +763,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     let containerRule = try #require(store.ignoredProcessRules.first { $0.isContainer })
     store.unignoreRule(id: containerRule.id)
     #expect(store.ignoredProcessRules.count == 1)
-    store.consoleTab = .docker
+    store.consoleTab = .databases
     #expect(Set(store.consoleRuntimeLayout.projects.flatMap { $0.containers.map(\.containerID) }) == Set(["c-pg", "c-redis"]))
 
     store.clearAllIgnoredRules()
@@ -1290,7 +1379,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     gate.signal()
     await opening.value
     for _ in 0..<100 where store.logSession.target != docker { try await Task.sleep(for: .milliseconds(5)) }
-    #expect(store.consoleTab == .docker)
+    #expect(store.consoleTab == .databases)
     #expect(store.selectedConsoleTarget == docker)
     #expect(store.logSession.target == docker)
     #expect(store.logSession.entries.isEmpty)

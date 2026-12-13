@@ -47,6 +47,36 @@ public struct SavedProject: Codable, Equatable, Hashable, Identifiable, Sendable
     }
 }
 
+/// Persisted PID/PGID attachment hint allowing a ``SavedProjectProcess`` to re-attach across app restarts.
+public struct SavedProcessAttachmentHint: Codable, Equatable, Hashable, Sendable {
+    public var pid: Int32
+    public var rootPID: Int32?
+    public var pgid: Int32
+    public var processStartTimeMicros: UInt64?
+    public var workingDirectory: String
+    public var command: String
+    public var updatedAt: Date
+
+    public init(
+        pid: Int32,
+        rootPID: Int32? = nil,
+        pgid: Int32,
+        processStartTimeMicros: UInt64? = nil,
+        workingDirectory: String,
+        command: String,
+        updatedAt: Date = Date()
+    ) {
+        self.pid = pid
+        self.rootPID = rootPID
+        self.pgid = pgid
+        self.processStartTimeMicros = processStartTimeMicros
+        let trimmedDir = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.workingDirectory = trimmedDir.isEmpty ? "" : CanonicalPath.resolve(trimmedDir)
+        self.command = PortHistoryItem.normalizeCommand(command) ?? command.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.updatedAt = updatedAt
+    }
+}
+
 /// Persistent record of a previously discovered non-`systemNoise` listening port.
 public struct PortHistoryItem: Codable, Equatable, Hashable, Identifiable, Sendable {
     public static let maxEntries = 200
@@ -322,17 +352,99 @@ public struct SavedProjectProcessDraft: Equatable, Identifiable, Sendable {
     }
 }
 
-/// Editable draft for creating or updating a ``SavedProject`` in the popover sheet.
+/// Explicit transitional lifecycle phase shown across Popover and Console rows.
+public enum RuntimeTransitionPhase: String, Equatable, Hashable, Sendable {
+    case starting
+    case stopping
+    case updating
+
+    public var label: String {
+        switch self {
+        case .starting: return "Starting..."
+        case .stopping: return "Stopping..."
+        case .updating: return "Updating..."
+        }
+    }
+}
+
+/// Effective display state for a process, saved project, or compose stack row.
+public enum RuntimeDisplayState: Equatable, Hashable, Sendable {
+    case running
+    case stopped
+    case starting
+    case stopping
+    case updating
+
+    public var isTransitioning: Bool {
+        switch self {
+        case .starting, .stopping, .updating:
+            return true
+        case .running, .stopped:
+            return false
+        }
+    }
+
+    public var accessibilityLabel: String {
+        switch self {
+        case .running: return "Running"
+        case .stopped: return "Stopped"
+        case .starting: return "Starting"
+        case .stopping: return "Stopping"
+        case .updating: return "Updating"
+        }
+    }
+
+    public var compactTransitionLabel: String? {
+        switch self {
+        case .starting: return "Starting..."
+        case .stopping: return "Stopping..."
+        case .updating: return "Updating..."
+        case .running, .stopped: return nil
+        }
+    }
+
+    public static func resolve(
+        transition: RuntimeTransitionPhase? = nil,
+        supervisedState: SupervisedProcess.State? = nil,
+        isRunning: Bool
+    ) -> RuntimeDisplayState {
+        if let transition {
+            switch transition {
+            case .starting: return .starting
+            case .stopping: return .stopping
+            case .updating: return .updating
+            }
+        }
+        if let supervisedState {
+            switch supervisedState {
+            case .starting: return .starting
+            case .stopping: return .stopping
+            case .running, .exited, .failed: break
+            }
+        }
+        return isRunning ? .running : .stopped
+    }
+}
+
+/// Editable draft for creating or updating a ``SavedProject`` in the editor sheet.
 public struct SavedProjectEditorDraft: Equatable, Identifiable, Sendable {
     public let id: UUID
     public let existingProjectID: UUID?
+    public var editingProcessID: UUID?
+    public var isSingleProcessMode: Bool
     public var name: String
     public var processes: [SavedProjectProcessDraft]
     public var validationError: String?
 
-    public init(existingProject: SavedProject? = nil) {
+    public init(
+        existingProject: SavedProject? = nil,
+        editingProcessID: UUID? = nil,
+        isSingleProcessMode: Bool = false
+    ) {
         self.id = existingProject?.id ?? UUID()
         self.existingProjectID = existingProject?.id
+        self.editingProcessID = editingProcessID
+        self.isSingleProcessMode = isSingleProcessMode && editingProcessID != nil
         self.name = existingProject?.name ?? ""
         let mapped = existingProject?.processes.map(SavedProjectProcessDraft.init(from:)) ?? []
         self.processes = mapped.isEmpty ? [SavedProjectProcessDraft(name: "web")] : mapped

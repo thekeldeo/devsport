@@ -47,6 +47,7 @@ public struct ProcessLogSessionSnapshot: Equatable, Sendable {
     public var streamInspection: ProcessLogDescriptorInspection?
     public var attachedTTYPath: String?
     public var isStreaming: Bool
+    public var isAttaching: Bool
 
     public init(
         target: ConsoleTarget? = nil,
@@ -56,7 +57,8 @@ public struct ProcessLogSessionSnapshot: Equatable, Sendable {
         statusMessages: [String] = [],
         streamInspection: ProcessLogDescriptorInspection? = nil,
         attachedTTYPath: String? = nil,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        isAttaching: Bool = false
     ) {
         self.target = target
         self.targets = targets
@@ -65,6 +67,7 @@ public struct ProcessLogSessionSnapshot: Equatable, Sendable {
         self.streamInspection = streamInspection
         self.attachedTTYPath = attachedTTYPath
         self.isStreaming = isStreaming
+        self.isAttaching = isAttaching
         if !entries.isEmpty { self.entries = entries }
     }
 }
@@ -81,6 +84,7 @@ public actor ProcessLogService {
     private let supervisor: ProcessSupervisor?
     public let maxEntries: Int
     public let flushInterval: TimeInterval
+    public let attachTimeout: TimeInterval
 
     private var onUpdateHandler: (@Sendable (ProcessLogSessionSnapshot) -> Void)?
 
@@ -114,6 +118,8 @@ public actor ProcessLogService {
     private var streamInspection: ProcessLogDescriptorInspection?
     private var attachedTTYPath: String?
     private var isStreaming: Bool = false
+    private var isAttaching: Bool = false
+    private var pendingAttachTargetIDs: Set<String> = []
 
     private var trackedSupervisedByTargetID: [String: (supervisedID: String, startedAt: Date, totalAppended: UInt64)] = [:]
     private var activeDockerTargetIDs: Set<String> = []
@@ -137,7 +143,8 @@ public actor ProcessLogService {
         dockerRunner: any DockerCLIRunning = SystemDockerCLIRunner(),
         supervisor: ProcessSupervisor? = nil,
         maxEntries: Int = ProcessLogService.defaultMaxEntries,
-        flushInterval: TimeInterval = ProcessLogService.defaultFlushInterval
+        flushInterval: TimeInterval = ProcessLogService.defaultFlushInterval,
+        attachTimeout: TimeInterval = 0.5
     ) {
         self.portProbe = portProbe
         self.unifiedLogStreamer = unifiedLogStreamer
@@ -146,6 +153,7 @@ public actor ProcessLogService {
         self.supervisor = supervisor
         self.maxEntries = max(1, maxEntries)
         self.flushInterval = max(0.005, flushInterval)
+        self.attachTimeout = max(0.01, attachTimeout)
     }
 
     /// When false, the noisy macOS unified-log (os_log) stream is not started; only process output is tailed.
@@ -165,7 +173,8 @@ public actor ProcessLogService {
             statusMessages: statusMessages,
             streamInspection: streamInspection,
             attachedTTYPath: attachedTTYPath,
-            isStreaming: isStreaming
+            isStreaming: isStreaming,
+            isAttaching: isAttaching
         )
         snapshot.pages = entries
         snapshot.revision = revision
@@ -229,10 +238,13 @@ public actor ProcessLogService {
         trackedSupervisedByTargetID.removeAll(keepingCapacity: false)
         activeDockerTargetIDs.removeAll(keepingCapacity: false)
         hasHostStreamTargets = false
+        pendingAttachTargetIDs.removeAll(keepingCapacity: false)
+        isAttaching = false
 
         let hasLiveTargets = targets.contains { $0.target != nil }
         guard !targets.isEmpty || !retainedEntries.isEmpty else {
             isStreaming = false
+            isAttaching = false
             publishSnapshot()
             return
         }
@@ -259,8 +271,21 @@ public actor ProcessLogService {
                     serviceColorIndex: entry.serviceColorIndex
                 )
             }
-            enqueueEntries(mappedRetained, flushImmediately: true)
+            if !mappedRetained.isEmpty {
+                isAttaching = false
+                enqueueEntries(mappedRetained, flushImmediately: true)
+            } else {
+                isAttaching = hasLiveTargets
+                if isAttaching {
+                    pendingAttachTargetIDs = Set(targets.compactMap { $0.target != nil ? $0.targetID : nil })
+                }
+                publishSnapshot()
+            }
         } else {
+            isAttaching = hasLiveTargets
+            if isAttaching {
+                pendingAttachTargetIDs = Set(targets.compactMap { $0.target != nil ? $0.targetID : nil })
+            }
             publishSnapshot()
         }
 
@@ -415,6 +440,8 @@ public actor ProcessLogService {
         entries = LogPages()
         pending = []
         pendingCount = 0
+        isAttaching = false
+        pendingAttachTargetIDs.removeAll(keepingCapacity: false)
         publishSnapshot()
     }
 
@@ -435,6 +462,8 @@ public actor ProcessLogService {
         activeDockerTargetIDs.removeAll(keepingCapacity: false)
         hasHostStreamTargets = false
         isStreaming = false
+        isAttaching = false
+        pendingAttachTargetIDs.removeAll(keepingCapacity: false)
         publishSnapshot()
     }
 
@@ -536,7 +565,7 @@ public actor ProcessLogService {
 
         let hasDirectProcessSource = (matchedSupervised != nil) || !inspection.readableLogFilePaths.isEmpty
         guard !descriptor.stdoutOnly && (includeUnifiedLog || (isSingleTarget && !hasDirectProcessSource)) else {
-            publishSnapshot()
+            completeTargetAttach(descriptor.targetID, token: token, publishIfUnchanged: true)
             return
         }
         appendActiveSource(.unifiedLog)
@@ -551,6 +580,7 @@ public actor ProcessLogService {
                 isSingleTarget: isSingleTarget,
                 token: token
             )
+            await self?.completeTargetAttach(descriptor.targetID, token: token)
 
             await streamer.consumeLive(pid: pid) { [weak self] events in
                 guard !Task.isCancelled else { return }
@@ -623,6 +653,15 @@ public actor ProcessLogService {
             }
         }
         activeTasks.append(task)
+        if isAttaching {
+            let timeoutNs = UInt64(attachTimeout * 1_000_000_000)
+            let timeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                guard !Task.isCancelled else { return }
+                await self?.completeTargetAttach(descriptor.targetID, token: token)
+            }
+            activeTasks.append(timeoutTask)
+        }
         publishSnapshot()
     }
 
@@ -731,6 +770,10 @@ public actor ProcessLogService {
         }
         if finished {
             activeDockerTargetIDs.remove(descriptor.targetID)
+            pendingAttachTargetIDs.remove(descriptor.targetID)
+            if pendingAttachTargetIDs.isEmpty {
+                isAttaching = false
+            }
             flushPendingEntries(forcePublish: true)
             if activeDockerTargetIDs.isEmpty && !hasHostStreamTargets {
                 isStreaming = false
@@ -858,6 +901,8 @@ public actor ProcessLogService {
         }
         pending = []
         pendingCount = 0
+        isAttaching = false
+        pendingAttachTargetIDs.removeAll(keepingCapacity: false)
         publishSnapshot()
     }
 
@@ -873,10 +918,23 @@ public actor ProcessLogService {
     private func appendStatusMessage(_ message: String, descriptor: ProcessLogTargetDescriptor? = nil) {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        isAttaching = false
+        pendingAttachTargetIDs.removeAll(keepingCapacity: false)
         let effectiveDescriptor = currentTargets.count > 1 ? descriptor : nil
         let formatted = effectiveDescriptor.map { "[\($0.serviceLabel)] \(trimmed)" } ?? trimmed
         guard !statusMessages.contains(formatted) else { return }
         statusMessages.append(formatted)
+    }
+
+    private func completeTargetAttach(_ targetID: String, token: UUID, publishIfUnchanged: Bool = false) {
+        guard self.sessionToken == token else { return }
+        let removed = pendingAttachTargetIDs.remove(targetID) != nil
+        if pendingAttachTargetIDs.isEmpty && isAttaching {
+            isAttaching = false
+            publishSnapshot()
+        } else if (removed || publishIfUnchanged) && publishIfUnchanged {
+            publishSnapshot()
+        }
     }
 
     private func matchSupervisedProcess(forPID pid: Int32, in processes: [SupervisedProcess]) -> SupervisedProcess? {

@@ -794,23 +794,45 @@ import Testing
     #expect(PortClassifier.tab(for: workspacePort) == .dev)
 
     let unattachedDevPort = ListeningPort(
-        port: 6379,
+        port: 3001,
         pid: 1002,
-        processName: "redis-server",
+        processName: "vite",
         tier: .unattachedDev
     )
     #expect(PortClassifier.tab(for: unattachedDevPort) == .dev)
 
-    let composePort = ListeningPort(
+    let hostDBPort = ListeningPort(
+        port: 6379,
+        pid: 1012,
+        processName: "redis-server",
+        executablePath: "/opt/homebrew/opt/redis/bin/redis-server",
+        tier: .unattachedDev
+    )
+    #expect(PortClassifier.tab(for: hostDBPort) == .databases)
+
+    let composeDBPort = ListeningPort(
         port: 5432,
         pid: 0,
         processName: "postgres",
         tier: .workspaceOwned,
         source: .composeService,
         composeProjectName: "infra",
-        composeServiceName: "db"
+        composeServiceName: "db",
+        containerImageName: "postgres:16-alpine"
     )
-    #expect(PortClassifier.tab(for: composePort) == .docker)
+    #expect(PortClassifier.tab(for: composeDBPort) == .databases)
+
+    let composeWebPort = ListeningPort(
+        port: 8080,
+        pid: 0,
+        processName: "nginx (compose)",
+        tier: .workspaceOwned,
+        source: .composeService,
+        composeProjectName: "infra",
+        composeServiceName: "nginx",
+        containerImageName: "nginx:alpine"
+    )
+    #expect(PortClassifier.tab(for: composeWebPort) == .docker)
 
     let dockerProxyPort = ListeningPort(
         port: 8080,
@@ -891,6 +913,142 @@ import Testing
         listeningPorts: [57621]
     )
     #expect(PortClassifier.tab(for: spotifyProc, hostPortsByPID: [:], workspaceMatch: nil) == .other)
+}
+
+@Test func portClassifierRoutesHostDBsDockerDBsAndWorkspaceShellScriptsToExpectedTabs() {
+    // 1. Host DB binaries (including leaf executablePath under a .sh wrapper) -> .databases
+    for (name, execPath) in [
+        ("postgres", "/opt/homebrew/opt/postgresql@16/bin/postgres"),
+        ("mysqld", "/opt/homebrew/bin/mysqld"),
+        ("mariadbd", "/opt/homebrew/bin/mariadbd"),
+        ("redis-server", "/opt/homebrew/bin/redis-server"),
+        ("valkey-server", "/opt/homebrew/bin/valkey-server"),
+        ("mongod", "/opt/homebrew/bin/mongod"),
+        ("clickhouse", "/opt/homebrew/bin/clickhouse-server"),
+        ("minio", "/opt/homebrew/bin/minio")
+    ] {
+        let port = ListeningPort(
+            port: 9000,
+            pid: 5001,
+            processName: name,
+            executablePath: execPath,
+            tier: .unattachedDev
+        )
+        #expect(PortClassifier.tab(for: port) == .databases)
+    }
+
+    let scriptLeafMinio = RawProcessInfo(
+        pid: 5101,
+        ppid: 5100,
+        pgid: 5100,
+        uid: 501,
+        name: "minio",
+        executablePath: "/opt/homebrew/bin/minio",
+        workingDirectory: "/Users/dev/my-app/local-minio",
+        commandLine: "minio server ./data"
+    )
+    let scriptRoot = ResolvedRootCommand(
+        rootPID: 5100,
+        rootPGID: 5100,
+        command: "/bin/sh ./local-minio/start-minio.sh",
+        workingDirectory: "/Users/dev/my-app",
+        rootProcessName: "start-minio.sh"
+    )
+    let builtMinio = PortClassifier.buildListeningPort(
+        from: RawPortSample(port: 9000, process: scriptLeafMinio),
+        root: scriptRoot,
+        workspaceMatch: nil,
+        preferences: AppPreferences(),
+        currentUID: 501
+    )
+    #expect(PortClassifier.tab(for: builtMinio) == .databases)
+
+    // 2. Docker DB containers (by serviceName, imageName, or unambiguous DB port) -> .databases
+    let genericServiceByImage = ListeningPort(
+        id: "compose:9000:c-minio",
+        port: 9000,
+        pid: 0,
+        processName: "storage (compose)",
+        tier: .unattachedDev,
+        source: .composeService,
+        composeProjectName: "app",
+        composeServiceName: "storage",
+        containerImageName: "minio/minio:latest"
+    )
+    #expect(PortClassifier.tab(for: genericServiceByImage) == .databases)
+
+    let genericServiceByPort = ListeningPort(
+        id: "compose:5432:c-primary",
+        port: 5432,
+        pid: 0,
+        processName: "primary (container)",
+        tier: .unattachedDev,
+        source: .composeService,
+        composeServiceName: "primary",
+        containerImageName: "custom/internal-base:1.0"
+    )
+    #expect(PortClassifier.tab(for: genericServiceByPort) == .databases)
+    #expect(PortClassifier.isDatabaseContainer(serviceName: "primary", imageName: "minio/minio", publishedPorts: []))
+    #expect(PortClassifier.isDatabaseContainer(serviceName: "redis", imageName: nil, publishedPorts: []))
+    #expect(!PortClassifier.isDatabaseContainer(serviceName: "pgadmin", imageName: "dpage/pgadmin4", publishedPorts: [5050]))
+    #expect(!PortClassifier.isDatabaseContainer(serviceName: "nginx", imageName: "nginx:alpine", publishedPorts: [8080]))
+
+    // 3. Container runtime proxies stay in .docker even on DB-like ports (e.g. 6379, 9000)
+    let orbProxyOn9000 = ListeningPort(
+        port: 9000,
+        pid: 902,
+        processName: "OrbStack Helper",
+        executablePath: "/Applications/OrbStack.app/Contents/Frameworks/OrbStack Helper.app/Contents/MacOS/OrbStack Helper",
+        tier: .systemNoise
+    )
+    #expect(PortClassifier.tab(for: orbProxyOn9000) == .docker)
+
+    // 4. Non-DB custom binary launched via workspace .sh script in non-Git project folder -> .dev
+    let customLeaf = RawProcessInfo(
+        pid: 6101,
+        ppid: 6100,
+        pgid: 6100,
+        uid: 501,
+        name: "rest-api",
+        executablePath: "/Users/dev/my-app/bin/rest-api",
+        workingDirectory: "/Users/dev/my-app",
+        commandLine: "./bin/rest-api"
+    )
+    let customRoot = ResolvedRootCommand(
+        rootPID: 6100,
+        rootPGID: 6100,
+        command: "/bin/bash ./run-local.sh rest-api",
+        workingDirectory: "/Users/dev/my-app",
+        rootProcessName: "run-local.sh rest-api"
+    )
+    let builtCustomAPI = PortClassifier.buildListeningPort(
+        from: RawPortSample(port: 8080, process: customLeaf),
+        root: customRoot,
+        workspaceMatch: nil,
+        preferences: AppPreferences(),
+        currentUID: 501
+    )
+    #expect(builtCustomAPI.tier == .unattachedDev)
+    #expect(builtCustomAPI.isRestartable)
+    #expect(PortClassifier.tab(for: builtCustomAPI) == .dev)
+
+    // Same script inside excluded system folder does not promote to .dev
+    let systemRoot = ResolvedRootCommand(
+        rootPID: 6200,
+        rootPGID: 6200,
+        command: "/bin/sh ./helper.sh",
+        workingDirectory: "/Library/Application Support/Vendor",
+        rootProcessName: "helper.sh"
+    )
+    let builtSystem = PortClassifier.buildListeningPort(
+        from: RawPortSample(port: 8081, process: customLeaf),
+        root: systemRoot,
+        workspaceMatch: nil,
+        preferences: AppPreferences(),
+        currentUID: 501
+    )
+    #expect(builtSystem.tier == .systemNoise)
+    #expect(PortClassifier.tab(for: builtSystem) == .other)
 }
 
 @Test func processTreeResolverResolvesParentDisplayNameAndHandlesQuotedProctitleAndIDEHelperBoundary() {
@@ -1170,4 +1328,143 @@ import Testing
     ) { table2[$0] }
     #expect(root2.workingDirectory == "/Users/user/Work/mentor-dmg/admin")
     #expect(root2.command == "/Users/user/.nvm/versions/node/v16.20.2/bin/npm run start")
+}
+
+@Test func processTreeResolverPreservesScriptFileShellRootsDisplayNamesAndEquivalence() {
+    // 1. Interactive -zsh -> /bin/sh ./local-minio/start-minio.sh -> minio
+    let interactiveZsh = RawProcessInfo(
+        pid: 4000,
+        ppid: 3900,
+        pgid: 4000,
+        uid: 501,
+        name: "zsh",
+        executablePath: "/bin/zsh",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "-zsh"
+    )
+    let minioScriptShell = RawProcessInfo(
+        pid: 4100,
+        ppid: 4000,
+        pgid: 4100,
+        uid: 501,
+        name: "sh",
+        executablePath: "/bin/sh",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "/bin/sh ./local-minio/start-minio.sh"
+    )
+    let minioLeaf = RawProcessInfo(
+        pid: 4120,
+        ppid: 4100,
+        pgid: 4100,
+        uid: 501,
+        name: "minio",
+        executablePath: "/opt/homebrew/bin/minio",
+        workingDirectory: "/Users/dev/app/local-minio",
+        commandLine: "minio server ./data --address :9000"
+    )
+    let minioTable: [Int32: RawProcessInfo] = [
+        4000: interactiveZsh,
+        4100: minioScriptShell,
+        4120: minioLeaf
+    ]
+    let minioRoot = ProcessTreeResolver.resolveRoot(for: minioLeaf, selfPID: 9999) { minioTable[$0] }
+    #expect(minioRoot.rootPID == 4100)
+    #expect(minioRoot.rootPGID == 4100)
+    #expect(minioRoot.command == "/bin/sh ./local-minio/start-minio.sh")
+    #expect(minioRoot.workingDirectory == "/Users/dev/app")
+    #expect(minioRoot.rootProcessName == "start-minio.sh")
+
+    // 2. DevBarApp -> /bin/zsh -lic "./run-local.sh rest-api" -> /bin/bash ./run-local.sh rest-api -> sh -c "..." -> rest-api
+    let devBarProc = RawProcessInfo(
+        pid: 9000,
+        ppid: 1,
+        pgid: 9000,
+        uid: 501,
+        name: "DevBarApp",
+        executablePath: "/Applications/DevBar.app/Contents/MacOS/DevBarApp"
+    )
+    let boundaryLoginShell = RawProcessInfo(
+        pid: 9010,
+        ppid: 9000,
+        pgid: 9010,
+        uid: 501,
+        name: "zsh",
+        executablePath: "/bin/zsh",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "/bin/zsh -lic \"./run-local.sh rest-api\""
+    )
+    let bashScriptShell = RawProcessInfo(
+        pid: 9020,
+        ppid: 9010,
+        pgid: 9010,
+        uid: 501,
+        name: "bash",
+        executablePath: "/bin/bash",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "/bin/bash ./run-local.sh rest-api"
+    )
+    let inlineSubshell = RawProcessInfo(
+        pid: 9030,
+        ppid: 9020,
+        pgid: 9010,
+        uid: 501,
+        name: "sh",
+        executablePath: "/bin/sh",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "sh -c \"exec ./bin/rest-api\""
+    )
+    let apiLeaf = RawProcessInfo(
+        pid: 9040,
+        ppid: 9030,
+        pgid: 9010,
+        uid: 501,
+        name: "rest-api",
+        executablePath: "/Users/dev/app/bin/rest-api",
+        workingDirectory: "/Users/dev/app",
+        commandLine: "./bin/rest-api"
+    )
+    let apiTable: [Int32: RawProcessInfo] = [
+        9000: devBarProc,
+        9010: boundaryLoginShell,
+        9020: bashScriptShell,
+        9030: inlineSubshell,
+        9040: apiLeaf
+    ]
+    let apiRoot = ProcessTreeResolver.resolveRoot(for: apiLeaf, selfPID: 9999) { apiTable[$0] }
+    #expect(apiRoot.rootPID == 9020)
+    #expect(apiRoot.rootPGID == 9010)
+    #expect(apiRoot.command == "/bin/bash ./run-local.sh rest-api")
+    #expect(apiRoot.workingDirectory == "/Users/dev/app")
+    #expect(apiRoot.rootProcessName == "run-local.sh rest-api")
+
+    // 3. Display names & equivalence (including interpreter flags and subdirectory relative paths)
+    #expect(ProcessTreeResolver.displayName(forCommand: "/bin/sh ./local-minio/start-minio.sh") == "start-minio.sh")
+    #expect(ProcessTreeResolver.displayName(forCommand: "/bin/bash ./run-local.sh rest-api") == "run-local.sh rest-api")
+    #expect(ProcessTreeResolver.displayName(forCommand: "bash -euo pipefail ./run-local.sh rest-api --watch") == "run-local.sh rest-api")
+
+    #expect(ProcessTreeResolver.commandsAreEquivalent("./run-local.sh rest-api", "/bin/bash ./run-local.sh rest-api"))
+    #expect(ProcessTreeResolver.commandsAreEquivalent("./run-local.sh rest-api", "bash -euo pipefail ./run-local.sh rest-api"))
+    #expect(!ProcessTreeResolver.commandsAreEquivalent("./run-local.sh rest-api", "/bin/bash ./run-local.sh worker"))
+
+    #expect(
+        ProcessTreeResolver.commandsAreEquivalent(
+            "./local-minio/start-minio.sh",
+            lhsWorkingDirectory: "/Users/dev/app",
+            "/bin/sh ./start-minio.sh",
+            rhsWorkingDirectory: "/Users/dev/app/local-minio"
+        )
+    )
+    #expect(
+        !ProcessTreeResolver.commandsAreEquivalent(
+            "./local-minio/start-minio.sh",
+            lhsWorkingDirectory: "/Users/dev/app",
+            "/bin/sh ./start-minio.sh",
+            rhsWorkingDirectory: "/Users/dev/other"
+        )
+    )
+    #expect(
+        ProcessTreeResolver.unwrapShellCommandWrapper(
+            "/bin/zsh -lic \"exec 1>&3 3>&-; export PATH=\\\"/opt/bin:$PATH\\\"; ./run-local.sh rest-api\""
+        ) == "./run-local.sh rest-api"
+    )
 }

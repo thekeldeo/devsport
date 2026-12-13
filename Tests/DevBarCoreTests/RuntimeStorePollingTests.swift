@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import DevBarCore
 
@@ -105,4 +106,88 @@ struct StubOfflineDockerRunner: DockerCLIRunning {
     fastStore.stop()
     #expect(!fastStore.isRunning)
     #expect(fastStore.unattachedDevPorts.map(\.port) == [6379])
+}
+
+@MainActor
+@Test func runtimeStoreTracksIsRefreshingAndIsAttachingLogStreamLifecycle() async throws {
+    final class GatedScanProbe: PortProbing, @unchecked Sendable {
+        let started = OSAllocatedUnfairLock(initialState: false)
+        let releaseScan = DispatchSemaphore(value: 0)
+
+        func scanListeners() -> [RawPortSample] {
+            started.withLock { $0 = true }
+            _ = releaseScan.wait(timeout: .now() + 5)
+            return []
+        }
+
+        func inspectProcess(pid: Int32) -> RawProcessInfo? { nil }
+    }
+
+    actor UnifiedGate {
+        private var cont: CheckedContinuation<Void, Never>?
+        private var open = false
+        private(set) var started = false
+
+        func wait() async {
+            started = true
+            if open { return }
+            await withCheckedContinuation { cont = $0 }
+        }
+
+        func release() {
+            open = true
+            cont?.resume()
+            cont = nil
+        }
+    }
+
+    final class GatedUnified: UnifiedLogStreaming, @unchecked Sendable {
+        let gate = UnifiedGate()
+        func fetchRecentEntries(pid: Int32, lastWindow: String) async -> (entries: [UnifiedLogEntryPayload], statusNote: String?) {
+            await gate.wait()
+            return ([], nil)
+        }
+        func streamLiveEntries(pid: Int32) -> AsyncStream<UnifiedLogStreamEvent> {
+            AsyncStream { $0.finish() }
+        }
+    }
+
+    let probe = GatedScanProbe()
+    let unified = GatedUnified()
+    let logService = ProcessLogService(portProbe: probe, unifiedLogStreamer: unified, flushInterval: 0.005)
+    let store = RuntimeStore(
+        preferencesStore: InMemoryPreferencesStore(),
+        portProbe: probe,
+        composeService: DockerComposeService(runner: StubOfflineDockerRunner()),
+        processLogService: logService
+    )
+
+    #expect(!store.isRefreshing)
+    let refreshTask = Task { await store.refreshNow() }
+    for _ in 0..<100 where !probe.started.withLock({ $0 }) {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(probe.started.withLock { $0 })
+    #expect(store.isRefreshing)
+    probe.releaseScan.signal()
+    await refreshTask.value
+    #expect(!store.isRefreshing)
+
+    // Log stream attachment state
+    #expect(!store.isAttachingLogStream)
+    store.setConsoleWindowOpen(true)
+    store.selectConsoleTarget(.hostProcess(pid: 999))
+    #expect(store.isAttachingLogStream)
+
+    for _ in 0..<100 where await !unified.gate.started {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(store.isAttachingLogStream)
+    await unified.gate.release()
+
+    for _ in 0..<100 where store.isAttachingLogStream {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(!store.isAttachingLogStream)
+    store.setConsoleWindowOpen(false)
 }

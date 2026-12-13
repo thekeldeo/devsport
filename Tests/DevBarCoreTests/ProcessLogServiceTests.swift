@@ -770,3 +770,117 @@ private struct StubProcessTreePortProbe: PortProbing {
     #expect(await service.currentSnapshot().clearEpoch == 2)
     #expect(await service.currentSnapshot().entryCount == 0)
 }
+
+@Test func processLogServiceTracksIsAttachingLifecycleForHostDockerAndReplay() async throws {
+    final class SlowDockerRunner: DockerCLIRunning, @unchecked Sendable {
+        func resolveDockerExecutable() -> String? { "/opt/homebrew/bin/docker" }
+        func runCommand(executable: String, arguments: [String], currentDirectory: String?) async throws -> DockerCommandResult {
+            DockerCommandResult(exitCode: 0)
+        }
+        func streamEvents(executable: String, arguments: [String]) -> AsyncThrowingStream<String, Error> {
+            AsyncThrowingStream { $0.finish() }
+        }
+        func streamLogs(executable: String, arguments: [String]) -> AsyncThrowingStream<String, Error> {
+            AsyncThrowingStream { continuation in
+                // Keep stream open and silent until cancelled.
+                continuation.onTermination = { _ in }
+            }
+        }
+    }
+
+    actor AsyncGate {
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var isOpen = false
+        private(set) var didStart = false
+
+        func waitForOpen() async {
+            didStart = true
+            if isOpen { return }
+            await withCheckedContinuation { cont in
+                continuation = cont
+            }
+        }
+
+        func open() {
+            isOpen = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+
+    final class GatedUnifiedStreamer: UnifiedLogStreaming, @unchecked Sendable {
+        let gate = AsyncGate()
+
+        func fetchRecentEntries(pid: Int32, lastWindow: String) async -> (entries: [UnifiedLogEntryPayload], statusNote: String?) {
+            await gate.waitForOpen()
+            return ([], nil)
+        }
+
+        func streamLiveEntries(pid: Int32) -> AsyncStream<UnifiedLogStreamEvent> {
+            AsyncStream { $0.finish() }
+        }
+    }
+
+    // 1. Silent Docker stream sets isAttaching = true initially, then clears after attachTimeout
+    let dockerService = ProcessLogService(
+        portProbe: StubLogPortProbe(openFilesByPID: [:]),
+        dockerRunner: SlowDockerRunner(),
+        flushInterval: 0.005,
+        attachTimeout: 0.05
+    )
+    let collector = SnapshotCollector()
+    await dockerService.setOnUpdate { snapshot in
+        Task { await collector.update(snapshot) }
+    }
+    let containerTarget = ConsoleTarget.container(containerID: "c-silent", projectName: "app", serviceName: "redis")
+    await dockerService.selectTarget(containerTarget)
+    #expect(await dockerService.currentSnapshot().isAttaching)
+
+    for _ in 0..<80 {
+        if await !dockerService.currentSnapshot().isAttaching { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(await !dockerService.currentSnapshot().isAttaching)
+    await dockerService.stop()
+
+    // 2. Host stream stays isAttaching = true while backfill is in-flight, then clears on completion
+    let gatedUnified = GatedUnifiedStreamer()
+    let hostService = ProcessLogService(
+        portProbe: StubLogPortProbe(openFilesByPID: [:]),
+        unifiedLogStreamer: gatedUnified,
+        flushInterval: 0.005
+    )
+    let hostSelection = Task { await hostService.selectTarget(.hostProcess(pid: 555)) }
+    for _ in 0..<100 where await !gatedUnified.gate.didStart {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(await hostService.currentSnapshot().isAttaching)
+    await gatedUnified.gate.open()
+    await hostSelection.value
+    for _ in 0..<100 {
+        if await !hostService.currentSnapshot().isAttaching { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(await !hostService.currentSnapshot().isAttaching)
+    await hostService.stop()
+
+    // 3. Retained replay entries clear isAttaching immediately
+    let replayService = ProcessLogService(
+        portProbe: StubLogPortProbe(openFilesByPID: [:]),
+        dockerRunner: SlowDockerRunner(),
+        flushInterval: 0.005,
+        attachTimeout: 0.5
+    )
+    let descriptor = ProcessLogTargetDescriptor(
+        target: .hostProcess(pid: 777),
+        targetID: "pid:777",
+        serviceLabel: "web",
+        colorIndex: 0
+    )
+    let retained = [
+        LogEntry(sequence: 1, timestamp: Date(), source: .supervised, message: "ready", targetID: "pid:777")
+    ]
+    await replayService.selectTargets([descriptor], retainedEntries: retained)
+    #expect(await !replayService.currentSnapshot().isAttaching)
+    await replayService.stop()
+}

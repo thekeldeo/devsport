@@ -2,12 +2,14 @@ import Foundation
 
 public enum RuntimeTab: String, CaseIterable, Equatable, Hashable, Sendable {
     case dev
+    case databases
     case docker
     case other
 
     public var displayName: String {
         switch self {
         case .dev: return "Dev"
+        case .databases: return "DB"
         case .docker: return "Docker"
         case .other: return "Other"
         }
@@ -16,6 +18,7 @@ public enum RuntimeTab: String, CaseIterable, Equatable, Hashable, Sendable {
     public var systemImage: String {
         switch self {
         case .dev: return "terminal"
+        case .databases: return "cylinder.split.1x2"
         case .docker: return "shippingbox"
         case .other: return "macwindow"
         }
@@ -132,6 +135,7 @@ public struct ListeningPort: Codable, Equatable, Hashable, Identifiable, Sendabl
     public var repoID: String?
     public var composeProjectName: String?
     public var composeServiceName: String?
+    public var containerImageName: String?
     public var isRestartable: Bool
 
     public init(
@@ -155,6 +159,7 @@ public struct ListeningPort: Codable, Equatable, Hashable, Identifiable, Sendabl
         repoID: String? = nil,
         composeProjectName: String? = nil,
         composeServiceName: String? = nil,
+        containerImageName: String? = nil,
         isRestartable: Bool = true
     ) {
         self.id = id ?? "\(source.rawValue):\(port):\(pid):\(composeServiceName ?? "")"
@@ -177,6 +182,7 @@ public struct ListeningPort: Codable, Equatable, Hashable, Identifiable, Sendabl
         self.repoID = repoID
         self.composeProjectName = composeProjectName
         self.composeServiceName = composeServiceName
+        self.containerImageName = containerImageName
         self.isRestartable = isRestartable
     }
 
@@ -201,17 +207,20 @@ public struct ComposeServiceInstance: Codable, Equatable, Hashable, Identifiable
     public var id: String { containerID }
     public var containerID: String
     public var serviceName: String
+    public var imageName: String?
     public var state: String
     public var publishedPorts: [UInt16]
 
     public init(
         containerID: String,
         serviceName: String,
+        imageName: String? = nil,
         state: String,
         publishedPorts: [UInt16] = []
     ) {
         self.containerID = containerID
         self.serviceName = serviceName
+        self.imageName = imageName
         self.state = state
         self.publishedPorts = publishedPorts.sorted()
     }
@@ -376,6 +385,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var showDockerItems: Bool
     public var showRunningOnly: Bool
     public var ignoredProcessRules: [IgnoredProcessRule]
+    public var savedProcessAttachmentHints: [String: SavedProcessAttachmentHint]
 
     enum CodingKeys: String, CodingKey {
         case watchedWorkspaceRoots
@@ -390,6 +400,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case showDockerItems
         case showRunningOnly
         case ignoredProcessRules
+        case savedProcessAttachmentHints
     }
 
     public init(
@@ -404,7 +415,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         portHistory: [PortHistoryItem] = [],
         showDockerItems: Bool = false,
         showRunningOnly: Bool = false,
-        ignoredProcessRules: [IgnoredProcessRule] = []
+        ignoredProcessRules: [IgnoredProcessRule] = [],
+        savedProcessAttachmentHints: [String: SavedProcessAttachmentHint] = [:]
     ) {
         self.watchedWorkspaceRoots = Self.normalizeUniquePaths(watchedWorkspaceRoots)
         self.preferredIDEBundleID = preferredIDEBundleID
@@ -426,6 +438,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.showRunningOnly = showRunningOnly
         var seenRuleIDs = Set<String>()
         self.ignoredProcessRules = ignoredProcessRules.filter { seenRuleIDs.insert($0.id).inserted }
+        self.savedProcessAttachmentHints = savedProcessAttachmentHints
     }
 
     public init(from decoder: Decoder) throws {
@@ -442,6 +455,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         let showDockerItems = try container.decodeIfPresent(Bool.self, forKey: .showDockerItems) ?? false
         let showRunningOnly = try container.decodeIfPresent(Bool.self, forKey: .showRunningOnly) ?? false
         let ignoredProcessRules = try container.decodeIfPresent([IgnoredProcessRule].self, forKey: .ignoredProcessRules) ?? []
+        let savedProcessAttachmentHints = try container.decodeIfPresent([String: SavedProcessAttachmentHint].self, forKey: .savedProcessAttachmentHints) ?? [:]
         self.init(
             watchedWorkspaceRoots: watchedWorkspaceRoots,
             preferredIDEBundleID: preferredIDEBundleID,
@@ -454,7 +468,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
             portHistory: portHistory,
             showDockerItems: showDockerItems,
             showRunningOnly: showRunningOnly,
-            ignoredProcessRules: ignoredProcessRules
+            ignoredProcessRules: ignoredProcessRules,
+            savedProcessAttachmentHints: savedProcessAttachmentHints
         )
     }
 

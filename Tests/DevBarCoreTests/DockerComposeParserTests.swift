@@ -47,14 +47,48 @@ import Testing
     #expect(saasStack.repoID == saasRepo.id)
     #expect(saasStack.manifestPath == "/Users/dev/code/my-saas/compose.yaml")
     #expect(saasStack.services.map(\.serviceName) == ["postgres", "redis"])
+    #expect(saasStack.services.map(\.imageName) == ["postgres:16-alpine", "redis:7-alpine"])
 
     let pgPort = try! #require(snapshot.ports.first { $0.port == 5432 })
     #expect(pgPort.tier == .workspaceOwned)
     #expect(pgPort.source == .composeService)
     #expect(pgPort.workspaceID == billingWT.id)
     #expect(pgPort.composeServiceName == "postgres")
+    #expect(pgPort.containerImageName == "postgres:16-alpine")
 
     let mailPort = try! #require(snapshot.ports.first { $0.port == 8025 })
     #expect(mailPort.tier == .unattachedDev)
     #expect(mailPort.composeProjectName == "other-stack")
+    #expect(mailPort.containerImageName == "mailhog/mailhog")
+}
+
+@Test func dockerComposeParserRetainsStandaloneContainerImageAndSidebarItems() throws {
+    let fixture = """
+    {"ID":"d4e5f6a1b2c3","Image":"minio/minio:latest","Labels":"","Names":"local-minio","Ports":"0.0.0.0:9000->9000/tcp, 0.0.0.0:9001->9001/tcp","State":"running","Status":"Up 5 minutes"}
+    {"ID":"e5f6a1b2c3d4","Image":"nginx:alpine","Labels":"","Names":"web-proxy","Ports":"80/tcp","State":"exited","Status":"Exited (0) 2 minutes ago"}
+    """
+
+    let snapshot = DockerComposeParser.parseDockerPSJSONLines(fixture, repositories: [])
+
+    #expect(snapshot.stacks.isEmpty)
+    #expect(snapshot.ports.map(\.port) == [9000, 9001])
+
+    let minioPort = try #require(snapshot.ports.first { $0.port == 9000 })
+    #expect(minioPort.id == "compose:9000:d4e5f6a1b2c3")
+    #expect(minioPort.composeProjectName == nil)
+    #expect(minioPort.composeServiceName == "local-minio")
+    #expect(minioPort.containerImageName == "minio/minio:latest")
+
+    #expect(snapshot.standaloneContainers.count == 2)
+    let minioContainer = try #require(snapshot.standaloneContainers.first { $0.containerID == "d4e5f6a1b2c3" })
+    #expect(minioContainer.serviceName == "local-minio")
+    #expect(minioContainer.imageName == "minio/minio:latest")
+    #expect(minioContainer.publishedPorts == [9000, 9001])
+    #expect(minioContainer.state == "running")
+
+    let stoppedNginx = try #require(snapshot.standaloneContainers.first { $0.containerID == "e5f6a1b2c3d4" })
+    #expect(stoppedNginx.serviceName == "web-proxy")
+    #expect(stoppedNginx.imageName == "nginx:alpine")
+    #expect(stoppedNginx.publishedPorts.isEmpty)
+    #expect(stoppedNginx.state == "exited")
 }

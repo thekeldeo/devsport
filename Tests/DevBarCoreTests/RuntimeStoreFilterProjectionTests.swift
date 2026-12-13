@@ -92,6 +92,16 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
         workingDirectory: otherDir.path,
         commandLine: "node live-api.js"
     )
+    let liveHostRedisProc = RawProcessInfo(
+        pid: 105,
+        ppid: 1,
+        pgid: 105,
+        uid: 501,
+        name: "redis-server",
+        executablePath: "/opt/homebrew/bin/redis-server",
+        workingDirectory: "/opt/homebrew/var",
+        commandLine: "redis-server *:6379"
+    )
     let dockerBackendProxyProc = RawProcessInfo(
         pid: 103,
         ppid: 1,
@@ -114,6 +124,7 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
     let probe = StubFilterPortProbe(listenerSamples: [
         RawPortSample(port: 5173, process: liveOwnedPortProc, cpuPercent: 1.0),
         RawPortSample(port: 3001, process: liveUnownedDevProc, cpuPercent: 2.0),
+        RawPortSample(port: 6379, process: liveHostRedisProc, cpuPercent: 0.8),
         RawPortSample(port: 54320, process: dockerBackendProxyProc, cpuPercent: 0.5),
         RawPortSample(port: 44950, process: figmaProc, cpuPercent: 0.3)
     ])
@@ -125,7 +136,7 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
         dateProvider: { clockNow }
     )
 
-    let composePort = ListeningPort(
+    let composeDBPort = ListeningPort(
         id: "compose:5432:c1:db",
         port: 5432,
         pid: 0,
@@ -136,16 +147,34 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
         source: .composeService,
         composeProjectName: "infra",
         composeServiceName: "db",
+        containerImageName: "postgres:16-alpine",
+        isRestartable: false
+    )
+    let composeWebPort = ListeningPort(
+        id: "compose:8080:c2:nginx",
+        port: 8080,
+        pid: 0,
+        processName: "nginx (compose)",
+        workingDirectory: otherDir.path,
+        rootWorkingDirectory: otherDir.path,
+        tier: .unattachedDev,
+        source: .composeService,
+        composeProjectName: "infra",
+        composeServiceName: "nginx",
+        containerImageName: "nginx:alpine",
         isRestartable: false
     )
     let composeStack = ComposeStack(
         projectName: "infra",
         workingDirectory: otherDir.path,
         status: .running,
-        services: [ComposeServiceInstance(containerID: "c1", serviceName: "db", state: "running", publishedPorts: [5432])]
+        services: [
+            ComposeServiceInstance(containerID: "c1", serviceName: "db", imageName: "postgres:16-alpine", state: "running", publishedPorts: [5432]),
+            ComposeServiceInstance(containerID: "c2", serviceName: "nginx", imageName: "nginx:alpine", state: "running", publishedPorts: [8080])
+        ]
     )
 
-    await store.applyComposeSnapshot(stacks: [composeStack], ports: [composePort], daemonOnline: true)
+    await store.applyComposeSnapshot(stacks: [composeStack], ports: [composeDBPort, composeWebPort], daemonOnline: true)
 
     // 1. Default tab is .dev and history feature flag is disabled
     #expect(store.selectedPopoverTab == .dev)
@@ -155,12 +184,12 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
     #expect(devProj.savedProjects.count == 1)
     #expect(devProj.savedProjects.first?.project.id == savedProject.id)
     #expect(devProj.savedProjects.first?.runningCount == 1)
-    // Only live unowned Dev port (:3001); omits :5173 (saved), :4000 (stopped history), Docker, and Other
+    // Only live unowned Dev port (:3001); omits :5173 (saved), :4000 (stopped history), DB, Docker, and Other
     #expect(devProj.historyItems.map(\.port) == [3001])
     #expect(devProj.historyItems.allSatisfy { $0.isRunning })
     #expect(devProj.composeStacks.isEmpty)
 
-    // Search in Dev tab does not leak Docker or Other items
+    // Search in Dev tab does not leak DB, Docker, or Other items
     store.searchQuery = "5432"
     #expect(store.popoverProjection.historyItems.isEmpty)
     #expect(store.popoverProjection.composeStacks.isEmpty)
@@ -168,19 +197,27 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
     #expect(store.popoverProjection.historyItems.isEmpty)
     store.searchQuery = ""
 
-    // 2. Switch to Docker tab -> hides Saved Projects, shows Compose stacks + Docker ports (compose + proxy), omits stopped Docker history
+    // 2. Switch to DB tab -> hides Saved Projects and Compose stacks, shows host DB (:6379) + Docker DB (:5432)
+    store.selectedPopoverTab = .databases
+    let dbProj = store.popoverProjection
+    #expect(dbProj.savedProjects.isEmpty)
+    #expect(dbProj.composeStacks.isEmpty)
+    #expect(Set(dbProj.historyItems.map(\.port)) == [5432, 6379])
+    #expect(dbProj.historyItems.allSatisfy { $0.isRunning })
+
+    // 3. Switch to Docker tab -> hides Saved Projects, shows Compose stacks + non-DB Docker ports (nginx + proxy)
     store.selectedPopoverTab = .docker
     let dockerProj = store.popoverProjection
     #expect(dockerProj.savedProjects.isEmpty)
     #expect(dockerProj.composeStacks.map(\.projectName) == ["infra"])
-    #expect(Set(dockerProj.historyItems.map(\.port)) == [5432, 54320])
+    #expect(Set(dockerProj.historyItems.map(\.port)) == [8080, 54320])
     #expect(dockerProj.historyItems.allSatisfy { $0.isDocker && $0.isRunning })
 
     store.searchQuery = "54320"
     #expect(store.popoverProjection.historyItems.map(\.port) == [54320])
     store.searchQuery = ""
 
-    // 3. Switch to Other tab -> hides Saved Projects and Compose stacks, shows non-Docker system/app ports (:44950 Figma)
+    // 4. Switch to Other tab -> hides Saved Projects and Compose stacks, shows non-Docker system/app ports (:44950 Figma)
     store.selectedPopoverTab = .other
     let otherProj = store.popoverProjection
     #expect(otherProj.savedProjects.isEmpty)
@@ -212,7 +249,7 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
         firstSeenAt: Date(timeIntervalSince1970: 1_700_000_010),
         lastSeenAt: Date(timeIntervalSince1970: 1_700_000_050)
     )
-    let stoppedDockerHistory = PortHistoryItem(
+    let stoppedDockerDBHistory = PortHistoryItem(
         port: 6379,
         processName: "redis (compose)",
         command: nil,
@@ -221,10 +258,28 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
         firstSeenAt: Date(timeIntervalSince1970: 1_700_000_020),
         lastSeenAt: Date(timeIntervalSince1970: 1_700_000_090)
     )
+    let stoppedHostDBHistory = PortHistoryItem(
+        port: 5432,
+        processName: "postgres",
+        command: "/opt/homebrew/bin/postgres -D /tmp/pg",
+        workingDirectory: otherDir.path,
+        isDocker: false,
+        firstSeenAt: Date(timeIntervalSince1970: 1_700_000_025),
+        lastSeenAt: Date(timeIntervalSince1970: 1_700_000_085)
+    )
+    let stoppedDockerWebHistory = PortHistoryItem(
+        port: 8080,
+        processName: "nginx (compose)",
+        command: nil,
+        workingDirectory: otherDir.path,
+        isDocker: true,
+        firstSeenAt: Date(timeIntervalSince1970: 1_700_000_030),
+        lastSeenAt: Date(timeIntervalSince1970: 1_700_000_095)
+    )
     try prefsStore.save(
         AppPreferences(
             savedProjects: [savedProject],
-            portHistory: [stoppedHostHistory, stoppedDockerHistory]
+            portHistory: [stoppedHostHistory, stoppedDockerDBHistory, stoppedHostDBHistory, stoppedDockerWebHistory]
         )
     )
 
@@ -254,13 +309,20 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
     #expect(store.popoverProjection.historyItems.map(\.port) == [3001, 4000])
     #expect(store.popoverProjection.historyItems.map(\.isRunning) == [true, false])
 
-    // Docker tab includes stopped Docker history :6379
+    // DB tab includes stopped Docker DB :6379 and stopped host DB :5432
+    store.selectedPopoverTab = .databases
+    #expect(store.popoverProjection.historyItems.map(\.port) == [6379, 5432])
+    #expect(store.popoverProjection.historyItems.map(\.isRunning) == [false, false])
+
+    // Docker tab includes stopped non-DB Docker history :8080
     store.selectedPopoverTab = .docker
-    #expect(store.popoverProjection.historyItems.map(\.port) == [6379])
+    #expect(store.popoverProjection.historyItems.map(\.port) == [8080])
     #expect(store.popoverProjection.historyItems.map(\.isRunning) == [false])
 
-    // Running only hides stopped history rows in both tabs while keeping Saved Projects in Dev
+    // Running only hides stopped history rows across tabs while keeping Saved Projects in Dev
     store.showRunningOnly = true
+    #expect(store.popoverProjection.historyItems.isEmpty)
+    store.selectedPopoverTab = .databases
     #expect(store.popoverProjection.historyItems.isEmpty)
 
     store.selectedPopoverTab = .dev

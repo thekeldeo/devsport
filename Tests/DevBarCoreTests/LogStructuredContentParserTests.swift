@@ -170,3 +170,38 @@ import Testing
     _ = try await cache.prepare(rows[1], expanded: false)
     #expect(await cache.computations == 7)
 }
+
+@Test func logNoteStructuredContentParsesAllPayloadVariants() {
+    let fullJSON = LogNoteStructuredContent.parse(#"{"z":true,"a":{"id":42}}"#)
+    #expect(fullJSON?.parsed.kind == .json)
+    #expect(fullJSON?.nestedJSON == nil)
+    #expect(fullJSON?.parsed.embeddedSQLFields.isEmpty == true)
+
+    let embeddedJSON = LogNoteStructuredContent.parse(#"INFO [api] payload={"user":{"id":1}} latency=4ms"#)
+    #expect(embeddedJSON?.parsed.kind == .json)
+    #expect(embeddedJSON?.parsed.rawPayload == #"{"user":{"id":1}}"#)
+    #expect(embeddedJSON?.nestedJSON == nil)
+
+    let nestedJSONLine = #"{"level":"error","message":"{\"code\":\"UNAUTHENTICATED\",\"detail\":{\"retry\":false}}"}"#
+    let nested = LogNoteStructuredContent.parse(nestedJSONLine)
+    #expect(nested?.parsed.kind == .json)
+    #expect(nested?.nestedJSON != nil)
+    #expect(nested?.nestedJSON?.formatted.contains("\"code\" : \"UNAUTHENTICATED\"") == true)
+    #expect(nested?.nestedJSON?.tokens.contains(where: { $0.kind == .key && $0.text == "\"code\"" }) == true)
+
+    let multiSQLJSON = #"{"primary":"SELECT id, name FROM users WHERE active = true","cleanup":"DELETE FROM sessions WHERE expired = true"}"#
+    let embeddedSQL = LogNoteStructuredContent.parse(multiSQLJSON)
+    #expect(embeddedSQL?.parsed.kind == .json)
+    #expect(embeddedSQL?.nestedJSON == nil)
+    #expect(embeddedSQL?.parsed.embeddedSQLFields.count == 2)
+    #expect(embeddedSQL?.parsed.embeddedSQLFields.map(\.keyPath) == ["cleanup", "primary"])
+    #expect(embeddedSQL?.parsed.embeddedSQLFields.last?.formattedPayload.contains("\nFROM users") == true)
+
+    let standaloneSQL = LogNoteStructuredContent.parse("DEBUG Executed: SELECT id FROM orders WHERE total > 10 ORDER BY id DESC")
+    #expect(standaloneSQL?.parsed.kind == .sql)
+    #expect(standaloneSQL?.nestedJSON == nil)
+    #expect(standaloneSQL?.parsed.formattedPayload.contains("\nFROM orders") == true)
+    #expect(standaloneSQL?.parsed.formattedPayload.contains("\nWHERE total > 10") == true)
+
+    #expect(LogNoteStructuredContent.parse("Server listening on http://127.0.0.1:3000") == nil)
+}

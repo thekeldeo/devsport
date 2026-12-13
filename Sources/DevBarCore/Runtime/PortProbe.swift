@@ -32,6 +32,7 @@ public struct RawProcessInfo: Equatable, Sendable {
     public var commandLine: String?
     public var memoryBytes: UInt64
     public var totalCPUNanoseconds: UInt64
+    public var startTimeMicros: UInt64?
     public var runnerEnvironment: RunnerEnvironment?
 
     public init(
@@ -45,6 +46,7 @@ public struct RawProcessInfo: Equatable, Sendable {
         commandLine: String? = nil,
         memoryBytes: UInt64 = 0,
         totalCPUNanoseconds: UInt64 = 0,
+        startTimeMicros: UInt64? = nil,
         runnerEnvironment: RunnerEnvironment? = nil
     ) {
         self.pid = pid
@@ -57,6 +59,7 @@ public struct RawProcessInfo: Equatable, Sendable {
         self.commandLine = commandLine
         self.memoryBytes = memoryBytes
         self.totalCPUNanoseconds = totalCPUNanoseconds
+        self.startTimeMicros = startTimeMicros
         self.runnerEnvironment = runnerEnvironment
     }
 }
@@ -366,6 +369,7 @@ public final class PortProbe: PortProbing, @unchecked Sendable {
             commandLine: cmdLine,
             memoryBytes: raw.resident_bytes,
             totalCPUNanoseconds: raw.total_cpu_ns,
+            startTimeMicros: raw.start_time_usec > 0 ? raw.start_time_usec : nil,
             runnerEnvironment: runnerEnvironment
         )
     }

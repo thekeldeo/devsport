@@ -98,6 +98,7 @@ struct ProcessConsoleWindowView: View {
         state: SavedProjectProcessRuntimeState
     ) -> some View {
         let proc = state.process
+        let displayState = store.displayState(forSavedProcess: state)
         let isBusy = store.busySavedProcessIDs.contains(proc.id)
         let retainedLines = state.supervisedProcess?.logLines ?? []
         let canStart = !proc.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -107,8 +108,14 @@ struct ProcessConsoleWindowView: View {
             VStack(alignment: .leading, spacing: 8) {
                 WrappingLayout(horizontalSpacing: 8, verticalSpacing: 6) {
                     HStack(spacing: 6) {
-                        Image(systemName: "square.stack.3d.up.fill")
-                            .foregroundStyle(Color.accentColor)
+                        ProcessIconView(
+                            command: proc.command,
+                            processName: proc.name,
+                            executablePath: state.liveProcess?.executablePath ?? state.livePort?.executablePath,
+                            isDocker: state.isDocker,
+                            size: 20,
+                            isDimmed: !state.isRunning && !displayState.isTransitioning
+                        )
                         Text(proc.name)
                             .font(.title3.bold())
                             .lineLimit(1)
@@ -118,7 +125,9 @@ struct ProcessConsoleWindowView: View {
                     Text(project.name)
                         .font(.caption)
                         .foregroundStyle(.primary)
-                    if let sup = state.supervisedProcess {
+                    if displayState.isTransitioning {
+                        RuntimeStatus(state: displayState, showTransitionLabel: true)
+                    } else if let sup = state.supervisedProcess {
                         let exitSuffix = sup.exitCode.map { " (\($0))" } ?? ""
                         Text("\(sup.state.rawValue.capitalized)\(exitSuffix)")
                             .font(.caption)
@@ -134,23 +143,33 @@ struct ProcessConsoleWindowView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    if isBusy {
-                        ProgressView()
+                    if !displayState.isTransitioning {
+                        if isBusy {
+                            RuntimeStatus(state: .starting, showTransitionLabel: true)
+                        } else {
+                            Button("Start") {
+                                Task { await store.startSavedProcess(proc) }
+                            }
+                            .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                    } else {
-                        Button("Start") {
-                            Task { await store.startSavedProcess(proc) }
+                            .disabled(!canStart)
+                            .pointingHandOnHover(canStart)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(!canStart)
                     }
 
-                    Button("Edit Project...") {
-                        store.activeSavedProjectDraft = SavedProjectEditorDraft(existingProject: project)
+                    Button("Edit Process...") {
+                        store.openEditSavedProcess(projectID: project.id, processID: proc.id)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .pointingHandOnHover()
+
+                    Button("Edit Project...") {
+                        store.openEditProject(id: project.id)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .pointingHandOnHover()
 
                     Button("Remove from Project") {
                         store.removeSavedProcesses([.savedProcess(projectID: project.id, processID: proc.id)])
@@ -158,6 +177,7 @@ struct ProcessConsoleWindowView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .tint(.red)
+                    .pointingHandOnHover()
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -183,18 +203,21 @@ struct ProcessConsoleWindowView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
+                            .pointingHandOnHover()
 
                             Button("Editor") {
                                 store.openInIDE(workspacePath: proc.workingDirectory)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
+                            .pointingHandOnHover()
 
                             Button("Terminal") {
                                 store.openInTerminal(workspacePath: proc.workingDirectory, command: nil)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
+                            .pointingHandOnHover()
                         }
                     }
                 }
@@ -276,6 +299,7 @@ struct ProcessConsoleWindowView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.mini)
+                        .pointingHandOnHover()
                     }
                     if !summary.runningSavedRefs.isEmpty {
                         Button("Stop") {
@@ -283,6 +307,7 @@ struct ProcessConsoleWindowView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
+                        .pointingHandOnHover()
                     }
                     if !summary.terminableHostPIDs.isEmpty {
                         Button("Terminate") {
@@ -291,6 +316,7 @@ struct ProcessConsoleWindowView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                         .tint(.red)
+                        .pointingHandOnHover()
                     }
                     if !summary.hostProcesses.isEmpty {
                         Button {
@@ -300,6 +326,7 @@ struct ProcessConsoleWindowView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
+                        .pointingHandOnHover()
 
                         if !store.savedProjects.isEmpty {
                             Menu {
@@ -313,6 +340,7 @@ struct ProcessConsoleWindowView: View {
                             }
                             .menuStyle(.borderlessButton)
                             .fixedSize()
+                            .pointingHandOnHover()
                         }
                     }
                     if !summary.savedRefs.isEmpty {
@@ -328,6 +356,7 @@ struct ProcessConsoleWindowView: View {
                             }
                             .menuStyle(.borderlessButton)
                             .fixedSize()
+                            .pointingHandOnHover()
                         }
                         Button("Remove") {
                             store.removeSavedProcesses(items)
@@ -335,6 +364,7 @@ struct ProcessConsoleWindowView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                         .tint(.red)
+                        .pointingHandOnHover()
                     }
                     if summary.hasIgnorableLiveItems {
                         Button("Ignore") {
@@ -342,6 +372,7 @@ struct ProcessConsoleWindowView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
+                        .pointingHandOnHover()
                     }
                     if summary.hasIgnoredLiveItems {
                         Button("Un-ignore") {
@@ -349,6 +380,7 @@ struct ProcessConsoleWindowView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
+                        .pointingHandOnHover()
                     }
                 }
 
@@ -416,6 +448,7 @@ struct ProcessConsoleWindowView: View {
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
+        .pointingHandOnHover()
         .help(isMuted ? "Unmute \(descriptor.serviceLabel) logs" : "Mute \(descriptor.serviceLabel) logs")
     }
 
@@ -424,11 +457,16 @@ struct ProcessConsoleWindowView: View {
         switch target {
         case let .hostProcess(pid):
             let proc = store.selectedConsoleProcess
+            let hostDisplayState = proc.map { store.displayState(forHostProcess: $0) } ?? .running
             VStack(alignment: .leading, spacing: 6) {
                 WrappingLayout(horizontalSpacing: 8, verticalSpacing: 6) {
                     HStack(spacing: 6) {
-                        Image(systemName: "terminal.fill")
-                            .foregroundStyle(Color.accentColor)
+                        ProcessIconView(
+                            command: store.resolvedCommandForSelectedProcess ?? proc?.commandLine,
+                            processName: proc?.name,
+                            executablePath: proc?.executablePath,
+                            size: 20
+                        )
                         Text(proc?.name ?? "Process \(pid)")
                             .font(.title3.bold())
                             .lineLimit(1)
@@ -452,21 +490,27 @@ struct ProcessConsoleWindowView: View {
                         }
                     }
 
-                    if store.relaunchCandidateForSelectedProcess != nil {
-                        Button("Relaunch Supervised") {
-                            Task { await store.relaunchSelectedProcessSupervised() }
+                    if hostDisplayState.isTransitioning {
+                        RuntimeStatus(state: hostDisplayState, showTransitionLabel: true)
+                    } else {
+                        if store.relaunchCandidateForSelectedProcess != nil {
+                            Button("Relaunch Supervised") {
+                                Task { await store.relaunchSelectedProcessSupervised() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .pointingHandOnHover()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    }
 
-                    if let proc, proc.uid == getuid() || getuid() == 0 {
-                        Button("Terminate") {
-                            Task { await store.terminateSelectedProcess() }
+                        if let proc, proc.uid == getuid() || getuid() == 0 {
+                            Button("Terminate") {
+                                Task { await store.terminateSelectedProcess() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(.red)
+                            .pointingHandOnHover()
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .tint(.red)
                     }
                 }
 
@@ -491,18 +535,21 @@ struct ProcessConsoleWindowView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
+                        .pointingHandOnHover()
 
                         Button("Editor") {
                             store.openInIDE(workspacePath: cwd)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
+                        .pointingHandOnHover()
 
                         Button("Terminal") {
                             store.openInTerminal(workspacePath: cwd, command: nil)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
+                        .pointingHandOnHover()
                     }
 
                     activeSourceBadges
@@ -514,8 +561,12 @@ struct ProcessConsoleWindowView: View {
             VStack(alignment: .leading, spacing: 6) {
                 WrappingLayout(horizontalSpacing: 8, verticalSpacing: 6) {
                     HStack(spacing: 6) {
-                        Image(systemName: "shippingbox.fill")
-                            .foregroundStyle(Color.teal)
+                        ProcessIconView(
+                            processName: container?.imageName,
+                            composeServiceName: serviceName,
+                            isDocker: true,
+                            size: 20
+                        )
                         Text("\(projectName) / \(serviceName)")
                             .font(.title3.bold())
                             .lineLimit(1)
@@ -582,6 +633,7 @@ struct ProcessConsoleWindowView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
+                    .pointingHandOnHover()
                 }
             }
         )
@@ -617,6 +669,7 @@ struct ProcessConsoleWindowView: View {
                 }
                 .buttonStyle(.borderless)
                 .controlSize(.mini)
+                .pointingHandOnHover()
                 .accessibilityLabel("Dismiss")
                 .help("Dismiss")
             }
@@ -867,6 +920,7 @@ private struct ConsoleSidebarView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .pointingHandOnHover()
 
             HStack(spacing: 6) {
                 RuntimeSearchField(
@@ -883,18 +937,24 @@ private struct ConsoleSidebarView: View {
                 } label: {
                     Label("Sort processes", systemImage: "arrow.up.arrow.down")
                         .labelStyle(.iconOnly)
+                        .padding(3)
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .runtimeHoverHighlight(cornerRadius: 4)
+                .pointingHandOnHover()
                 .help("Sort processes (\(store.consoleSortOrder.displayName))")
 
                 Button {
                     Task { await store.refreshNow() }
                 } label: {
-                    Image(systemName: "arrow.clockwise")
+                    AnimatedRefreshIcon(isRefreshing: store.isRefreshing, size: 12)
+                        .padding(3)
                 }
                 .buttonStyle(.borderless)
                 .controlSize(.small)
+                .runtimeHoverHighlight(cornerRadius: 4)
+                .pointingHandOnHover()
                 .accessibilityLabel("Refresh process inventory")
                 .help("Refresh process inventory")
             }
@@ -912,6 +972,7 @@ private struct ConsoleSidebarView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .pointingHandOnHover()
                 .help("Create a Saved Project or import mprocs.yaml")
 
                 Spacer()
@@ -919,6 +980,7 @@ private struct ConsoleSidebarView: View {
                 Toggle("Show Ignored (\(store.ignoredProcessRules.count))", isOn: $store.showIgnoredConsoleItems)
                     .toggleStyle(.checkbox)
                     .disabled(store.ignoredProcessRules.isEmpty && !store.showIgnoredConsoleItems)
+                    .pointingHandOnHover(!(store.ignoredProcessRules.isEmpty && !store.showIgnoredConsoleItems))
                     .help("Temporarily reveal ignored processes and containers in the sidebar")
             }
 
@@ -1080,6 +1142,7 @@ private struct ConsoleSidebarView: View {
 
     private func savedProjectHeader(_ projection: SavedProjectProjection, isExpanded: Bool) -> some View {
         let project = projection.project
+        let displayState = store.displayState(forSavedProject: projection)
         let isBusy = store.busySavedProjectIDs.contains(project.id)
         let isDropTarget = store.consoleDropTargetedProjectID == project.id
         let selectionState = store.consoleSavedProjectSelectionState(projection)
@@ -1095,6 +1158,8 @@ private struct ConsoleSidebarView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
+            .runtimeHoverHighlight(cornerRadius: 4)
+            .pointingHandOnHover()
             .accessibilityLabel(isExpanded ? "Collapse \(project.name)" : "Expand \(project.name)")
             .help(isExpanded ? "Collapse \(project.name)" : "Expand \(project.name)")
 
@@ -1132,15 +1197,18 @@ private struct ConsoleSidebarView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
+            .pointingHandOnHover()
             .help(
                 projection.processes.isEmpty
                     ? (isExpanded ? "Collapse \(project.name)" : "Expand \(project.name)")
                     : "Select all \(projection.totalCount) process\(projection.totalCount == 1 ? "" : "es") in \(project.name) (Cmd/Shift-click to add or toggle)"
             )
 
-            if isBusy {
-                ProgressView()
-                    .controlSize(.mini)
+            if displayState.isTransitioning || isBusy {
+                RuntimeStatus(
+                    state: displayState.isTransitioning ? displayState : .updating,
+                    showTransitionLabel: true
+                )
             } else {
                 if projection.runningCount < projection.totalCount {
                     Button {
@@ -1151,6 +1219,7 @@ private struct ConsoleSidebarView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .pointingHandOnHover()
                     .accessibilityLabel("Start All in \(project.name)")
                     .help("Start All in \(project.name)")
                 }
@@ -1164,6 +1233,7 @@ private struct ConsoleSidebarView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                     .tint(.red)
+                    .pointingHandOnHover()
                     .accessibilityLabel("Stop All in \(project.name)")
                     .help("Stop All in \(project.name)")
                 }
@@ -1172,6 +1242,7 @@ private struct ConsoleSidebarView: View {
         .padding(.horizontal, 4)
         .padding(.vertical, 3)
         .background(isDropTarget ? Color.accentColor.opacity(0.18) : .clear)
+        .runtimeHoverHighlight(cornerRadius: 6, isEnabled: !isDropTarget)
         .dropDestination(for: ConsoleDragPayload.self) { payloads, _ in
             handleDrop(payloads, ontoProjectID: project.id, beforeProcessID: nil)
         } isTargeted: { isTargeted in
@@ -1188,6 +1259,8 @@ private struct ConsoleSidebarView: View {
         showFolderLabel: Bool
     ) -> some View {
         let proc = state.process
+        let displayState = store.displayState(forSavedProcess: state)
+        let isSelected = store.selectedConsoleItems.contains(.savedProcess(projectID: project.id, processID: proc.id))
         let displayPort = state.livePort?.displayPort ?? proc.port.map { ":\($0)" }
         let abbreviatedDir = FolderRuntimeGroup.abbreviateHomePath(proc.workingDirectory)
         let folderName: String = {
@@ -1213,13 +1286,27 @@ private struct ConsoleSidebarView: View {
 
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
-                RuntimeStatus(isRunning: state.isRunning)
+                RuntimeStatus(state: displayState)
+
+                ProcessIconView(
+                    command: proc.command,
+                    processName: proc.name,
+                    executablePath: state.liveProcess?.executablePath ?? state.livePort?.executablePath,
+                    isDocker: state.isDocker,
+                    size: 15,
+                    isDimmed: !state.isRunning && !displayState.isTransitioning
+                )
 
                 Text(proc.name)
                     .font(.body.weight(.medium))
                     .lineLimit(1)
 
-                if !state.isRunning {
+                if let transitionLabel = displayState.compactTransitionLabel {
+                    Text(transitionLabel)
+                        .font(.caption)
+                        .foregroundStyle(displayState == .stopping ? Color.orange : Color.accentColor)
+                        .lineLimit(1)
+                } else if !state.isRunning {
                     Text("Stopped")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1268,7 +1355,11 @@ private struct ConsoleSidebarView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .padding(.horizontal, 4)
         .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .runtimeHoverHighlight(cornerRadius: 6, isSelected: isSelected)
+        .pointingHandOnHover()
         .help(tooltipText)
         .overlay(alignment: .top) {
             if isDropTarget {
@@ -1423,6 +1514,8 @@ private struct ConsoleSidebarView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
+            .runtimeHoverHighlight(cornerRadius: 4)
+            .pointingHandOnHover()
             .accessibilityLabel(isExpanded ? "Collapse \(group.title)" : "Expand \(group.title)")
             .help(isExpanded ? "Collapse \(group.title)" : "Expand \(group.title)")
 
@@ -1463,10 +1556,12 @@ private struct ConsoleSidebarView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
+            .pointingHandOnHover()
             .help("Select all \(itemCount) items in \(group.title) (Cmd/Shift-click to add or toggle)")
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 3)
+        .runtimeHoverHighlight(cornerRadius: 6, isSelected: selectionState == .all)
     }
 
     private func sidebarGroupIconName(for kind: RuntimeGroupKind) -> String {
@@ -1485,11 +1580,16 @@ private struct ConsoleSidebarView: View {
         groupContext: FlattenedGroupContext? = nil
     ) -> some View {
         let isIgnored = store.isIgnored(item)
+        let isSelected = store.selectedConsoleItems.contains(item.target.sidebarItem)
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
-                Image(systemName: "shippingbox.fill")
-                    .font(.caption)
-                    .foregroundStyle(item.state.lowercased() == "running" ? Color.teal : Color.secondary)
+                ProcessIconView(
+                    processName: item.imageName,
+                    composeServiceName: item.serviceName,
+                    isDocker: true,
+                    size: 15,
+                    isDimmed: item.state.lowercased() != "running"
+                )
                 Text(item.serviceName)
                     .font(.body.weight(.medium))
                     .lineLimit(1)
@@ -1533,7 +1633,11 @@ private struct ConsoleSidebarView: View {
                 }
             }
         }
+        .padding(.horizontal, 4)
         .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .runtimeHoverHighlight(cornerRadius: 6, isSelected: isSelected)
+        .pointingHandOnHover()
     }
 
     private func processSidebarRow(
@@ -1541,13 +1645,24 @@ private struct ConsoleSidebarView: View {
         groupContext: FlattenedGroupContext? = nil
     ) -> some View {
         let isIgnored = store.isIgnored(proc)
+        let displayState = store.displayState(forHostProcess: proc)
+        let isSelected = store.selectedConsoleItems.contains(.hostProcess(pid: proc.pid))
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
+                ProcessIconView(
+                    command: proc.commandLine,
+                    processName: proc.name,
+                    executablePath: proc.executablePath,
+                    size: 15
+                )
+
                 Text(proc.name)
                     .font(.body.weight(.medium))
                     .lineLimit(1)
 
-                if proc.isSupervised {
+                if displayState.isTransitioning {
+                    RuntimeStatus(state: displayState, showTransitionLabel: true)
+                } else if proc.isSupervised {
                     Text("Supervised")
                         .font(.caption)
                         .foregroundStyle(Color.green)
@@ -1606,7 +1721,11 @@ private struct ConsoleSidebarView: View {
                 }
             }
         }
+        .padding(.horizontal, 4)
         .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .runtimeHoverHighlight(cornerRadius: 6, isSelected: isSelected)
+        .pointingHandOnHover()
     }
 
     private func effectiveContextItems(for clickedItem: ConsoleSidebarItem) -> Set<ConsoleSidebarItem> {
@@ -1727,8 +1846,8 @@ private struct ConsoleSidebarView: View {
             }
         }
         Divider()
-        Button("Edit...") {
-            store.activeSavedProjectDraft = SavedProjectEditorDraft(existingProject: project)
+        Button("Edit Project...") {
+            store.openEditProject(id: project.id)
         }
         Button("Export mprocs.yaml...") {
             onExportMprocs(project)
@@ -1761,6 +1880,13 @@ private struct ConsoleSidebarView: View {
                     Task { await store.startSavedProcess(state.process) }
                 }
                 .disabled(state.process.command.isEmpty || state.process.workingDirectory.isEmpty)
+            }
+            Divider()
+            Button("Edit Process...") {
+                store.openEditSavedProcess(projectID: project.id, processID: state.process.id)
+            }
+            Button("Edit Project...") {
+                store.openEditProject(id: project.id)
             }
         } else {
             if !summary.stoppedSavedRefs.isEmpty {
@@ -1931,6 +2057,7 @@ private struct ConsoleFilterToolbarView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .fixedSize()
+                .pointingHandOnHover()
 
                 if !trimmedQuery.isEmpty {
                     let countLabel: String = {
@@ -1952,10 +2079,13 @@ private struct ConsoleFilterToolbarView: View {
                         store.stepDisplayedMatch(delta: -1)
                     } label: {
                         Image(systemName: "chevron.up")
+                            .padding(3)
                     }
                     .buttonStyle(.borderless)
                     .controlSize(.mini)
                     .disabled(store.isLogSearchPending || searchIndex.totalCount == 0)
+                    .runtimeHoverHighlight(cornerRadius: 4, isEnabled: !(store.isLogSearchPending || searchIndex.totalCount == 0))
+                    .pointingHandOnHover(!(store.isLogSearchPending || searchIndex.totalCount == 0))
                     .accessibilityLabel("Previous match")
                     .help("Previous match")
 
@@ -1963,10 +2093,13 @@ private struct ConsoleFilterToolbarView: View {
                         store.stepDisplayedMatch(delta: 1)
                     } label: {
                         Image(systemName: "chevron.down")
+                            .padding(3)
                     }
                     .buttonStyle(.borderless)
                     .controlSize(.mini)
                     .disabled(store.isLogSearchPending || searchIndex.totalCount == 0)
+                    .runtimeHoverHighlight(cornerRadius: 4, isEnabled: !(store.isLogSearchPending || searchIndex.totalCount == 0))
+                    .pointingHandOnHover(!(store.isLogSearchPending || searchIndex.totalCount == 0))
                     .accessibilityLabel("Next match")
                     .help("Next match")
                 }
@@ -1981,6 +2114,7 @@ private struct ConsoleFilterToolbarView: View {
                 }
                 .labelsHidden()
                 .frame(width: 130)
+                .pointingHandOnHover()
 
                 Picker("Severity", selection: $store.minimumLogSeverity) {
                     ForEach(LogSeverity.allCases, id: \.self) { sev in
@@ -1989,12 +2123,14 @@ private struct ConsoleFilterToolbarView: View {
                 }
                 .labelsHidden()
                 .frame(width: 118)
+                .pointingHandOnHover()
 
                 if !store.logMetadata.targets.isEmpty && store.logMetadata.targets.allSatisfy(\.stdoutOnly) {
                     Text("Stdout only")
                 } else {
                     Toggle("Process only", isOn: $store.processLogsOnly)
                         .toggleStyle(.checkbox)
+                        .pointingHandOnHover()
                         .help("Prefer process output over system logs. Node and npm always use stdout only.")
                 }
 
@@ -2008,6 +2144,7 @@ private struct ConsoleFilterToolbarView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .pointingHandOnHover()
                 .help(store.isLogTailPaused ? "Resume auto-scrolling to latest entries" : "Pause auto-scrolling while inspecting earlier lines")
 
                 Menu {
@@ -2041,6 +2178,7 @@ private struct ConsoleFilterToolbarView: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
                 .disabled(!store.hasDisplayedRows)
+                .pointingHandOnHover(store.hasDisplayedRows)
 
                 Menu {
                     Button {
@@ -2075,6 +2213,7 @@ private struct ConsoleFilterToolbarView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .pointingHandOnHover()
 
                 Button {
                     store.clearConsoleLogs()
@@ -2085,6 +2224,7 @@ private struct ConsoleFilterToolbarView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(!store.hasLogEntries)
+                .pointingHandOnHover(store.hasLogEntries)
             }
         }
     }
@@ -2121,6 +2261,26 @@ private struct ConsoleLogStreamView: View {
                         paused: store.isLogTailPaused, findToken: store.searchScrollRequestToken)
                 .background(Color(nsColor: .textBackgroundColor))
         } else if LogViewport.enabled {
+            emptyLogStateView
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(16)
+                .background(Color(nsColor: .textBackgroundColor))
+        } else {
+            swiftList(entries: store.displayedLogEntries, trimmedQuery: trimmedQuery, searchIndex: searchIndex, showServiceBadge: showServiceBadge)
+        }
+    }
+
+    @ViewBuilder
+    private var emptyLogStateView: some View {
+        if !store.hasLogEntries && store.isAttachingLogStream {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Attaching to log stream...")
+                    .font(.callout.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+        } else {
             VStack(alignment: .leading, spacing: 6) {
                 Text(!store.hasLogEntries
                      ? "Waiting for log entries..."
@@ -2128,11 +2288,6 @@ private struct ConsoleLogStreamView: View {
                     .font(.callout.monospaced())
                     .foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(16)
-            .background(Color(nsColor: .textBackgroundColor))
-        } else {
-            swiftList(entries: store.displayedLogEntries, trimmedQuery: trimmedQuery, searchIndex: searchIndex, showServiceBadge: showServiceBadge)
         }
     }
 
@@ -2141,15 +2296,9 @@ private struct ConsoleLogStreamView: View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 if entries.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(!store.hasLogEntries
-                             ? "Waiting for log entries..."
-                             : "No log entries match the current filters.")
-                            .font(.callout.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
+                    emptyLogStateView
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
                 } else {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(entries) { entry in
@@ -2251,6 +2400,7 @@ private struct ConsoleLogStreamView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .pointingHandOnHover()
                     .padding(12)
                     .transition(.opacity)
                 }

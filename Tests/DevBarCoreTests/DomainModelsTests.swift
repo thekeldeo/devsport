@@ -49,10 +49,21 @@ import Testing
             ComposeServiceInstance(
                 containerID: "abc123",
                 serviceName: "postgres",
+                imageName: "postgres:16-alpine",
                 state: "running",
                 publishedPorts: [5432]
             )
         ]
+    )
+    let dockerPort = ListeningPort(
+        port: 5432,
+        pid: 0,
+        processName: "postgres",
+        tier: .workspaceOwned,
+        source: .composeService,
+        composeProjectName: "my-saas",
+        composeServiceName: "postgres",
+        containerImageName: "postgres:16-alpine"
     )
 
     var ring = LogRingBuffer(capacity: 3)
@@ -75,6 +86,7 @@ import Testing
 
     #expect(try decoder.decode(WorkspaceRepo.self, from: encoder.encode(repo)) == repo)
     #expect(try decoder.decode(ListeningPort.self, from: encoder.encode(port)) == port)
+    #expect(try decoder.decode(ListeningPort.self, from: encoder.encode(dockerPort)) == dockerPort)
     #expect(try decoder.decode(ComposeStack.self, from: encoder.encode(stack)) == stack)
     #expect(try decoder.decode(SupervisedProcess.self, from: encoder.encode(supervised)) == supervised)
     #expect(port.displayPort == ":3000")
@@ -131,6 +143,7 @@ import Testing
     #expect(decodedLegacy.showDockerItems == false)
     #expect(decodedLegacy.showRunningOnly == false)
     #expect(decodedLegacy.ignoredProcessRules.isEmpty)
+    #expect(decodedLegacy.savedProcessAttachmentHints.isEmpty)
 
     let procWeb = SavedProjectProcess(
         name: "web",
@@ -175,13 +188,25 @@ import Testing
         .hostProcess(processName: "node", commandLine: "pnpm dev", workingDirectory: "/tmp/my-saas/web"),
         .container(projectName: "my-saas", serviceName: "redis")
     ]
+    let hint = SavedProcessAttachmentHint(
+        pid: 9100,
+        rootPID: 9090,
+        pgid: 9090,
+        processStartTimeMicros: 1_700_000_000_123_456,
+        workingDirectory: "/tmp/my-saas/api/",
+        command: "  ./run-local.sh   rest-api ",
+        updatedAt: Date(timeIntervalSince1970: 1_700_000_300)
+    )
+    #expect(hint.command == "./run-local.sh rest-api")
+
     let prefs = AppPreferences(
         watchedWorkspaceRoots: ["/tmp/code"],
         savedProjects: [project],
         portHistory: [historyItem],
         showDockerItems: true,
         showRunningOnly: true,
-        ignoredProcessRules: ignoreRules
+        ignoredProcessRules: ignoreRules,
+        savedProcessAttachmentHints: [procAPI.id.uuidString: hint]
     )
 
     try store.save(prefs)
@@ -192,6 +217,13 @@ import Testing
     #expect(reloaded.showDockerItems == true)
     #expect(reloaded.showRunningOnly == true)
     #expect(reloaded.ignoredProcessRules == ignoreRules)
+    #expect(reloaded.savedProcessAttachmentHints == [procAPI.id.uuidString: hint])
+}
+
+@Test func runtimeTabMetadataAndOrderingIncludeDatabases() {
+    #expect(RuntimeTab.allCases == [.dev, .databases, .docker, .other])
+    #expect(RuntimeTab.databases.displayName == "DB")
+    #expect(RuntimeTab.databases.systemImage == "cylinder.split.1x2")
 }
 
 @Test func drawerLineIdentitySurvivesRollover() {

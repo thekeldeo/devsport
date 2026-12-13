@@ -877,3 +877,298 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
     }
     #expect(!store.hostPorts.contains(where: { $0.port == serverPort }))
 }
+
+@MainActor
+@Test func runtimeStoreSingleProcessDraftSetupAndTransitionTracking() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-edit-transitions-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let supervisor = ProcessSupervisor(shellPathOverride: "/bin/sh", shellFlag: "-c")
+    let store = RuntimeStore(
+        preferencesStore: prefsStore,
+        supervisor: supervisor,
+        composeService: DockerComposeService(runner: StubOfflineDockerRunner())
+    )
+
+    let web = SavedProjectProcess(name: "web", command: "sleep 30", workingDirectory: tempBase.path, port: nil)
+    let api = SavedProjectProcess(name: "api", command: "sleep 30", workingDirectory: tempBase.path, port: nil)
+    let project = store.createSavedProject(name: "Stack", processes: [web, api])
+
+    // 1. Single-process and full-project editor draft handoff
+    var consoleActivatedCount = 0
+    store.onOpenConsoleWindow = { consoleActivatedCount += 1 }
+
+    store.openEditSavedProcess(projectID: project.id, processID: api.id, activateConsole: true)
+    #expect(consoleActivatedCount == 1)
+    let singleDraft = try #require(store.activeSavedProjectDraft)
+    #expect(singleDraft.existingProjectID == project.id)
+    #expect(singleDraft.isSingleProcessMode)
+    #expect(singleDraft.editingProcessID == api.id)
+    #expect(singleDraft.processes.map(\.id) == [web.id, api.id])
+
+    store.openEditProject(id: project.id, activateConsole: true)
+    #expect(consoleActivatedCount == 2)
+    let fullDraft = try #require(store.activeSavedProjectDraft)
+    #expect(fullDraft.existingProjectID == project.id)
+    #expect(!fullDraft.isSingleProcessMode)
+    #expect(fullDraft.editingProcessID == nil)
+
+    // 2. Start / Restart / Stop transition maps & displayState
+    let startTask = Task { await store.startSavedProcess(web) }
+    for _ in 0..<50 where store.savedProcessTransitions[web.id] == nil {
+        await Task.yield()
+    }
+    #expect(store.savedProcessTransitions[web.id] == .starting)
+    await startTask.value
+    #expect(store.savedProcessTransitions[web.id] == nil)
+
+    let stopTask = Task { await store.stopSavedProcess(web) }
+    for _ in 0..<50 where store.savedProcessTransitions[web.id] == nil {
+        await Task.yield()
+    }
+    #expect(store.savedProcessTransitions[web.id] == .stopping)
+    await stopTask.value
+    #expect(store.savedProcessTransitions[web.id] == nil)
+
+    // 3. Batch startProject / stopProject marks project and affected processes
+    let startProjTask = Task { await store.startProject(id: project.id) }
+    for _ in 0..<50 where store.savedProjectTransitions[project.id] == nil {
+        await Task.yield()
+    }
+    #expect(store.savedProjectTransitions[project.id] == .starting)
+    #expect(store.savedProcessTransitions[web.id] == .starting)
+    #expect(store.savedProcessTransitions[api.id] == .starting)
+    await startProjTask.value
+    #expect(store.savedProjectTransitions[project.id] == nil)
+    #expect(store.savedProcessTransitions.isEmpty)
+
+    let stopProjTask = Task { await store.stopProject(id: project.id) }
+    for _ in 0..<50 where store.savedProjectTransitions[project.id] == nil {
+        await Task.yield()
+    }
+    #expect(store.savedProjectTransitions[project.id] == .stopping)
+    await stopProjTask.value
+    #expect(store.savedProjectTransitions[project.id] == nil)
+    #expect(store.savedProcessTransitions.isEmpty)
+
+    // 4. RuntimeDisplayState resolution precedence
+    let dummyState = SavedProjectProcessRuntimeState(process: web)
+    #expect(RuntimeDisplayState.resolve(transition: .stopping, supervisedState: .running, isRunning: false) == .stopping)
+    #expect(RuntimeDisplayState.resolve(transition: nil, supervisedState: .stopping, isRunning: false) == .stopping)
+    #expect(RuntimeDisplayState.resolve(transition: nil, supervisedState: .starting, isRunning: false) == .starting)
+    #expect(store.displayState(forSavedProcess: dummyState) == .stopped)
+}
+
+@MainActor
+@Test func runtimeStoreReattachesShellScriptAndExecSavedProcessesAcrossReloadAndRejectsPIDReuse() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-sh-reattach-\(UUID().uuidString)", isDirectory: true)
+    let appDir = tempBase.appendingPathComponent("my-app", isDirectory: true)
+    let minioSubdir = appDir.appendingPathComponent("local-minio", isDirectory: true)
+    let unrelatedDir = tempBase.appendingPathComponent("unrelated", isDirectory: true)
+    try FileManager.default.createDirectory(at: minioSubdir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    func allocateFreePort() throws -> UInt16 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: "Test", code: 1) }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else { throw NSError(domain: "Test", code: 2) }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard nameRes == 0 else { throw NSError(domain: "Test", code: 3) }
+        return UInt16(bigEndian: addr.sin_port)
+    }
+
+    let restPort = try allocateFreePort()
+    let minioPort = try allocateFreePort()
+
+    // 1. ./run-local.sh <subcommand> spawns child python listener without exec (script shell remains parent)
+    let runLocalScript = appDir.appendingPathComponent("run-local.sh")
+    let runLocalBody = """
+    #!/bin/bash
+    SUBCMD="$1"
+    if [ "$SUBCMD" = "rest-api" ]; then
+      /usr/bin/python3 -u -c "import socket, time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', \(restPort))); s.listen(5); time.sleep(120)"
+    fi
+    """
+    try runLocalBody.write(to: runLocalScript, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runLocalScript.path)
+
+    // 2. ./local-minio/start-minio.sh cds into subdirectory and uses exec (shell command line disappears)
+    let minioScript = minioSubdir.appendingPathComponent("start-minio.sh")
+    let minioBody = """
+    #!/bin/sh
+    cd "\(minioSubdir.path)" || exit 1
+    exec /usr/bin/python3 -u -c "import socket, time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', \(minioPort))); s.listen(5); time.sleep(120)"
+    """
+    try minioBody.write(to: minioScript, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: minioScript.path)
+
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let probe1 = PortProbe()
+    let supervisor1 = ProcessSupervisor(portProbe: probe1, shellPathOverride: "/bin/zsh", shellFlag: "-lc")
+    let store1 = RuntimeStore(
+        preferencesStore: prefsStore,
+        portProbe: probe1,
+        supervisor: supervisor1,
+        composeService: DockerComposeService(runner: StubOfflineDockerRunner())
+    )
+
+    let restProc = SavedProjectProcess(
+        name: "rest-api",
+        command: "./run-local.sh rest-api",
+        workingDirectory: appDir.path,
+        port: nil
+    )
+    let minioProc = SavedProjectProcess(
+        name: "minio",
+        command: "./local-minio/start-minio.sh",
+        workingDirectory: appDir.path,
+        port: nil
+    )
+    let project = store1.createSavedProject(name: "My App", processes: [restProc, minioProc])
+
+    await store1.startProject(id: project.id)
+    for _ in 0..<50 {
+        await store1.refreshNow()
+        if store1.matchingLivePort(for: restProc) != nil && store1.matchingLivePort(for: minioProc) != nil {
+            break
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+
+    let initialRestPort = try #require(store1.matchingLivePort(for: restProc))
+    let initialMinioPort = try #require(store1.matchingLivePort(for: minioProc))
+    #expect(initialRestPort.port == restPort)
+    #expect(initialMinioPort.port == minioPort)
+    #expect(prefsStore.load().savedProcessAttachmentHints[restProc.id.uuidString] != nil)
+    #expect(prefsStore.load().savedProcessAttachmentHints[minioProc.id.uuidString] != nil)
+
+    // 3. Simulate DevBar quit + reopen (fresh RuntimeStore + empty in-memory ProcessSupervisor)
+    // Test Popover-only mode (Console closed) first
+    let probe2 = PortProbe()
+    let supervisor2 = ProcessSupervisor(portProbe: probe2, shellPathOverride: "/bin/zsh", shellFlag: "-lc")
+    let reloadedStore = RuntimeStore(
+        preferencesStore: prefsStore,
+        portProbe: probe2,
+        supervisor: supervisor2,
+        composeService: DockerComposeService(runner: StubOfflineDockerRunner())
+    )
+    await reloadedStore.refreshNow()
+
+    let reloadedProjection = try #require(reloadedStore.popoverProjection.savedProjects.first { $0.id == project.id })
+    #expect(reloadedProjection.runningCount == 2)
+    #expect(reloadedProjection.processes.allSatisfy { $0.isRunning })
+    #expect(reloadedStore.matchingLivePort(for: restProc)?.port == restPort)
+    #expect(reloadedStore.matchingLivePort(for: minioProc)?.port == minioPort)
+    // Omitted from unowned Active Ports in Popover across all tabs
+    for tab in RuntimeTab.allCases {
+        reloadedStore.selectedPopoverTab = tab
+        #expect(!reloadedStore.popoverProjection.historyItems.contains { $0.port == restPort || $0.port == minioPort })
+    }
+    reloadedStore.selectedPopoverTab = .dev
+
+    // Also verify Console Window open mode omits owned processes from Workspaces/Other and routes to .dev
+    reloadedStore.setConsoleWindowOpen(true)
+    await reloadedStore.refreshNow()
+    for tab in RuntimeTab.allCases {
+        reloadedStore.consoleTab = tab
+        let layout = reloadedStore.consoleRuntimeLayout
+        let unownedProcs = (layout.projects + layout.other).flatMap(\.processes)
+        #expect(!unownedProcs.contains { $0.listeningPorts.contains(restPort) || $0.listeningPorts.contains(minioPort) })
+    }
+    reloadedStore.openConsole(forSavedProcess: restProc)
+    #expect(reloadedStore.consoleTab == .dev)
+
+    // 4. Restart re-attached ./run-local.sh rest-api -> kills old tree and starts a new PID
+    let oldRestLeafPID = try #require(reloadedStore.matchingLivePort(for: restProc)?.pid)
+    let oldRestRootPID = reloadedStore.matchingLivePort(for: restProc)?.rootPID
+    await reloadedStore.restartSavedProcess(restProc)
+    for _ in 0..<50 {
+        await reloadedStore.refreshNow()
+        if let port = reloadedStore.matchingLivePort(for: restProc), port.pid != oldRestLeafPID {
+            break
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    let restartedRest = try #require(reloadedStore.matchingLivePort(for: restProc))
+    #expect(restartedRest.pid != oldRestLeafPID)
+    if let oldRoot = oldRestRootPID, oldRoot > 1 {
+        #expect(probe2.inspectProcess(pid: oldRoot) == nil)
+    }
+
+    // 5. Stop full project -> terminates script shell roots and descendants and releases both ports
+    await reloadedStore.stopProject(id: project.id)
+    for _ in 0..<40 {
+        await reloadedStore.refreshNow()
+        if !reloadedStore.hostPorts.contains(where: { $0.port == restPort || $0.port == minioPort }) {
+            break
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    #expect(!reloadedStore.hostPorts.contains(where: { $0.port == restPort || $0.port == minioPort }))
+    #expect(prefsStore.load().savedProcessAttachmentHints.isEmpty)
+
+    // 6. PID-reuse rejection: a persisted hint pointing at a PID with mismatched startTimeMicros / cwd is ignored and cleared
+    struct ReusedPIDProbe: PortProbing {
+        let info: RawProcessInfo
+        func scanListeners() -> [RawPortSample] { [] }
+        func inspectProcess(pid: Int32) -> RawProcessInfo? {
+            pid == info.pid ? info : nil
+        }
+    }
+    let reusedPID: Int32 = 42424
+    let staleHint = SavedProcessAttachmentHint(
+        pid: reusedPID,
+        rootPID: reusedPID,
+        pgid: reusedPID,
+        processStartTimeMicros: 1_700_000_000_000_000,
+        workingDirectory: appDir.path,
+        command: minioProc.command
+    )
+    var reusedPrefs = prefsStore.load()
+    reusedPrefs.savedProcessAttachmentHints[minioProc.id.uuidString] = staleHint
+    try prefsStore.save(reusedPrefs)
+
+    let unrelatedInfo = RawProcessInfo(
+        pid: reusedPID,
+        ppid: 1,
+        pgid: reusedPID,
+        uid: getuid(),
+        name: "Spotify",
+        executablePath: "/Applications/Spotify.app/Contents/MacOS/Spotify",
+        workingDirectory: unrelatedDir.path,
+        commandLine: "/Applications/Spotify.app/Contents/MacOS/Spotify",
+        startTimeMicros: 1_700_000_500_000_000
+    )
+    let reuseStore = RuntimeStore(
+        preferencesStore: prefsStore,
+        portProbe: ReusedPIDProbe(info: unrelatedInfo),
+        composeService: DockerComposeService(runner: StubOfflineDockerRunner())
+    )
+    await reuseStore.refreshNow()
+
+    #expect(reuseStore.matchingLiveProcess(for: minioProc) == nil)
+    let projAfterReuseCheck = try #require(reuseStore.popoverProjection.savedProjects.first { $0.id == project.id })
+    #expect(projAfterReuseCheck.runningCount == 0)
+    #expect(prefsStore.load().savedProcessAttachmentHints[minioProc.id.uuidString] == nil)
+}

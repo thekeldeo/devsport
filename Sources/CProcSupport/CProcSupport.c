@@ -113,6 +113,8 @@ int devbar_pid_snapshot(int32_t pid, devbar_proc_snapshot_t *out_snapshot) {
     out_snapshot->ppid = (int32_t)bsd.pbi_ppid;
     out_snapshot->pgid = (int32_t)bsd.pbi_pgid;
     out_snapshot->uid = (uint32_t)bsd.pbi_uid;
+    out_snapshot->start_time_usec =
+        ((uint64_t)bsd.pbi_start_tvsec * 1000000ULL) + (uint64_t)bsd.pbi_start_tvusec;
 
     if (proc_name(pid, out_snapshot->name, sizeof(out_snapshot->name)) <= 0) {
         strncpy(out_snapshot->name, bsd.pbi_name[0] ? bsd.pbi_name : bsd.pbi_comm, sizeof(out_snapshot->name) - 1);

@@ -194,3 +194,61 @@ import Testing
     let decoded = try JSONDecoder().decode([IgnoredProcessRule].self, from: encoded)
     #expect(decoded == [webRule, containerRule])
 }
+
+@Test func consoleDetailTabAndLogNoteEntrySnapshotConstruction() {
+    #expect(ConsoleDetailTab.allCases == [.logs, .notes])
+    #expect(ConsoleDetailTab.logs.displayName == "Logs")
+    #expect(ConsoleDetailTab.notes.displayName == "Notes")
+
+    let ts = Date(timeIntervalSince1970: 1_700_000_000.123)
+    let captured = Date(timeIntervalSince1970: 1_700_000_005.000)
+    let sessionID = UUID()
+    let logEntry = LogEntry(
+        sequence: 42,
+        timestamp: ts,
+        source: .docker,
+        severity: .error,
+        subsystem: "api.http",
+        category: "request",
+        message: "GET /v1/users {\"status\":500}",
+        targetID: "container:c1",
+        serviceLabel: nil,
+        serviceColorIndex: nil
+    )
+
+    let note = LogNoteEntry(
+        entry: logEntry,
+        capturedAt: captured,
+        serviceLabel: "app/api",
+        serviceColorIndex: 2,
+        sourceSessionID: sessionID,
+        sourceClearEpoch: 3
+    )
+
+    #expect(note.capturedAt == captured)
+    #expect(note.entryTimestamp == ts)
+    #expect(note.formattedTimestamp == logEntry.formattedTimestamp)
+    #expect(note.source == .docker)
+    #expect(note.severity == .error)
+    #expect(note.subsystem == "api.http")
+    #expect(note.category == "request")
+    #expect(note.message == logEntry.message)
+    #expect(note.targetID == "container:c1")
+    #expect(note.serviceLabel == "app/api")
+    #expect(note.serviceColorIndex == 2)
+    #expect(note.annotation == "")
+    #expect(note.expandNestedJSON == true)
+    #expect(note.sourceSessionID == sessionID)
+    #expect(note.sourceClearEpoch == 3)
+    #expect(note.sourceSequence == 42)
+
+    let manual = LogNoteEntry(
+        entryTimestamp: ts,
+        source: .supervised,
+        message: "plain message"
+    )
+    #expect(manual.formattedTimestamp == LogTimestampFormatter.format(ts))
+    #expect(manual.severity == .default)
+    #expect(manual.sourceSequence == nil)
+    #expect(manual.sourceClearEpoch == 0)
+}

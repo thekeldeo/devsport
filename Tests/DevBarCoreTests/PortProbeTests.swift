@@ -57,6 +57,9 @@ import Testing
     #expect(matched.process.workingDirectory == expectedCwd)
     #expect(matched.process.memoryBytes > 0)
     #expect(matched.process.name.lowercased().contains("python"))
+    #expect((matched.process.startTimeMicros ?? 0) > 0)
+    let inspected = probe.inspectProcess(pid: expectedPID)
+    #expect(inspected?.startTimeMicros == matched.process.startTimeMicros)
 }
 
 @Test func portProbeScanAllProcessesIncludesCurrentAndNonListeningChildProcesses() async throws {

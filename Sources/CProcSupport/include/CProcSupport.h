@@ -24,6 +24,7 @@ typedef struct {
     char cwd[1024];
     uint64_t resident_bytes;
     uint64_t total_cpu_ns;
+    uint64_t start_time_usec;
 } devbar_proc_snapshot_t;
 
 typedef struct {
