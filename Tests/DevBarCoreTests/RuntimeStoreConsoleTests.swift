@@ -252,6 +252,27 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
                         imageName: "nginx:alpine",
                         state: "running",
                         publishedPorts: [8080]
+                    ),
+                    ComposeServiceInstance(
+                        containerID: "pg-exited",
+                        serviceName: "postgres-backup",
+                        imageName: "postgres:16-alpine",
+                        state: "exited",
+                        publishedPorts: []
+                    ),
+                    ComposeServiceInstance(
+                        containerID: "pg-restarting",
+                        serviceName: "primary",
+                        imageName: "example/storage:latest",
+                        state: "restarting",
+                        publishedPorts: [5432]
+                    ),
+                    ComposeServiceInstance(
+                        containerID: "worker-exited",
+                        serviceName: "worker",
+                        imageName: "alpine",
+                        state: "exited",
+                        publishedPorts: []
                     )
                 ]
             )
@@ -265,6 +286,15 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
                 imageName: "minio/minio:latest",
                 state: "running",
                 publishedPorts: [9000],
+                workingDirectory: ""
+            ),
+            ConsoleSidebarContainerItem(
+                containerID: "minio-created",
+                projectName: "Standalone",
+                serviceName: "storage-backup",
+                imageName: "minio/minio:latest",
+                state: "created",
+                publishedPorts: [],
                 workingDirectory: ""
             )
         ],
@@ -303,9 +333,10 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     store.consoleTab = .databases
     #expect(store.consoleSavedProjects.isEmpty)
     #expect(store.filteredConsoleProcesses.map(\.pid) == [4822])
-    #expect(Set(store.filteredConsoleContainers.map(\.containerID)) == ["pg-1", "minio-1"])
+    #expect(Set(store.filteredConsoleContainers.map(\.containerID)) == ["pg-1", "pg-restarting", "minio-1"])
     let dbLayout = store.consoleRuntimeLayout
-    #expect(dbLayout.projects.first { $0.title == "web" }?.containers.map(\.containerID) == ["pg-1"])
+    let workspaceDBContainers = dbLayout.projects.first { $0.title == "web" }?.containers ?? []
+    #expect(Set(workspaceDBContainers.map(\.containerID)) == ["pg-1", "pg-restarting"])
     #expect(dbLayout.other.contains { $0.containers.map(\.containerID) == ["minio-1"] })
     #expect((dbLayout.projects + dbLayout.other).flatMap(\.processes).map(\.pid) == [4822])
 
@@ -318,7 +349,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     store.consoleTab = .docker
     #expect(store.consoleSavedProjects.isEmpty)
     #expect(store.filteredConsoleProcesses.map(\.pid) == [4900])
-    #expect(store.filteredConsoleContainers.map(\.serviceName) == ["nginx"])
+    #expect(store.filteredConsoleContainers.map(\.serviceName) == ["nginx", "worker"])
 
     store.consoleSearchQuery = "nginx"
     #expect(store.filteredConsoleProcesses.isEmpty)
@@ -333,6 +364,36 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     #expect(store.filteredConsoleContainers.isEmpty)
     #expect(store.filteredConsoleProcesses.map(\.pid) == [5100])
     #expect(store.consoleRuntimeLayout.other.map(\.title) == ["Figma"])
+}
+
+@MainActor
+@Test func runtimeStoreUntargetedConsoleReopenDefaultsToDevAndKeepsExplicitRouting() {
+    let store = RuntimeStore(
+        preferencesStore: InMemoryConsolePrefsStore(),
+        portProbe: SpyConsolePortProbe(),
+        currentUIDProvider: { 501 }
+    )
+    var openedTabs: [RuntimeTab] = []
+    store.onOpenConsoleWindow = { openedTabs.append(store.consoleTab) }
+    defer { store.onOpenConsoleWindow = nil }
+
+    store.setConsoleWindowOpen(true)
+    store.consoleTab = .other
+    store.openConsoleWindow()
+    #expect(openedTabs == [.other])
+
+    store.setConsoleWindowOpen(false)
+    store.openConsoleWindow()
+    #expect(openedTabs == [.other, .dev])
+
+    let database = ConsoleTarget.container(containerID: "db-1", projectName: "local", serviceName: "postgres")
+    store.openConsole(for: database)
+    #expect(openedTabs == [.other, .dev, .databases])
+    #expect(store.selectedConsoleTarget == database)
+
+    let stack = ComposeStack(projectName: "local", workingDirectory: "/Users/dev/web", status: .stopped)
+    store.openConsole(for: stack)
+    #expect(openedTabs == [.other, .dev, .databases, .docker])
 }
 
 @MainActor
@@ -1438,4 +1499,126 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     #expect(store.displayedLogEntries.isEmpty)
     #expect(store.displayedLogIndex.totalCount == 0)
     store.setConsoleWindowOpen(false)
+}
+
+@MainActor
+@Test func runtimeStoreConsoleNotesCaptureFilterCopyAndSurviveLogLifecycle() async throws {
+    let probe = SpyConsolePortProbe()
+    let unified = MockConsoleUnifiedLogStreamer()
+    let structured = #"request payload={"nested":"{\"city\":\"Hanoi\"}","sql":"SELECT id FROM users WHERE active = true"}"#
+    let start = Date(timeIntervalSince1970: 1_700_000_000)
+    func event(_ offset: TimeInterval, _ message: String) -> UnifiedLogEntryPayload {
+        UnifiedLogEntryPayload(
+            timestamp: start.addingTimeInterval(offset),
+            severity: .info,
+            subsystem: "test.subsystem",
+            message: message
+        )
+    }
+    unified.recentByPID[4821] = [event(2, structured), event(1, "first message"), event(3, "last message")]
+    unified.recentByPID[4822] = [event(1, "another target")]
+    let service = ProcessLogService(portProbe: probe, unifiedLogStreamer: unified, maxEntries: 3, flushInterval: 0.005)
+    let store = RuntimeStore(
+        preferencesStore: InMemoryConsolePrefsStore(),
+        portProbe: probe,
+        processLogService: service,
+        dateProvider: { start }
+    )
+    store.processLogsOnly = false
+    store.setConsoleWindowOpen(true)
+    defer { store.setConsoleWindowOpen(false) }
+    store.openConsole(for: .hostProcess(pid: 4821))
+
+    func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0..<200 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(condition())
+    }
+
+    try await waitUntil { store.displayedLogEntries.count == 3 && unified.hasContinuation(forPID: 4821) }
+    let initialSession = try #require(store.logMetadata.sessionID)
+    let structuredRow = try #require(store.displayedLogEntries.first { $0.message == structured })
+    store.sendLogEntriesToNotes(entrySequenceOverride: structuredRow.sequence)
+    let removed = try #require(store.logNotes.first)
+    #expect(removed.message == structured)
+    #expect(removed.sourceSessionID == initialSession)
+    #expect(removed.capturedAt == start)
+    #expect(removed.serviceLabel == store.logMetadata.targets.first?.serviceLabel)
+    #expect(removed.subsystem == "test.subsystem")
+    #expect(store.consoleDetailTab == .logs)
+    #expect(store.expandedStructuredLogEntryIDs.isEmpty)
+    store.sendLogEntriesToNotes(entrySequenceOverride: structuredRow.sequence)
+    #expect(store.logNotes.count == 1)
+    store.deleteLogNote(id: removed.id)
+    #expect(store.logNotes.isEmpty)
+
+    store.selectedLogEntryIDs = Set(store.displayedLogEntries.map(\.sequence))
+    store.sendLogEntriesToNotes()
+    #expect(store.logNotes.map(\.message) == ["first message", structured, "last message"])
+    store.sendLogEntriesToNotes()
+    #expect(store.logNotes.count == 3)
+    let note = try #require(store.logNotes.first { $0.message == structured })
+    #expect(note.id != removed.id)
+    try await waitUntil { store.structuredLogNote(note.id) != nil }
+    let content = try #require(store.structuredLogNote(note.id))
+    let nested = try #require(content.nestedJSON)
+    let sql = try #require(content.parsed.embeddedSQLFields.first)
+    #expect(RuntimeStore.formattedLogNotePayload(note, content: content, raw: false) == nested.formatted)
+    #expect(RuntimeStore.formattedLogNotePayload(note, content: content, raw: true) == content.parsed.rawPayload)
+    #expect(RuntimeStore.formattedLogNotePayload(note, content: content, raw: false, fieldIndex: 0) == sql.formattedPayload)
+    #expect(RuntimeStore.formattedLogNotePayload(note, content: content, raw: true, fieldIndex: 0) == sql.rawPayload)
+    #expect(RuntimeStore.formattedLogNotePayload(note, content: content, raw: false, fieldIndex: 1) == nil)
+    #expect(store.formattedLogNoteLine(note).hasSuffix(structured))
+    let plain = try #require(store.logNotes.first)
+    #expect(RuntimeStore.formattedLogNotePayload(plain, content: nil, raw: true) == "first message")
+
+    let oldSelection = store.selectedConsoleItems
+    let oldRows = store.displayedLogEntries
+    store.isLogTailPaused = true
+    store.logSearchMode = .find
+    store.logSearchQuery = "message"
+    store.consoleDetailTab = .notes
+    store.updateLogNoteAnnotation(id: note.id, annotation: "Inspect SQL later")
+    store.toggleLogNoteNestedJSONExpansion(id: note.id)
+    let edited = try #require(store.logNotes.first { $0.id == note.id })
+    #expect(RuntimeStore.formattedLogNotePayload(edited, content: content, raw: false) == content.parsed.formattedPayload)
+    store.notesSearchQuery = "inspect SQL"
+    #expect(store.filteredLogNotes == [edited])
+    store.notesSearchQuery = sql.formattedPayload
+    #expect(store.filteredLogNotes == [edited])
+    store.consoleDetailTab = .logs
+    #expect(store.selectedConsoleItems == oldSelection)
+    #expect(store.logSearchQuery == "message")
+    #expect(store.isLogTailPaused)
+    try await waitUntil { !store.isLogSearchPending }
+    #expect(store.displayedLogEntries == oldRows)
+
+    for i in 4...7 { unified.emit(.entry(event(Double(i), "rollover \(i)")), forPID: 4821) }
+    try await waitUntil { store.logSession.entries.last?.message == "rollover 7" }
+    #expect(!store.logSession.entries.contains(structuredRow))
+    #expect(store.logNotes.contains(edited))
+    let previousEpoch = store.logSession.clearEpoch
+    store.clearConsoleLogs()
+    try await waitUntil { store.logSession.clearEpoch != previousEpoch }
+    #expect(store.logNotes.contains(edited))
+    unified.emit(.entry(event(8, "after Clear")), forPID: 4821)
+    try await waitUntil { store.displayedLogEntries.last?.message == "after Clear" }
+    store.sendLogEntriesToNotes(entrySequenceOverride: store.displayedLogEntries.last?.sequence)
+    #expect(store.logNotes.last?.sourceClearEpoch == previousEpoch + 1)
+    #expect(store.logNotes.last?.sourceSessionID == initialSession)
+
+    store.consoleDetailTab = .notes
+    store.openConsole(for: .hostProcess(pid: 4822))
+    #expect(store.consoleDetailTab == .logs)
+    try await waitUntil { store.displayedLogEntries.last?.message == "another target" }
+    store.sendLogEntriesToNotes(entrySequenceOverride: store.displayedLogEntries.last?.sequence)
+    #expect(store.logNotes.last?.sourceSessionID != initialSession)
+    #expect(store.logNotes.contains(edited))
+    #expect(store.filteredLogNotes == [edited])
+    store.clearLogNotes()
+    #expect(store.logNotes.isEmpty)
+    #expect(store.structuredLogNote(note.id) == nil)
+    #expect(store.displayedLogEntries.last?.message == "another target")
 }

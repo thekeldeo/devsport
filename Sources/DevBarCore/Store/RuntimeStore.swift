@@ -368,6 +368,11 @@ public final class RuntimeStore {
     public var searchScrollRequestToken: Int = 0
     public var aiExportStatusMessage: String? = nil
 
+    public var consoleDetailTab: ConsoleDetailTab = .logs
+    public private(set) var logNotes: [LogNoteEntry] = []
+    public var notesSearchQuery = ""
+    private var logNoteStructuredCache = LogNoteStructuredCache()
+
     public var onOpenConsoleWindow: (@MainActor () -> Void)?
 
     public private(set) var preferences: AppPreferences { didSet { consoleSidebarVersion &+= 1 } }
@@ -2717,6 +2722,7 @@ public final class RuntimeStore {
     }
 
     public func openConsole(forSavedProcess process: SavedProjectProcess) {
+        consoleDetailTab = .logs
         if let project = preferences.savedProjects.first(where: { $0.processes.contains(where: { $0.id == process.id }) }) {
             let groupID = RuntimeGroupID.savedProject(id: project.id)
             if !isGroupExpanded(groupID, kind: .project) {
@@ -2724,7 +2730,7 @@ public final class RuntimeStore {
             }
             consoleTab = .dev
             selectedConsoleItems = [.savedProcess(projectID: project.id, processID: process.id)]
-            openConsoleWindow()
+            showConsoleWindow()
             return
         }
         if let livePort = matchingLivePort(for: process) {
@@ -2738,7 +2744,7 @@ public final class RuntimeStore {
             openConsole(for: .hostProcess(pid: liveProc.pid))
         } else {
             consoleTab = .dev
-            openConsoleWindow()
+            showConsoleWindow()
         }
     }
 
@@ -2862,6 +2868,7 @@ public final class RuntimeStore {
     }
 
     public func openConsole(forHistoryRow row: HistoryRowProjection) {
+        consoleDetailTab = .logs
         if let port = row.livePort {
             openConsole(for: port)
         } else if let sup = row.supervisedProcess, let pid = sup.pid, pid > 0 {
@@ -2883,7 +2890,7 @@ public final class RuntimeStore {
                     commandLine: row.command
                 ) ? .databases : .dev
             }
-            openConsoleWindow()
+            showConsoleWindow()
         }
     }
 
@@ -3796,6 +3803,13 @@ public final class RuntimeStore {
     // MARK: - Console Window Actions & Projections
 
     public func openConsoleWindow() {
+        if !isConsoleWindowOpen {
+            consoleTab = .dev
+        }
+        showConsoleWindow()
+    }
+
+    private func showConsoleWindow() {
         ConsoleTrace.event("Open")
         onOpenConsoleWindow?()
     }
@@ -3864,6 +3878,7 @@ public final class RuntimeStore {
     }
 
     public func openConsole(for target: ConsoleTarget) {
+        consoleDetailTab = .logs
         ConsoleTrace.event("OpenTarget")
         if let targetTab = inferredConsoleTab(for: target) {
             consoleTab = targetTab
@@ -3942,11 +3957,13 @@ public final class RuntimeStore {
                 )
             }
         case .databases:
-            return allConsoleContainers.filter {
-                PortClassifier.isDatabaseContainer(
-                    serviceName: $0.serviceName,
-                    imageName: $0.imageName,
-                    publishedPorts: $0.publishedPorts
+            return allConsoleContainers.filter { container in
+                let state = container.state.lowercased()
+                guard state == "running" || state == "restarting" else { return false }
+                return PortClassifier.isDatabaseContainer(
+                    serviceName: container.serviceName,
+                    imageName: container.imageName,
+                    publishedPorts: container.publishedPorts
                 )
             }
         case .dev, .other:
@@ -4026,6 +4043,7 @@ public final class RuntimeStore {
     }
 
     public func openConsole(for port: ListeningPort) {
+        consoleDetailTab = .logs
         if savedProjectOwnedPortIDs().contains(port.id) {
             consoleTab = .dev
         } else {
@@ -4045,11 +4063,12 @@ public final class RuntimeStore {
         } else if port.pid > 0 {
             openConsole(for: .hostProcess(pid: port.pid))
         } else {
-            openConsoleWindow()
+            showConsoleWindow()
         }
     }
 
     public func openConsole(for stack: ComposeStack, service: ComposeServiceInstance? = nil) {
+        consoleDetailTab = .logs
         if let targetService = service ?? stack.services.first {
             consoleTab = PortClassifier.isDatabaseContainer(
                 serviceName: targetService.serviceName,
@@ -4065,7 +4084,7 @@ public final class RuntimeStore {
             )
         } else {
             consoleTab = .docker
-            openConsoleWindow()
+            showConsoleWindow()
         }
     }
 
@@ -5005,6 +5024,146 @@ public final class RuntimeStore {
         await refreshNow()
     }
 
+    // MARK: - Log Notes
+
+    public func sendLogEntriesToNotes(entrySequenceOverride: UInt64? = nil) {
+        guard consoleDetailTab == .logs else { return }
+        let selected = entrySequenceOverride.map { Set([$0]) } ?? selectedLogEntryIDs
+        guard !selected.isEmpty else { return }
+
+        let sessionID = logMetadata.sessionID
+        let epoch = logMetadata.clearEpoch
+        var capturedSequences = Set(logNotes.compactMap { note in
+            note.sourceSessionID == sessionID && note.sourceClearEpoch == epoch ? note.sourceSequence : nil
+        })
+        let entries = displayedLogEntries.filter { selected.contains($0.sequence) }.sorted {
+            ($0.timestamp, $0.sequence) < ($1.timestamp, $1.sequence)
+        }
+        let capturedAt = dateProvider()
+        let targets = logMetadata.targets
+        let notes = entries.compactMap { entry -> LogNoteEntry? in
+            guard capturedSequences.insert(entry.sequence).inserted else { return nil }
+            let target = targets.first { $0.targetID == entry.targetID }
+            return LogNoteEntry(
+                entry: entry,
+                capturedAt: capturedAt,
+                serviceLabel: entry.serviceLabel ?? target?.serviceLabel,
+                serviceColorIndex: entry.serviceColorIndex ?? target?.colorIndex,
+                sourceSessionID: sessionID,
+                sourceClearEpoch: epoch
+            )
+        }
+        guard !notes.isEmpty else { return }
+        logNotes.append(contentsOf: notes)
+        prepareStructuredLogNotes(notes)
+    }
+
+    public func updateLogNoteAnnotation(id: UUID, annotation: String) {
+        guard let index = logNotes.firstIndex(where: { $0.id == id }) else { return }
+        logNotes[index].annotation = annotation
+    }
+
+    public func toggleLogNoteNestedJSONExpansion(id: UUID) {
+        guard let index = logNotes.firstIndex(where: { $0.id == id }) else { return }
+        logNotes[index].expandNestedJSON.toggle()
+    }
+
+    public func deleteLogNote(id: UUID) {
+        logNotes.removeAll { $0.id == id }
+        logNoteStructuredCache.values.removeValue(forKey: id)
+    }
+
+    public func clearLogNotes() {
+        logNotes.removeAll()
+        logNoteStructuredCache.values.removeAll()
+    }
+
+    public var filteredLogNotes: [LogNoteEntry] {
+        let query = notesSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return logNotes }
+        return logNotes.filter { note in
+            let content = structuredLogNote(note.id)
+            let metadata = [
+                note.message, note.serviceLabel, note.source.displayName, note.source.shortBadgeLabel,
+                note.subsystem, note.category, note.annotation, note.severity.displayName,
+                note.formattedTimestamp, content?.parsed.formattedPayload, content?.nestedJSON?.formatted
+            ]
+            return metadata.contains { $0?.localizedCaseInsensitiveContains(query) == true }
+                || content?.parsed.embeddedSQLFields.contains {
+                    $0.formattedPayload.localizedCaseInsensitiveContains(query)
+                } == true
+        }
+    }
+
+    public nonisolated func formattedLogNoteLine(_ note: LogNoteEntry) -> String {
+        let service = note.serviceLabel.map { " [\($0)]" } ?? ""
+        return "[\(note.formattedTimestamp)]\(service) [\(note.source.shortBadgeLabel)] [\(note.severity.displayName)] \(note.message)"
+    }
+
+    public func copyLogNoteFullLine(_ note: LogNoteEntry) {
+        copyPrepared { self.formattedLogNoteLine(note) }
+    }
+
+    public func copyAllLogNotes() {
+        let notes = logNotes
+        guard !notes.isEmpty else { return }
+        copyPrepared { notes.map { self.formattedLogNoteLine($0) }.joined(separator: "\n") }
+    }
+
+    public func copyLogNoteFormatted(_ note: LogNoteEntry) {
+        copyLogNotePayload(note, raw: false)
+    }
+
+    public func copyLogNoteRaw(_ note: LogNoteEntry) {
+        copyLogNotePayload(note, raw: true)
+    }
+
+    public func copyLogNoteSQL(_ note: LogNoteEntry, fieldIndex: Int, raw: Bool = false) {
+        copyLogNotePayload(note, raw: raw, fieldIndex: fieldIndex)
+    }
+
+    private func copyLogNotePayload(_ note: LogNoteEntry, raw: Bool, fieldIndex: Int? = nil) {
+        let cached = logNoteStructuredCache.values[note.id]
+        copyPrepared {
+            let content = cached ?? LogNoteStructuredContent.parse(note.message)
+            return Self.formattedLogNotePayload(note, content: content, raw: raw, fieldIndex: fieldIndex)
+        }
+    }
+
+    nonisolated static func formattedLogNotePayload(
+        _ note: LogNoteEntry,
+        content: LogNoteStructuredContent?,
+        raw: Bool,
+        fieldIndex: Int? = nil
+    ) -> String? {
+        if let fieldIndex {
+            guard let fields = content?.parsed.embeddedSQLFields, fields.indices.contains(fieldIndex) else {
+                return nil
+            }
+            return raw ? fields[fieldIndex].rawPayload : fields[fieldIndex].formattedPayload
+        }
+        guard let content else { return note.message }
+        if raw { return content.parsed.rawPayload }
+        return (note.expandNestedJSON ? content.nestedJSON?.formatted : nil) ?? content.parsed.formattedPayload
+    }
+
+    public func structuredLogNote(_ id: UUID) -> LogNoteStructuredContent? {
+        logNoteStructuredCache.values[id] ?? nil
+    }
+
+    private func prepareStructuredLogNotes(_ notes: [LogNoteEntry]) {
+        Task { [weak self] in
+            let prepared = await Task.detached(priority: .userInitiated) {
+                LogNoteStructuredCache.prepare(notes)
+            }.value
+            guard let self else { return }
+            let retainedIDs = Set(self.logNotes.map(\.id))
+            self.logNoteStructuredCache.values.merge(prepared.filter { retainedIDs.contains($0.key) }) {
+                _, latest in latest
+            }
+        }
+    }
+
     public func formattedSingleLogLine(_ entry: LogEntry) -> String {
         formatLogEntriesForClipboard([entry], includeMetadata: true)
     }
@@ -5385,6 +5544,17 @@ public final class RuntimeStore {
                 await self.refreshNow()
             }
         }
+    }
+}
+
+private struct LogNoteStructuredCache {
+    // A nil value records that parsing finished and the note is plain text.
+    var values: [UUID: LogNoteStructuredContent?] = [:]
+
+    static func prepare(_ notes: [LogNoteEntry]) -> [UUID: LogNoteStructuredContent?] {
+        Dictionary(uniqueKeysWithValues: notes.map { note in
+            (note.id, LogNoteStructuredContent.parse(note.message))
+        })
     }
 }
 

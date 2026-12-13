@@ -111,11 +111,20 @@ final class PagedLogView: NSScrollView {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-           event.charactersIgnoringModifiers == "c", !state.selection.isEmpty,
-           (window?.firstResponder === self || window?.firstResponder === canvas) {
-            state.store.copyDisplayedLogs(.selected)
-            return true
+        if state.store.consoleDetailTab == .logs, !state.store.selectedLogEntryIDs.isEmpty {
+            let responder = window?.firstResponder
+            let viewportFocused = responder === self || responder === canvas
+            let fieldEditorFocused = (responder as? NSTextView)?.isDescendant(of: canvas) == true
+            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            if viewportFocused, modifiers == .command, key == "c" {
+                state.store.copyDisplayedLogs(.selected)
+                return true
+            }
+            if viewportFocused || fieldEditorFocused, modifiers == [.command, .shift], key == "n" {
+                state.store.sendLogEntriesToNotes()
+                return true
+            }
         }
         return super.performKeyEquivalent(with: event)
     }

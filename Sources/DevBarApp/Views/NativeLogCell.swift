@@ -13,13 +13,58 @@ private final class RowMenuItem: NSMenuItem {
     @objc private func invoke() { performAction() }
 }
 
-private final class MessageField: NSTextField {
+private final class MessageFieldEditor: NSTextView {
+    weak var messageField: MessageField?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
-        (superview as? NativeLogCell)?.select(event)
-        if !event.modifierFlags.contains(.command) && !event.modifierFlags.contains(.shift) {
-            super.mouseDown(with: event)
-        }
+        if messageField?.selectRow(with: event) == true { return }
+        super.mouseDown(with: event)
     }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let textMenu = super.menu(for: event)
+        guard let row = messageField?.superview as? NativeLogCell else { return textMenu }
+        let menu = textMenu ?? NSMenu()
+        row.addLogActions(to: menu)
+        return menu
+    }
+}
+
+private final class MessageCell: NSTextFieldCell {
+    private lazy var editor: MessageFieldEditor = {
+        let editor = MessageFieldEditor(frame: .zero)
+        editor.isFieldEditor = true
+        return editor
+    }()
+
+    override func fieldEditor(for controlView: NSView) -> NSTextView? {
+        editor.messageField = controlView as? MessageField
+        return editor
+    }
+}
+
+private final class MessageField: NSTextField {
+    override class var cellClass: AnyClass? {
+        get { MessageCell.self }
+        set {}
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if selectRow(with: event) { return }
+        super.mouseDown(with: event)
+    }
+
+    // Let AppKit handle text selection on ordinary clicks. Modifier clicks extend the row selection.
+    func selectRow(with event: NSEvent) -> Bool {
+        let extendingRows = !event.modifierFlags.intersection([.command, .shift]).isEmpty
+        (superview as? NativeLogCell)?.select(event, focusViewport: extendingRows)
+        return extendingRows
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? { superview?.menu(for: event) }
 }
 
@@ -87,6 +132,7 @@ final class NativeLogCell: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     func recycle() {
+        endMessageSelection()
         pending?.cancel()
         value = nil
         message.isHidden = true
@@ -105,7 +151,11 @@ final class NativeLogCell: NSView {
         #endif
         self.width = width
         isHidden = false
-        let changed = value != row
+        let changesEntry = value?.entry.sequence != row.entry.sequence
+        let changesMessage = changesEntry || value?.isExpanded != row.isExpanded
+            || value?.showServiceBadge != row.showServiceBadge || value?.searchQuery != row.searchQuery
+            || value?.activeMessageMatch != row.activeMessageMatch
+        if changesEntry || row.isExpanded { endMessageSelection() }
         value = row
         if row.isExpanded {
             pending?.cancel()
@@ -125,7 +175,8 @@ final class NativeLogCell: NSView {
         hosted = nil
         message.isHidden = false
         let entry = row.entry
-        if changed {
+        // Updating selection alone must not replace the field's text and unset its selected range.
+        if changesMessage {
             pending?.cancel()
             info = nil
             let title = NSMutableAttributedString()
@@ -229,13 +280,21 @@ final class NativeLogCell: NSView {
         header?.draw(in: NSRect(x: 5, y: 3, width: max(0, badge.frame.minX-5), height: 16))
     }
 
-    func select(_ event: NSEvent) {
-        window?.makeFirstResponder(enclosingScrollView?.documentView)
+    private func endMessageSelection() {
+        if message.currentEditor() != nil {
+            window?.makeFirstResponder(enclosingScrollView?.documentView)
+        }
+    }
+
+    func select(_ event: NSEvent, focusViewport: Bool = true) {
+        if focusViewport { window?.makeFirstResponder(enclosingScrollView?.documentView) }
         guard let value else { return }
         value.store.selectLogEntry(value.entry.sequence,
             isCommandPressed: event.modifierFlags.contains(.command),
             isShiftPressed: event.modifierFlags.contains(.shift))
     }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) { select(event) }
 
     @objc private func expand(_ sender: NSButton) {
@@ -244,9 +303,17 @@ final class NativeLogCell: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard let row = value else { return nil }
-        let entry = row.entry, store = row.store
         let menu = NSMenu()
+        addLogActions(to: menu)
+        return menu.items.isEmpty ? nil : menu
+    }
+
+    func addLogActions(to menu: NSMenu) {
+        guard let row = value else { return }
+        let entry = row.entry, store = row.store
+        if !menu.items.isEmpty, menu.items.last?.isSeparatorItem == false {
+            menu.addItem(.separator())
+        }
         menu.addItem(RowMenuItem("Copy Message") { copyStringToPasteboard(entry.message) })
         menu.addItem(RowMenuItem("Copy Full Line") { copyStringToPasteboard(store.formattedSingleLogLine(entry)) })
         if let info {
@@ -268,6 +335,10 @@ final class NativeLogCell: NSView {
             menu.addItem(RowMenuItem("Copy Selected") { store.copyDisplayedLogs(.selected) })
         }
         let override = store.selectedLogEntryIDs.contains(entry.sequence) ? nil : entry.sequence
+        let count = store.selectedLogEntryIDs.count
+        let notesTitle = override == nil && count > 1 ? "Send \(count) Selected to Notes" : "Send to Notes"
+        menu.addItem(.separator())
+        menu.addItem(RowMenuItem(notesTitle) { store.sendLogEntriesToNotes(entrySequenceOverride: override) })
         let submenu = NSMenu()
         submenu.addItem(RowMenuItem("Copy for AI") { store.exportDisplayedLogs(entrySequenceOverride: override) })
         for agent in store.installedAICLIs {
@@ -276,6 +347,5 @@ final class NativeLogCell: NSView {
             })
         }
         menu.addItem(withTitle: "Send to AI...", action: nil, keyEquivalent: "").submenu = submenu
-        return menu
     }
 }

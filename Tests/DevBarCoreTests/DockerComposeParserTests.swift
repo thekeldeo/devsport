@@ -92,3 +92,22 @@ import Testing
     #expect(stoppedNginx.publishedPorts.isEmpty)
     #expect(stoppedNginx.state == "exited")
 }
+
+@Test func dockerComposeParserReportsTransitionsWithoutPublishingInactivePorts() throws {
+    let fixture = """
+    {"ID":"a1","Labels":"com.docker.compose.project=api,com.docker.compose.project.working_dir=/tmp/api,com.docker.compose.service=web","Ports":"127.0.0.1:8080->80/tcp","State":"running"}
+    {"ID":"a2","Labels":"com.docker.compose.project=api,com.docker.compose.project.working_dir=/tmp/api,com.docker.compose.service=worker","Ports":"127.0.0.1:5432->5432/tcp","State":"restarting"}
+    {"ID":"b1","Labels":"com.docker.compose.project=search,com.docker.compose.project.working_dir=/tmp/search,com.docker.compose.service=search","Ports":"127.0.0.1:9200->9200/tcp","State":"removing"}
+    {"ID":"c1","Labels":"com.docker.compose.project=stopped,com.docker.compose.project.working_dir=/tmp/stopped,com.docker.compose.service=old","Ports":"127.0.0.1:8081->80/tcp","State":"exited"}
+    {"ID":"d1","Labels":"","Names":"standalone","Ports":"127.0.0.1:6379->6379/tcp","State":"restarting"}
+    """
+
+    let snapshot = DockerComposeParser.parseDockerPSJSONLines(fixture, repositories: [])
+    let restartingStack = try #require(snapshot.stacks.first { $0.projectName == "api" })
+    #expect(restartingStack.status == .transitioning)
+    #expect(restartingStack.services.first { $0.serviceName == "worker" }?.publishedPorts == [5432])
+    #expect(snapshot.stacks.first { $0.projectName == "search" }?.status == .transitioning)
+    #expect(snapshot.stacks.first { $0.projectName == "stopped" }?.status == .stopped)
+    #expect(snapshot.standaloneContainers.first?.publishedPorts == [6379])
+    #expect(snapshot.ports.map(\.port) == [8080])
+}

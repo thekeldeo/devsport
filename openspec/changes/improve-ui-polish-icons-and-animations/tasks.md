@@ -26,3 +26,8 @@
 
 - [x] 5.1 Run `./scripts/run-tests.sh` and `./scripts/bundle-app.sh` and verify the full unit test suite and `.app` bundle build complete with zero errors.
 - [ ] 5.2 Inspect `build/DevBar.app` in Light Mode, Dark Mode, and Reduce Motion: verify hover highlights and balanced pointing-hand cursors (including closing the Popover while hovering), Popover and Console right-click menus (`Edit Process...` single-process editing and `"Edit Full Project..."`), animated `Starting...`/`Stopping...`/`Updating...` states, animated Refresh indicator, `"Attaching to log stream..."` loading feedback, and recognizable icons across runtimes, package managers, tools, databases, and fallbacks.
+
+## 6. Verification Follow-ups
+
+- [x] 6.1 Expose project export and deletion in the single Saved Process context menu and stopped Saved Process detail header, using the existing project actions and distinguishing project deletion from process removal.
+- [x] 6.2 Show the animated Updating status for busy or transitioning Compose stacks in the Console, including groups rendered as a flat container row, using the existing stack state and shared transition indicator.

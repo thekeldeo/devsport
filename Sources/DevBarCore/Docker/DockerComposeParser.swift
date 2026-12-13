@@ -139,7 +139,7 @@ public enum DockerComposeParser {
             let labels = parseLabels(row.Labels ?? "")
             let state = (row.State ?? (row.Status?.lowercased().hasPrefix("up") == true ? "running" : "stopped")).lowercased()
             let isRunning = (state == "running")
-            let publishedPorts = isRunning ? parsePublishedTCPPorts(row.Ports ?? "") : []
+            let publishedPorts = (isRunning || state == "restarting") ? parsePublishedTCPPorts(row.Ports ?? "") : []
             let rawImage = row.Image?.trimmingCharacters(in: .whitespacesAndNewlines)
             let imageName = (rawImage?.isEmpty == false) ? rawImage : nil
 
@@ -213,7 +213,9 @@ public enum DockerComposeParser {
             let match = matchWorkspace(forWorkingDirectory: group.workingDir, in: repositories)
             let runningCount = group.services.filter { $0.state == "running" }.count
             let status: ComposeStack.Status
-            if runningCount == 0 {
+            if group.services.contains(where: { $0.state == "restarting" || $0.state == "removing" }) {
+                status = .transitioning
+            } else if runningCount == 0 {
                 status = .stopped
             } else if runningCount == group.services.count {
                 status = .running

@@ -41,8 +41,44 @@ struct ProcessConsoleWindowView: View {
 
     // MARK: - Detail Console
 
-    @ViewBuilder
     private var detailView: some View {
+        let showingNotes = store.consoleDetailTab == .notes
+        let noteCount = store.logNotes.count
+        return VStack(spacing: 0) {
+            HStack {
+                Picker("Console detail", selection: $store.consoleDetailTab) {
+                    Text(ConsoleDetailTab.logs.displayName).tag(ConsoleDetailTab.logs)
+                    Text(noteCount == 0 ? ConsoleDetailTab.notes.displayName : "Notes (\(noteCount))")
+                        .accessibilityLabel(noteCount == 0 ? "Notes" : "Notes, \(noteCount) saved")
+                        .tag(ConsoleDetailTab.notes)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            Divider()
+            ZStack {
+                // Keep the native viewport mounted so its paused scroll position survives tab switches.
+                logDetail
+                    .opacity(showingNotes ? 0 : 1)
+                    .allowsHitTesting(!showingNotes)
+                    .accessibilityHidden(showingNotes)
+                    .disabled(showingNotes)
+
+                if showingNotes {
+                    ConsoleLogNotesView(store: store)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var logDetail: some View {
         if store.selectedConsoleItems.count >= 2 {
             multiSelectionDetailView(items: store.selectedConsoleItems)
         } else if let target = store.selectedConsoleTarget {
@@ -168,6 +204,16 @@ struct ProcessConsoleWindowView: View {
                         store.openEditProject(id: project.id)
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .pointingHandOnHover()
+
+                    Menu("Project Actions") {
+                        savedProjectFileActions(
+                            export: { exportMprocsYAML(for: project) },
+                            delete: { store.deleteSavedProject(id: project.id) }
+                        )
+                    }
+                    .menuStyle(.borderedButton)
                     .controlSize(.small)
                     .pointingHandOnHover()
 
@@ -737,6 +783,16 @@ struct ProcessConsoleWindowView: View {
 
 // MARK: - Shared Helpers
 
+@ViewBuilder
+private func savedProjectFileActions(
+    export: @escaping () -> Void,
+    delete: @escaping () -> Void
+) -> some View {
+    Button("Export mprocs.yaml...", action: export)
+    Divider()
+    Button("Delete Project", role: .destructive, action: delete)
+}
+
 func copyStringToPasteboard(_ text: String) {
     let pasteboard = NSPasteboard.general
     pasteboard.clearContents()
@@ -1017,6 +1073,11 @@ private struct ConsoleSidebarView: View {
                 .padding(.horizontal, 8)
                 .frame(maxHeight: .infinity, alignment: .top)
             } else {
+                let updatingContainerIDs = Set(
+                    store.activeComposeStacks
+                        .filter { store.displayState(forComposeStack: $0) == .updating }
+                        .flatMap { $0.services.map(\.containerID) }
+                )
                 List(selection: $store.selectedConsoleItems) {
                     if !savedProjects.isEmpty {
                         Section {
@@ -1034,7 +1095,11 @@ private struct ConsoleSidebarView: View {
                     if !layout.projects.isEmpty {
                         Section {
                             ForEach(layout.projects) { group in
-                                sidebarGroupRows(group, queryActive: expandMatches)
+                                sidebarGroupRows(
+                                    group,
+                                    queryActive: expandMatches,
+                                    updatingContainerIDs: updatingContainerIDs
+                                )
                             }
                         } header: {
                             Text("Workspaces")
@@ -1047,7 +1112,11 @@ private struct ConsoleSidebarView: View {
                     if !layout.other.isEmpty {
                         Section {
                             ForEach(layout.other) { group in
-                                sidebarGroupRows(group, queryActive: expandMatches)
+                                sidebarGroupRows(
+                                    group,
+                                    queryActive: expandMatches,
+                                    updatingContainerIDs: updatingContainerIDs
+                                )
                             }
                         } header: {
                             Text("Other")
@@ -1431,12 +1500,20 @@ private struct ConsoleSidebarView: View {
     }
 
     @ViewBuilder
-    private func sidebarGroupRows(_ group: RuntimeGroup, queryActive: Bool) -> some View {
+    private func sidebarGroupRows(
+        _ group: RuntimeGroup,
+        queryActive: Bool,
+        updatingContainerIDs: Set<String>
+    ) -> some View {
         if group.shouldFlattenInConsoleSidebar {
             if let container = group.containers.first {
                 let groupContext = flattenedGroupContext(for: group, workingDirectory: container.workingDirectory)
                 let item = container.target.sidebarItem
-                containerSidebarRow(container, groupContext: groupContext)
+                containerSidebarRow(
+                    container,
+                    isUpdating: updatingContainerIDs.contains(container.containerID),
+                    groupContext: groupContext
+                )
                     .tag(item)
                     .contextMenu {
                         liveItemsContextMenu(for: item)
@@ -1460,7 +1537,12 @@ private struct ConsoleSidebarView: View {
                 queryActive: queryActive
             )
 
-            selectableGroupHeader(group, itemCount: itemCount, isExpanded: isExpanded)
+            selectableGroupHeader(
+                group,
+                itemCount: itemCount,
+                isExpanded: isExpanded,
+                isUpdating: group.containers.contains { updatingContainerIDs.contains($0.containerID) }
+            )
                 .draggable(dragPayload(forGroup: group))
                 .contextMenu {
                     liveItemsContextMenu(forItems: effectiveContextItems(forGroup: group))
@@ -1471,6 +1553,7 @@ private struct ConsoleSidebarView: View {
                     let item = container.target.sidebarItem
                     containerSidebarRow(
                         container,
+                        isUpdating: updatingContainerIDs.contains(container.containerID),
                         groupContext: expandedSubfolderContext(for: group, workingDirectory: container.workingDirectory)
                     )
                         .padding(.leading, 14)
@@ -1500,7 +1583,8 @@ private struct ConsoleSidebarView: View {
     private func selectableGroupHeader(
         _ group: RuntimeGroup,
         itemCount: Int,
-        isExpanded: Bool
+        isExpanded: Bool,
+        isUpdating: Bool
     ) -> some View {
         let selectionState = store.consoleGroupSelectionState(group)
         return HStack(spacing: 6) {
@@ -1558,6 +1642,11 @@ private struct ConsoleSidebarView: View {
             .buttonStyle(.borderless)
             .pointingHandOnHover()
             .help("Select all \(itemCount) items in \(group.title) (Cmd/Shift-click to add or toggle)")
+
+            if isUpdating {
+                RuntimeStatus(state: .updating, showTransitionLabel: true)
+                    .fixedSize()
+            }
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 3)
@@ -1577,6 +1666,7 @@ private struct ConsoleSidebarView: View {
 
     private func containerSidebarRow(
         _ item: ConsoleSidebarContainerItem,
+        isUpdating: Bool,
         groupContext: FlattenedGroupContext? = nil
     ) -> some View {
         let isIgnored = store.isIgnored(item)
@@ -1599,9 +1689,14 @@ private struct ConsoleSidebarView: View {
                         .foregroundStyle(Color.orange)
                 }
                 Spacer()
-                Text(item.state)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if isUpdating {
+                    RuntimeStatus(state: .updating, showTransitionLabel: true)
+                        .fixedSize()
+                } else {
+                    Text(item.state)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             HStack(spacing: 6) {
                 if let groupContext {
@@ -1849,13 +1944,10 @@ private struct ConsoleSidebarView: View {
         Button("Edit Project...") {
             store.openEditProject(id: project.id)
         }
-        Button("Export mprocs.yaml...") {
-            onExportMprocs(project)
-        }
-        Divider()
-        Button("Delete Project", role: .destructive) {
-            store.deleteSavedProject(id: project.id)
-        }
+        savedProjectFileActions(
+            export: { onExportMprocs(project) },
+            delete: { store.deleteSavedProject(id: project.id) }
+        )
     }
 
     @ViewBuilder
@@ -1888,6 +1980,10 @@ private struct ConsoleSidebarView: View {
             Button("Edit Project...") {
                 store.openEditProject(id: project.id)
             }
+            savedProjectFileActions(
+                export: { onExportMprocs(project) },
+                delete: { store.deleteSavedProject(id: project.id) }
+            )
         } else {
             if !summary.stoppedSavedRefs.isEmpty {
                 Button("Start") {
@@ -2180,6 +2276,18 @@ private struct ConsoleFilterToolbarView: View {
                 .disabled(!store.hasDisplayedRows)
                 .pointingHandOnHover(store.hasDisplayedRows)
 
+                let canSendToNotes = store.consoleDetailTab == .logs && !store.selectedLogEntryIDs.isEmpty
+                Button {
+                    store.sendLogEntriesToNotes()
+                } label: {
+                    Label("Send to Notes", systemImage: "note.text")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(!canSendToNotes)
+                .pointingHandOnHover(canSendToNotes)
+
                 Menu {
                     Button {
                         store.exportDisplayedLogs()
@@ -2226,6 +2334,281 @@ private struct ConsoleFilterToolbarView: View {
                 .disabled(!store.hasLogEntries)
                 .pointingHandOnHover(store.hasLogEntries)
             }
+        }
+    }
+}
+
+// MARK: - Log Notes
+
+private struct ConsoleLogNotesView: View {
+    @Bindable var store: RuntimeStore
+
+    var body: some View {
+        let notes = store.filteredLogNotes
+        let total = store.logNotes.count
+        let searching = !store.notesSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        VStack(spacing: 0) {
+            WrappingLayout(horizontalSpacing: 8, verticalSpacing: 6) {
+                RuntimeSearchField(placeholder: "Search Notes", text: $store.notesSearchQuery)
+                    .frame(width: 152)
+                Text(searching ? "\(notes.count) of \(total) notes" : "\(total) \(total == 1 ? "note" : "notes")")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Button("Copy All") { store.copyAllLogNotes() }
+                    .disabled(total == 0)
+                Button("Clear Notes", role: .destructive) { store.clearLogNotes() }
+                    .disabled(total == 0)
+            }
+            .controlSize(.small)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            if total == 0 {
+                ContentUnavailableView(
+                    "No Notes",
+                    systemImage: "note.text",
+                    description: Text("Select log entries and choose Send to Notes.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if notes.isEmpty {
+                ContentUnavailableView(
+                    "No Matching Notes",
+                    systemImage: "magnifyingglass",
+                    description: Text("Try a different search.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(notes) { note in
+                            ConsoleLogNoteCardView(store: store, note: note)
+                        }
+                    }
+                    .padding(12)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+}
+
+private struct ConsoleLogNoteCardView: View {
+    let store: RuntimeStore
+    let note: LogNoteEntry
+    @FocusState private var editingAnnotation: Bool
+
+    private var query: String {
+        store.notesSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        let content = store.structuredLogNote(note.id)
+        VStack(alignment: .leading, spacing: 8) {
+            header(content)
+            if let content {
+                structuredContent(content)
+            } else {
+                message
+            }
+            annotationField
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.035))
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(.quaternary)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func header(_ content: LogNoteStructuredContent?) -> some View {
+        WrappingLayout(horizontalSpacing: 7, verticalSpacing: 5) {
+            highlighted(note.formattedTimestamp)
+                .foregroundStyle(.secondary)
+            if let service = note.serviceLabel {
+                highlighted(service)
+                    .foregroundStyle(consoleServiceToneColor(for: note.serviceColorIndex ?? 0))
+            }
+            highlighted(note.source.displayName)
+                .foregroundStyle(consoleSourceTone(note.source))
+            highlighted(note.severity.displayName)
+                .foregroundStyle(consoleSeverityColor(note.severity))
+            if let subsystem = note.subsystem {
+                highlighted(note.category.map { "\(subsystem):\($0)" } ?? subsystem)
+                    .foregroundStyle(.secondary)
+            } else if let category = note.category {
+                highlighted(category)
+                    .foregroundStyle(.secondary)
+            }
+            if let parsed = content?.parsed {
+                Text(parsed.kind.pillLabel)
+                    .foregroundStyle(parsed.kind == .json ? Color.accentColor : Color.teal)
+                    .fontWeight(.semibold)
+            }
+
+            Menu {
+                Button("Copy Formatted") { store.copyLogNoteFormatted(note) }
+                Button("Copy Raw") { store.copyLogNoteRaw(note) }
+                Button("Copy Full Line") { store.copyLogNoteFullLine(note) }
+            } label: {
+                Label("Copy", systemImage: "doc.on.doc")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Button(role: .destructive) {
+                store.deleteLogNote(id: note.id)
+            } label: {
+                Label("Delete Note", systemImage: "trash")
+                    .labelStyle(.iconOnly)
+            }
+            .buttonStyle(.borderless)
+            .help("Delete Note")
+        }
+        .font(.caption.monospaced())
+        .controlSize(.small)
+    }
+
+    private var message: some View {
+        highlighted(note.message)
+            .font(.callout.monospaced())
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var annotationField: some View {
+        let annotationMatches = !query.isEmpty && note.annotation.localizedCaseInsensitiveContains(query)
+        return VStack(alignment: .leading, spacing: 4) {
+            ZStack(alignment: .topLeading) {
+                TextField(
+                    "Add an annotation",
+                    text: Binding(
+                        get: { note.annotation },
+                        set: { store.updateLogNoteAnnotation(id: note.id, annotation: $0) }
+                    ),
+                    axis: .vertical
+                )
+                .textFieldStyle(.plain)
+                .lineLimit(1...4)
+                .foregroundStyle(annotationMatches && !editingAnnotation ? Color.clear : Color.primary)
+                .focused($editingAnnotation)
+
+                if annotationMatches && !editingAnnotation {
+                    highlighted(note.annotation)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+
+            if annotationMatches && editingAnnotation {
+                highlighted(note.annotation)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .font(.callout)
+        .padding(6)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+    }
+
+    private func structuredContent(_ content: LogNoteStructuredContent) -> some View {
+        let parsed = content.parsed
+        let expanded = note.expandNestedJSON ? content.nestedJSON : nil
+        let formatted = expanded?.formatted ?? parsed.formattedPayload
+        let fields = parsed.embeddedSQLFields
+        let containsContext = note.message.trimmingCharacters(in: .whitespacesAndNewlines) != parsed.rawPayload
+        let matchesOriginal = !query.isEmpty && note.message.localizedCaseInsensitiveContains(query)
+            && !formatted.localizedCaseInsensitiveContains(query)
+            && !fields.contains { $0.formattedPayload.localizedCaseInsensitiveContains(query) }
+        return VStack(alignment: .leading, spacing: 8) {
+            if containsContext || matchesOriginal {
+                message
+            }
+
+            if content.nestedJSON != nil {
+                Button(note.expandNestedJSON ? "Raw JSON Strings" : "Expand Nested JSON") {
+                    store.toggleLogNoteNestedJSONExpansion(id: note.id)
+                }
+                .controlSize(.small)
+            }
+
+            ConsoleLogNoteCodeBlock(
+                formatted: formatted,
+                tokens: expanded?.tokens ?? parsed.tokens,
+                query: query
+            )
+            .id(note.expandNestedJSON)
+
+            ForEach(fields.indices, id: \.self) { index in
+                let field = fields[index]
+                VStack(alignment: .leading, spacing: 4) {
+                    WrappingLayout(horizontalSpacing: 7, verticalSpacing: 5) {
+                        highlighted("Embedded SQL (\(field.keyPath))")
+                            .font(.caption.monospaced().weight(.semibold))
+                        Button("Copy Formatted SQL") { store.copyLogNoteSQL(note, fieldIndex: index) }
+                        Button("Copy Raw SQL") { store.copyLogNoteSQL(note, fieldIndex: index, raw: true) }
+                    }
+                    .controlSize(.small)
+                    ConsoleLogNoteCodeBlock(formatted: field.formattedPayload, tokens: field.tokens, query: query)
+                }
+            }
+        }
+    }
+
+    private func highlighted(_ value: String) -> Text {
+        Text(LogSearchHighlighter.highlightedString(value, query: query))
+    }
+}
+
+private struct ConsoleLogNoteCodeBlock: View {
+    private final class Highlight: ObservableObject {
+        @Published var value: (query: String, text: AttributedString)?
+    }
+
+    let formatted: String
+    let tokens: [StructuredToken]
+    let query: String
+    @StateObject private var highlight = Highlight()
+
+    var body: some View {
+        let lines = formatted.utf8.lazy.filter { $0 == 10 }.prefix(13).count + 1
+        let visibleText = highlight.value?.query == query ? highlight.value?.text : nil
+        ScrollView([.horizontal, .vertical]) {
+            Text(visibleText ?? AttributedString(formatted))
+                .font(.callout.monospaced())
+                .textSelection(.enabled)
+                .fixedSize()
+                .padding(7)
+        }
+        .frame(height: CGFloat(lines * 17 + 16))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+        .task(id: query) {
+            let query = query
+            let worker = Task.detached(priority: .userInitiated) { [tokens] in
+                LogSearchHighlighter.highlightedStructuredString(
+                    tokens: tokens,
+                    query: query,
+                    colorForToken: consoleStructuredTokenColor
+                )
+            }
+            let result = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            highlight.value = (query, result)
         }
     }
 }
@@ -2746,8 +3129,13 @@ struct ConsoleLogRowView: View, Equatable {
 
             Divider()
 
+            let overrideSeq: UInt64? = store.selectedLogEntryIDs.contains(entry.sequence) ? nil : entry.sequence
+            let count = store.selectedLogEntryIDs.count
+            Button(overrideSeq == nil && count > 1 ? "Send \(count) Selected to Notes" : "Send to Notes") {
+                store.sendLogEntriesToNotes(entrySequenceOverride: overrideSeq)
+            }
+
             Menu("Send to AI...") {
-                let overrideSeq: UInt64? = store.selectedLogEntryIDs.contains(entry.sequence) ? nil : entry.sequence
                 Button("Copy for AI") {
                     store.exportDisplayedLogs(entrySequenceOverride: overrideSeq)
                 }

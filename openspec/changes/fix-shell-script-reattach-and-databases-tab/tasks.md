@@ -24,3 +24,8 @@
 ## 5. Full Build & Regression Verification
 
 - [x] 5.1 Run `swift build && swift test` from the repository root and confirm all targets compile cleanly and every test suite in `DevBarCoreTests` passes without regressions.
+
+## 6. Verification Follow-ups
+
+- [x] 6.1 Reset the Console category to Dev when opening without an explicit target, including after visiting another tab. Preserve category routing for Logs deep links and existing behavior when bringing an already-open Console forward. Add regression coverage.
+- [x] 6.2 Restrict the Console DB category to active database containers, including Compose and standalone containers, while preserving the existing Docker category behavior. Add regression coverage for stopped database containers.
