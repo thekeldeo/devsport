@@ -100,28 +100,26 @@ final class NativeLogCell: NSView {
             pending?.cancel()
             info = nil
             let title = NSMutableAttributedString()
-            func append(_ label: String, _ color: Color, _ background: Color? = nil) {
-                var attrs: [NSAttributedString.Key: Any] = [
+            func append(_ label: String, _ color: Color) {
+                let attrs: [NSAttributedString.Key: Any] = [
                     .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium),
                     .foregroundColor: NSColor(color)]
-                if let background { attrs[.backgroundColor] = NSColor(background) }
                 title.append(NSAttributedString(string: label, attributes: attrs))
                 title.append(NSAttributedString(string: "  ", attributes: [.font: NSFont.systemFont(ofSize: 10)]))
             }
-            append(entry.formattedTimestamp, M3Color.onSurfaceVariant)
+            append(entry.formattedTimestamp, .secondary)
             if row.showServiceBadge, let label = entry.serviceLabel {
                 let color = consoleServiceToneColor(for: entry.serviceColorIndex ?? 0)
-                append(" [\(label)] ", color, color.opacity(0.16))
+                append("[\(label)]", color)
             }
-            let tone = consoleSourceTone(entry.source)
-            append(" \(entry.source.shortBadgeLabel) ", tone.onContainer, tone.container)
+            append(entry.source.shortBadgeLabel, consoleSourceTone(entry.source))
             append(entry.severity.displayName, consoleSeverityColor(entry.severity))
             if let subsystem = entry.subsystem {
-                append("[\(subsystem)\(entry.category.map { ":\($0)" } ?? "")]", M3Color.onSurfaceVariant)
+                append("[\(subsystem)\(entry.category.map { ":\($0)" } ?? "")]", .secondary)
             }
             header = title
             message.stringValue = entry.message
-            message.textColor = NSColor(entry.severity >= .error ? consoleSeverityColor(entry.severity) : M3Color.onSurface)
+            message.textColor = NSColor(entry.severity >= .error ? consoleSeverityColor(entry.severity) : .primary)
             setAccessibilityLabel(title.string)
             let decorations = row.store.logDecorations
             let query = row.searchQuery
@@ -173,8 +171,8 @@ final class NativeLogCell: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let value, !value.isExpanded else { return }
         if value.isSelected {
-            NSColor(M3Color.primaryContainer.opacity(0.45)).setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4).fill()
+            NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
+            bounds.fill()
         }
         header?.draw(in: NSRect(x: 5, y: 3, width: max(0, badge.frame.minX-5), height: 16))
     }
