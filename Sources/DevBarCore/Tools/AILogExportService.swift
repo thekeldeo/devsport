@@ -263,9 +263,10 @@ public enum AILogExportService {
         installedTools: [ExternalToolApp]? = nil,
         tempDirectory: URL = FileManager.default.temporaryDirectory,
         homeDirectory: String = NSHomeDirectory(),
+        preparedMarkdown: String? = nil,
         clipboardWriter: (String) -> Void
     ) -> AILogLaunchResult {
-        let markdown = formatMarkdownBundle(context)
+        let markdown = preparedMarkdown ?? formatMarkdownBundle(context)
 
         let fileURL: URL
         do {

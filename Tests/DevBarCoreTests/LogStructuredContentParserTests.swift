@@ -133,3 +133,40 @@ import Testing
     #expect(expanded?.formatted.contains("\"stacktrace\" : [") == true)
     #expect(expanded?.tokens.contains(where: { $0.kind == .key && $0.text == "\"code\"" }) == true)
 }
+
+@Test func decorationCachesMissAndRespectsCostCancellationAndRowIdentity() async throws {
+    let cache = LogDecorations()
+    let broken = LogEntry(sequence: 1, source: .supervised, message: String(repeating: "{", count: 65536))
+    let invalid = try await cache.prepare(broken, expanded: false)
+    #expect(invalid.badge == nil)
+    _ = try await cache.prepare(broken, expanded: true)
+    #expect(await cache.computations == 1)
+    let json = LogEntry(sequence: 2, source: .supervised, message: #"{"key":"SELECT x FROM items"}"#)
+    let result = try await cache.prepare(json, expanded: true)
+    #expect(result.sequence != invalid.sequence)
+    #expect(result.parsed == LogStructuredContentParser.parse(json.message))
+    #expect(result.badge == LogStructuredContentParser.detectBadgeInfo(in: json.message))
+    let tiny = LogDecorations(budget: 1)
+    _ = try await tiny.prepare(json, expanded: true)
+    _ = try await tiny.prepare(json, expanded: true)
+    #expect(await tiny.computations == 2)
+    let cancelled = Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        return try await cache.prepare(json, expanded: true)
+    }
+    await #expect(throws: CancellationError.self) { try await cancelled.value }
+}
+
+@Test func expiredDecorationCannotRefillOrPurgeANewerWindow() async throws {
+    let cache = LogDecorations()
+    let rows = [1, 129, 150, 260].map {
+        LogEntry(sequence: UInt64($0), source: .supervised, message: "plain")
+    }
+    for row in rows { _ = try await cache.prepare(row, expanded: false) }
+    await cache.expire(before: 150)
+    await cache.expire(before: 129)
+    for row in rows { _ = try await cache.prepare(row, expanded: false) }
+    #expect(await cache.computations == 6)
+    _ = try await cache.prepare(rows[1], expanded: false)
+    #expect(await cache.computations == 7)
+}

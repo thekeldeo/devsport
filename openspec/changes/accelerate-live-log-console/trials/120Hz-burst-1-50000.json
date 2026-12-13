@@ -1,0 +1,29 @@
+{
+  "trials": [
+    {
+      "0": {
+        "screen_max": 120,
+        "requested": 120,
+        "calibration_fps": 120.10243168546619,
+        "verified": true,
+        "achieved_lps": 348634.5140441981,
+        "catchup_ms": 99.74408304691315
+      },
+      "1": {
+        "screen_max": 120,
+        "requested": 120,
+        "calibration_fps": 120.1209906517042,
+        "verified": true,
+        "achieved_lps": 335917.0955316555,
+        "main_cpu_ms": 169.927583,
+        "main_cpu_ms_per_mb": 21.240947875,
+        "rows_configured": 44,
+        "height_queries": 44,
+        "catchup_ms": 47.62016701698303
+      }
+    }
+  ],
+  "paired_baseline_over_candidate": {
+    "catchup_ms": 2.0945765060282313
+  }
+}

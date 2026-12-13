@@ -241,10 +241,11 @@ public enum LogStructuredContentParser {
     private static func findFirstValidJSON(
         in message: String
     ) -> (startIndex: String.Index, raw: String, object: Any)? {
-        guard message.contains("{") || message.contains("[") else { return nil }
+        guard (message.contains("{") && message.contains("}")) || (message.contains("[") && message.contains("]")) else { return nil }
 
         var idx = message.startIndex
         while idx < message.endIndex {
+            if Task.isCancelled { return nil }
             let ch = message[idx]
             if ch == "{" || ch == "[" {
                 if let endIdx = scanBalancedJSONEnd(in: message, from: idx) {
@@ -545,6 +546,7 @@ public enum LogStructuredContentParser {
 
         var idx = message.startIndex
         while idx < message.endIndex {
+            if Task.isCancelled { return nil }
             let ch = message[idx]
             if isWordStart(ch) && isWordBoundaryBefore(message, at: idx) {
                 let wordEnd = scanWordEnd(in: message, from: idx)
@@ -587,6 +589,7 @@ public enum LogStructuredContentParser {
 
         var idx = message.startIndex
         while idx < message.endIndex {
+            if Task.isCancelled { return nil }
             let ch = message[idx]
             if isWordStart(ch) && isWordBoundaryBefore(message, at: idx) {
                 let wordEnd = scanWordEnd(in: message, from: idx)

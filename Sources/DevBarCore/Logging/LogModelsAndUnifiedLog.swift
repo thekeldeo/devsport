@@ -1,3 +1,4 @@
+import os
 import Foundation
 
 public enum LogSourceKind: Equatable, Hashable, Codable, Sendable {
@@ -189,89 +190,56 @@ public struct LogEntry: Identifiable, Equatable, Hashable, Sendable {
 
 public enum ANSISanitizer {
     public static func strip(_ input: String) -> String {
-        let scalars = input.unicodeScalars
-        var needsWork = false
-        for scalar in scalars {
-            if scalar.value == 0x1B || scalar.value == 0x0D {
-                needsWork = true
-                break
-            }
-        }
-        guard needsWork else { return input }
-
-        var output = String.UnicodeScalarView()
-        output.reserveCapacity(scalars.count)
-
-        var idx = scalars.startIndex
-        let end = scalars.endIndex
-
-        while idx < end {
-            let scalar = scalars[idx]
-            if scalar.value == 0x0D {
-                // Skip CR characters (\r\n -> \n, standalone \r removed)
-                idx = scalars.index(after: idx)
-                continue
-            }
-            if scalar.value == 0x1B {
-                let next = scalars.index(after: idx)
-                guard next < end else {
-                    idx = next
-                    break
-                }
-                let code = scalars[next].value
-                if code == 0x5B {
-                    // CSI sequence: ESC [ [0-9:;<=>?]* [ -/]* [@-~]
-                    var cursor = scalars.index(after: next)
-                    while cursor < end && (0x30...0x3F).contains(scalars[cursor].value) {
-                        cursor = scalars.index(after: cursor)
-                    }
-                    while cursor < end && (0x20...0x2F).contains(scalars[cursor].value) {
-                        cursor = scalars.index(after: cursor)
-                    }
-                    if cursor < end && (0x40...0x7E).contains(scalars[cursor].value) {
-                        cursor = scalars.index(after: cursor)
-                    }
-                    idx = cursor
-                    continue
-                } else if code == 0x5D {
-                    // OSC sequence: ESC ] ... (BEL | ESC \)
-                    var cursor = scalars.index(after: next)
-                    while cursor < end {
-                        let v = scalars[cursor].value
-                        if v == 0x07 {
-                            cursor = scalars.index(after: cursor)
-                            break
-                        }
-                        if v == 0x1B {
-                            let afterEsc = scalars.index(after: cursor)
-                            if afterEsc < end && scalars[afterEsc].value == 0x5C {
-                                cursor = scalars.index(after: afterEsc)
+        var text = input
+        // ESC and CR are single-byte ASCII. Copy complete runs of ordinary
+        // UTF-8 verbatim instead of appending every scalar individually.
+        return text.withUTF8 { bytes in
+            guard let first = bytes.firstIndex(where: { $0 == 0x1B || $0 == 0x0D }) else { return input }
+            var output: [UInt8] = []
+            output.reserveCapacity(bytes.count)
+            var start = 0
+            var i = first
+            while i < bytes.count {
+                let byte = bytes[i]
+                guard byte == 0x1B || byte == 0x0D else { i += 1; continue }
+                output.append(contentsOf: bytes[start..<i])
+                i += 1
+                if byte == 0x1B && i < bytes.count {
+                    switch bytes[i] {
+                    case 0x5B: // CSI
+                        i += 1
+                        while i < bytes.count && (0x30...0x3F).contains(bytes[i]) { i += 1 }
+                        while i < bytes.count && (0x20...0x2F).contains(bytes[i]) { i += 1 }
+                        if i < bytes.count && (0x40...0x7E).contains(bytes[i]) { i += 1 }
+                    case 0x5D: // OSC, terminated by BEL or ESC followed by backslash.
+                        i += 1
+                        while i < bytes.count {
+                            let value = bytes[i]
+                            i += 1
+                            if value == 0x07 { break }
+                            if value == 0x1B && i < bytes.count && bytes[i] == 0x5C {
+                                i += 1
                                 break
                             }
                         }
-                        cursor = scalars.index(after: cursor)
+                    case 0x28...0x2B:
+                        // Character set selection consumes one Unicode scalar.
+                        i += 1
+                        if i < bytes.count {
+                            i += 1
+                            while i < bytes.count && bytes[i] & 0xC0 == 0x80 { i += 1 }
+                        }
+                    case 0x40...0x5F:
+                        i += 1
+                    default:
+                        break
                     }
-                    idx = cursor
-                    continue
-                } else if code == 0x28 || code == 0x29 || code == 0x2A || code == 0x2B {
-                    // Character set selection ESC ( B etc.
-                    let after = scalars.index(after: next)
-                    idx = after < end ? scalars.index(after: after) : after
-                    continue
-                } else if (0x40...0x5F).contains(code) {
-                    idx = scalars.index(after: next)
-                    continue
-                } else {
-                    idx = next
-                    continue
                 }
+                start = i
             }
-
-            output.append(scalar)
-            idx = scalars.index(after: idx)
+            output.append(contentsOf: bytes[start...])
+            return String(decoding: output, as: UTF8.self)
         }
-
-        return String(output)
     }
 }
 
@@ -302,7 +270,17 @@ public enum UnifiedLogStreamEvent: Equatable, Sendable {
     case status(String)
 }
 
+public extension UnifiedLogStreaming {
+    func consumeLive(pid: Int32, receive: @escaping @Sendable ([UnifiedLogStreamEvent]) async -> Void) async {
+        for await event in streamLiveEntries(pid: pid) {
+            if Task.isCancelled { break }
+            await receive([event])
+        }
+    }
+}
+
 public protocol UnifiedLogStreaming: Sendable {
+    func consumeLive(pid: Int32, receive: @escaping @Sendable ([UnifiedLogStreamEvent]) async -> Void) async
     func fetchRecentEntries(pid: Int32, lastWindow: String) async -> (entries: [UnifiedLogEntryPayload], statusNote: String?)
     func streamLiveEntries(pid: Int32) -> AsyncStream<UnifiedLogStreamEvent>
 }
@@ -421,196 +399,55 @@ public struct SystemUnifiedLogStreamer: UnifiedLogStreaming {
             return ([], "Unified Log tool unavailable at \(logExecutablePath).")
         }
 
-        let executable = logExecutablePath
-        let predicate = "processID == \(pid)"
-        return await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = [
-                "show",
-                "--predicate", predicate,
-                "--last", lastWindow,
-                "--info",
-                "--debug",
-                "--style", "ndjson"
-            ]
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: logExecutablePath)
+        process.arguments = ["show", "--predicate", "processID == \(pid)", "--last", lastWindow,
+                             "--info", "--debug", "--style", "ndjson"]
+        let history = OSAllocatedUnfairLock(initialState: LogPages<UnifiedLogEntryPayload>())
+        do {
+            try await LogPipe.run(process, stdout: { lines in
+                let batch = lines.compactMap(UnifiedLogNDJSONParser.parseLine)
+                history.withLock { pages in
+                    for entry in batch { pages.append(entry) }
+                    pages.trim(to: ProcessLogService.multiTargetMaxEntries)
+                }
+            }, stderr: { _ in })
+        } catch {
+            return ([], "Unified Log access unavailable (\(error.localizedDescription)).")
+        }
+        let entries = history.withLock { Array($0) }
+        return (entries, entries.isEmpty ? "No recent Unified Log entries recorded for PID \(pid)." : nil)
+    }
 
-            do {
-                try process.run()
-            } catch {
-                return ([], "Unable to query Unified Logs: \(error.localizedDescription)")
+    public func consumeLive(pid: Int32, receive: @escaping @Sendable ([UnifiedLogStreamEvent]) async -> Void) async {
+        guard pid > 0 else { return await receive([.status("Invalid process ID.")]) }
+        guard FileManager.default.isExecutableFile(atPath: logExecutablePath) else {
+            return await receive([.status("Unified Log tool unavailable at \(logExecutablePath).")])
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: logExecutablePath)
+        process.arguments = ["stream", "--predicate", "processID == \(pid)", "--level", "debug", "--style", "ndjson"]
+        do {
+            try await LogPipe.run(process, stdout: { lines in
+                let events = lines.compactMap { UnifiedLogNDJSONParser.parseLine($0).map(UnifiedLogStreamEvent.entry) }
+                if !events.isEmpty { await receive(events) }
+            }, stderr: { _ in })
+        } catch {
+            if !Task.isCancelled {
+                await receive([.status("Unified Log stream unavailable (\(error.localizedDescription)).")])
             }
-
-            let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-
-            let stdoutText = String(data: stdoutData, encoding: .utf8) ?? ""
-            let stderrText = (String(data: stderrData, encoding: .utf8) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-
-            if process.terminationStatus != 0 {
-                let reason = stderrText.isEmpty
-                    ? "exited with status \(process.terminationStatus)"
-                    : stderrText
-                return ([], "Unified Log access unavailable (\(reason)).")
-            }
-
-            let entries = UnifiedLogNDJSONParser.parseLines(stdoutText)
-            if entries.isEmpty {
-                return ([], "No recent Unified Log entries recorded for PID \(pid).")
-            }
-            return (entries, nil)
-        }.value
+        }
     }
 
     public func streamLiveEntries(pid: Int32) -> AsyncStream<UnifiedLogStreamEvent> {
-        let executable = logExecutablePath
-        let predicate = "processID == \(pid)"
-
-        return AsyncStream { continuation in
-            guard pid > 0 else {
-                continuation.yield(.status("Invalid process ID."))
-                continuation.finish()
-                return
-            }
-            guard FileManager.default.isExecutableFile(atPath: executable) else {
-                continuation.yield(.status("Unified Log tool unavailable at \(executable)."))
-                continuation.finish()
-                return
-            }
-
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = [
-                "stream",
-                "--predicate", predicate,
-                "--level", "debug",
-                "--style", "ndjson"
-            ]
-
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            process.standardOutput = outPipe
-            process.standardError = errPipe
-
-            final class StreamBuffer: @unchecked Sendable {
-                private let lock = NSLock()
-                private var partialOut = ""
-                private var stderrBuffer = ""
-
-                func appendStdout(_ chunk: String) -> [String] {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    let combined = partialOut + chunk.replacingOccurrences(of: "\r\n", with: "\n")
-                    var parts = combined.components(separatedBy: "\n")
-                    partialOut = parts.popLast() ?? ""
-                    return parts
-                }
-
-                func appendStderr(_ chunk: String) {
-                    lock.lock()
-                    stderrBuffer += chunk
-                    lock.unlock()
-                }
-
-                func flushStdoutTrailing() -> String? {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    let trailing = partialOut
-                    partialOut = ""
-                    return trailing.isEmpty ? nil : trailing
-                }
-
-                func currentStderr() -> String {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    return stderrBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-            }
-
-            let buffer = StreamBuffer()
-
-            outPipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty {
-                    handle.readabilityHandler = nil
-                    if let trailing = buffer.flushStdoutTrailing(),
-                       let parsed = UnifiedLogNDJSONParser.parseLine(trailing) {
-                        continuation.yield(.entry(parsed))
-                    }
-                    return
-                }
-                if let text = String(data: data, encoding: .utf8) {
-                    for line in buffer.appendStdout(text) {
-                        if let parsed = UnifiedLogNDJSONParser.parseLine(line) {
-                            continuation.yield(.entry(parsed))
-                        }
-                    }
-                }
-            }
-
-            errPipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty {
-                    handle.readabilityHandler = nil
-                    return
-                }
-                if let text = String(data: data, encoding: .utf8) {
-                    buffer.appendStderr(text)
-                }
-            }
-
-            process.terminationHandler = { terminated in
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-
-                let remainingOut = outPipe.fileHandleForReading.readDataToEndOfFile()
-                if let text = String(data: remainingOut, encoding: .utf8), !text.isEmpty {
-                    for line in buffer.appendStdout(text) {
-                        if let parsed = UnifiedLogNDJSONParser.parseLine(line) {
-                            continuation.yield(.entry(parsed))
-                        }
-                    }
-                }
-                if let trailing = buffer.flushStdoutTrailing(),
-                   let parsed = UnifiedLogNDJSONParser.parseLine(trailing) {
-                    continuation.yield(.entry(parsed))
-                }
-
-                let remainingErr = errPipe.fileHandleForReading.readDataToEndOfFile()
-                if let errText = String(data: remainingErr, encoding: .utf8), !errText.isEmpty {
-                    buffer.appendStderr(errText)
-                }
-
-                if terminated.terminationStatus != 0 && terminated.terminationReason != .uncaughtSignal {
-                    let errMsg = buffer.currentStderr()
-                    let reason = errMsg.isEmpty ? "status \(terminated.terminationStatus)" : errMsg
-                    continuation.yield(.status("Unified Log stream unavailable (\(reason))."))
+        AsyncStream { continuation in
+            let task = Task {
+                await consumeLive(pid: pid) { events in
+                    for event in events { continuation.yield(event) }
                 }
                 continuation.finish()
             }
-
-            continuation.onTermination = { _ in
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                if process.isRunning {
-                    process.terminate()
-                }
-            }
-
-            do {
-                try process.run()
-            } catch {
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                continuation.yield(.status("Unable to start Unified Log stream: \(error.localizedDescription)"))
-                continuation.finish()
-            }
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 }

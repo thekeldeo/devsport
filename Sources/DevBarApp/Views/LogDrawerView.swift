@@ -31,7 +31,7 @@ struct LogDrawerView: View {
                             .lineLimit(1)
                     }
                     if let proc = process {
-                        Text("\(proc.state.rawValue.capitalized) • \(proc.logLines.count)/\(SupervisedProcess.defaultLogCapacity) lines")
+                        Text("\(proc.state.rawValue.capitalized) • \(proc.logBuffer.count)/\(SupervisedProcess.defaultLogCapacity) lines")
                             .font(M3Typography.labelSmall)
                             .foregroundStyle(M3Color.onSurfaceVariant)
                     }
@@ -41,7 +41,7 @@ struct LogDrawerView: View {
 
                 if let proc = process {
                     Button {
-                        copyLogsToClipboard(proc.logLines)
+                        store.copyPrepared { [buffer = proc.logBuffer] in buffer.lines.joined(separator: "\n") }
                     } label: {
                         Image(systemName: "doc.on.doc")
                     }
@@ -59,8 +59,8 @@ struct LogDrawerView: View {
 
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
-                    let lines = process?.logLines ?? []
-                    if lines.isEmpty {
+                    let buffer = process?.logBuffer ?? LogRingBuffer()
+                    if buffer.count == 0 {
                         Text("Waiting for process output...")
                             .font(M3Typography.monoBody)
                             .foregroundStyle(M3Color.onSurfaceVariant)
@@ -68,7 +68,8 @@ struct LogDrawerView: View {
                             .padding(M3Spacing.sm)
                     } else {
                         LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                            ForEach(buffer.retainedIDs, id: \.self) { index in
+                                let line = buffer[lineID: index]
                                 Text(line.isEmpty ? " " : line)
                                     .font(M3Typography.monoBody)
                                     .foregroundStyle(M3Color.onSurface)
@@ -88,19 +89,14 @@ struct LogDrawerView: View {
                     RoundedRectangle(cornerRadius: M3Shape.medium)
                         .strokeBorder(M3Color.outlineVariant.opacity(0.5), lineWidth: 1)
                 )
-                .onChange(of: process?.logLines.count ?? 0) { _, newCount in
+                .onChange(of: process?.logBuffer.totalAppendedCount ?? 0, initial: true) { _, newCount in
                     if newCount > 0 {
                         proxy.scrollTo(newCount - 1, anchor: .bottom)
                     }
                 }
             }
+            .id(process?.startedAt)
             .frame(height: 300)
         }
-    }
-
-    private func copyLogsToClipboard(_ lines: [String]) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(lines.joined(separator: "\n"), forType: .string)
     }
 }

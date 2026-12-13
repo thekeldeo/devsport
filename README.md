@@ -1,31 +1,46 @@
 # DevBar
 
-Native SwiftUI macOS application and menu bar companion for inspecting live logs across any running macOS process, local development ports, Git worktrees, and Docker Compose stacks.
+DevBar is a native macOS app and menu bar utility for local development. See which process owns a port, find the Git worktree or project it belongs to, open its live logs, and save a running process so you can launch it again later.
+
+## Save a process from an active port
+
+1. In the DevBar menu bar, find your server under **Dev** and click **Logs** to open it in **DevBar Console**. If the console is already open, search its process list by port number.
+2. Right-click the live process in the console sidebar and choose **Create Project from Selection…**. Select multiple live processes first if you want to save them together.
+3. Review the project name and each process's prefilled command, working directory, and port. For example, a Vite server on port 5173 can become a saved process with `npm run dev` as its launch command. Fill in any missing details, then click **Save**.
+
+To save the process in an existing project, use **Add to Project** from the same menu. Saved projects are available in the console and in the menu bar's **Dev** tab. You can start, stop, or restart individual saved processes, or start and stop the whole project together.
 
 ## Features
 
-- **Full macOS Process Log Console Window + Menu Bar Companion**:
-  - Runs as a standard macOS app (`LSUIElement = false`, Dock icon, `Cmd+Tab`, Dock-click reopen) centered on a resizable `NavigationSplitView` **DevBar Console** window while keeping the `MenuBarExtra` popover running even when all windows are closed.
-  - Deep-link from the menu bar popover header (**Console**) or any port / Docker Compose service row (**Logs**) directly into that target's live console stream.
-- **Machine-Wide `libproc` Process Inventory & Open FD Inspection**:
-  - Enumerates all running macOS processes across the host (with scope filters for `All`, `User`, and `Ports & Docker`, free-text search by PID/name/command/path/port, and sorting by CPU, Memory, Name, or PID).
-  - Inspects `FD 1`/`FD 2` and open file descriptors via `PROC_PIDLISTFDS` + `PROC_PIDFDVNODEPATHINFO` to classify regular files, `/dev/ttys*` terminal TTYs, `/dev/null`, and pipes/sockets, and discover readable `.log` files.
-- **Multi-Source Live Log Streaming**:
-  - **Node/npm stdout only**: Launch Node or npm under DevBar supervision to see stdout, including inherited build output. DevBar discards stderr for these launches, so run the command in a terminal to see stderr diagnostics. For external processes, only a separate readable stdout file can be tailed. Use **Relaunch Supervised** for terminal output. Shell redirection such as `2>&1` merges streams before capture.
-  - **macOS Unified Logging (`os_log`)**: Backfills recent entries (`log show`) and live-streams NDJSON entries (`log stream`) for other selected host processes with parsed timestamps, severity levels (`Debug`, `Info`, `Default`, `Error`, `Fault`), and subsystem/category metadata.
-  - **Open Disk `.log` File Tailing**: Reads trailing lines and live-tails newly appended or truncated/rotated log files attached to `stdout`/`stderr` or open `.log` descriptors.
-  - **Supervised Host & Docker Container Streams**: Streams 2,000-line `ProcessSupervisor` output pipes and `docker logs --tail 400 -f` container output into a bounded 5,000-entry ANSI-stripped ring buffer, with severity/source/text filtering, pause/resume auto-scroll, copy, and clear controls.
-  - **External TTY Detection & Supervised Relaunch**: Detects when an unsupervised process's `stdout`/`stderr` is attached to an external terminal (`/dev/ttys*`) and offers a one-click **Relaunch Supervised** banner alongside live Unified Logs.
-- **Menu Bar Runtime Popover (`MenuBarExtra`)**:
-  - Groups listening TCP ports and Docker Compose stacks by owning Git repository, worktree/branch, or project folder with one-click IDE, Terminal, Finder, and Compose controls.
+- **Local ports and worktrees.** See listening TCP ports grouped by repository, Git worktree or branch, or project folder. Open the associated folder in your editor, Terminal, or Finder. Stop or restart a local server from the menu bar.
+- **Docker Compose.** Inspect Compose stacks and their services, manage them from the menu bar, and open live container logs in the console.
+- **Process console.** Find running macOS processes by PID, name, command, path, or port. Filter the process list and sort by CPU, memory, name, or PID. The menu bar stays available when the console window is closed.
+- **Live logs.** Read output from processes launched by DevBar, Docker containers, readable log files, and macOS Unified Logging. Filter log entries by text, severity, or source, pause auto-scroll, and copy entries.
+- **Log inspection and export.** Expand JSON and SQL in log entries and copy selected lines, errors, or raw messages. Use **Copy for AI** to share log context or open it with an installed Claude Code, Codex, Gemini CLI, or OpenCode.
+- **Reusable projects.** Create a project from scratch or from live processes. Edit the saved launch commands, working directories, and ports in the project editor. Import or export project configurations as `mprocs.yaml`.
+- **Settings.** Choose watched workspace folders, set your preferred editor and terminal, and start DevBar at login.
 
-## Build, Test & Package
+### Log capture
+
+If a process is already writing to another terminal, use **Relaunch Supervised** to restart it under DevBar and capture its output. For supervised Node and npm commands, DevBar captures stdout and discards stderr. Run the command in a terminal to see stderr diagnostics, or redirect stderr into stdout with `2>&1` in the launch command to capture both in the same stream.
+
+### Log timing and retention
+
+The console retains the latest 5,000 entries for one target or 10,000 across multiple targets. A supervised process keeps 2,000 lines for replay. Pausing stops automatic scrolling while capture and eviction continue.
+
+The process drawer follows the newest batch even after its 2,000-line buffer fills. Copy captures those retained lines in chronological order.
+
+DevBar groups incoming updates over roughly 100 ms in the default console and 33 ms in the experimental paged view (launch with `DEVBAR_LOG_VIEW=paged`). Source delivery and drawing add latency. Docker begins with up to 400 lines, and file logs start with up to 400 lines from the last 64 KiB. File changes use notifications with periodic checks for rotation or missed writes. Unified Logging requests the last two minutes before following live events.
+
+## Build, test, and run
+
+Requires macOS 14 or later and a Swift 6 toolchain.
 
 ```bash
 # Run the full test suite
 ./scripts/run-tests.sh
 
-# Build and sign the native macOS app bundle (outputs build/DevBar.app)
+# Build the macOS app bundle
 ./scripts/bundle-app.sh
 
 # Launch DevBar

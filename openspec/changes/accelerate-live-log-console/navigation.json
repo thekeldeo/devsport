@@ -1,0 +1,36 @@
+{
+  "trials": [
+    {
+      "0": {
+        "screen_max": 120,
+        "requested": 60,
+        "calibration_fps": 59.994688061109684,
+        "verified": true,
+        "navigation_ms": 160039.9937080145,
+        "search_ms_p50": 159.60441601276398,
+        "search_ms_p95": 161.10929191112518,
+        "search_ms_p99": 161.10929191112518
+      },
+      "1": {
+        "screen_max": 120,
+        "requested": 60,
+        "calibration_fps": 60.12114655503997,
+        "verified": true,
+        "navigation_ms": 1.9417500495910645,
+        "search_ms_p50": 161.91454207897186,
+        "search_ms_p95": 163.10429191589355,
+        "search_ms_p99": 163.10429191589355
+      }
+    }
+  ],
+  "paired_baseline_over_candidate": {
+    "screen_max": 1.0,
+    "requested": 1.0,
+    "calibration_fps": 0.9978966054179537,
+    "verified": 1.0,
+    "navigation_ms": 82420.49162904317,
+    "search_ms_p50": 0.9857324361570862,
+    "search_ms_p95": 0.9877685621798529,
+    "search_ms_p99": 0.9877685621798529
+  }
+}

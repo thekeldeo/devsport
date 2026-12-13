@@ -1,0 +1,241 @@
+import AppKit
+import DevBarCore
+import SwiftUI
+
+/// A page holds only corrections to the estimated height. Entries are indexed
+/// by logical position so removing the retained prefix never shifts survivors.
+struct LogHeightMap {
+    private static let width = 128
+    private static let estimate: CGFloat = 48
+    private struct Page {
+        var corrections: [Int: CGFloat] = [:]
+        var sum: CGFloat = 0
+    }
+    private var pages: [Int: Page] = [:]
+    private var origin = 0
+    private(set) var count = 0
+
+    mutating func reset(count: Int) {
+        self = Self()
+        self.count = count
+    }
+
+    mutating func roll(drop: Int, count: Int) {
+        origin += drop
+        self.count = count
+        let first = origin / Self.width
+        for key in pages.keys where key < first { pages.removeValue(forKey: key) }
+    }
+
+    mutating func measure(_ row: Int, height: CGFloat) {
+        let slot = row + origin
+        let page = slot / Self.width
+        var value = pages[page] ?? Page()
+        let extra = height - Self.estimate
+        value.sum += extra - (value.corrections.updateValue(extra, forKey: slot) ?? 0)
+        pages[page] = value
+    }
+
+    func y(_ row: Int) -> CGFloat {
+        let end = row + origin
+        var y = CGFloat(row) * Self.estimate
+        for (key, page) in pages where key <= end / Self.width {
+            if key > origin / Self.width && key < end / Self.width { y += page.sum }
+            else { for (slot, extra) in page.corrections where slot >= origin && slot < end { y += extra } }
+        }
+        return y
+    }
+
+    func row(at offset: CGFloat) -> Int {
+        var lo = 0, hi = count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if y(mid + 1) <= offset { lo = mid + 1 } else { hi = mid }
+        }
+        return min(lo, max(0, count - 1))
+    }
+}
+
+private final class LogDocument: NSView {
+    override var acceptsFirstResponder: Bool { true }
+    override var isFlipped: Bool { true }
+}
+
+final class PagedLogView: NSScrollView {
+    private let canvas = LogDocument()
+    private var state: LogViewport
+    private var heights = LogHeightMap()
+    private var cells: [UInt64: NativeLogCell] = [:]
+    private var spare = [NativeLogCell]()
+    private var updating = false
+    private var measuredSize = NSSize.zero
+    private var follows = true
+    private var lastSeen: UInt64?
+    private var refreshPending = false
+    private let latest = NSButton(title: "Jump to latest", target: nil, action: nil)
+    private var rows: LogRows { state.entries }
+    override var acceptsFirstResponder: Bool { true }
+
+    var anchor: (id: UInt64, offset: CGFloat) {
+        let index = heights.row(at: contentView.bounds.minY)
+        return (rows[index].sequence, contentView.bounds.minY - heights.y(index))
+    }
+
+    init(_ state: LogViewport) {
+        self.state = state
+        super.init(frame: .zero)
+        hasVerticalScroller = true
+        drawsBackground = false
+        documentView = canvas
+        latest.target = self
+        latest.action = #selector(resume)
+        latest.isHidden = true
+        addSubview(latest)
+        heights.reset(count: rows.count)
+        contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(moved), name: NSView.boundsDidChangeNotification,
+                                               object: contentView)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        if measuredSize != contentSize { update(anchor: anchor) }
+        latest.frame = NSRect(x: max(0, bounds.width-176), y: isFlipped ? bounds.height-42 : 10, width: 160, height: 30)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           event.charactersIgnoringModifiers == "c", !state.selection.isEmpty,
+           (window?.firstResponder === self || window?.firstResponder === canvas) {
+            state.store.copyDisplayedLogs(.selected)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @objc private func resume() {
+        follows = true
+        state.store.isLogTailPaused = false
+        update()
+    }
+
+    @objc private func moved() {
+        guard !updating, measuredSize == contentSize else { return }
+        if !state.paused { follows = canvas.frame.height - contentView.bounds.maxY < 2 }
+        update(anchor: anchor)
+    }
+
+    func apply(_ next: LogViewport) {
+        let saved = anchor
+        let old = rows
+        let new = next.entries
+        let drop = old.lowerBound(new[0].sequence)
+        let overlap = old.count - drop
+        if overlap > 0 && overlap <= new.count && old[drop].sequence == new[0].sequence &&
+            new[overlap-1].sequence == old.last?.sequence && state.query == next.query {
+            heights.roll(drop: drop, count: new.count)
+        } else { heights.reset(count: new.count) }
+        if state.paused && !next.paused { follows = true }
+        let find = state.findToken != next.findToken ? next.store.searchScrollTargetSequence : nil
+        if find != nil { follows = false }
+        if state.query != next.query && !next.paused && find == nil { follows = true }
+        state = next
+        update(anchor: saved, find: find)
+    }
+
+    private func scheduleRefresh() {
+        guard !refreshPending else { return }
+        refreshPending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.refreshPending = false
+            self.update(anchor: self.anchor)
+        }
+    }
+
+    private func update(anchor: (id: UInt64, offset: CGFloat)? = nil, find: UInt64? = nil) {
+        let width = contentSize.width, height = contentSize.height
+        guard !updating, width > 60, height > 0, !rows.isEmpty else { return }
+        updating = true
+        defer { updating = false }
+        if width != measuredSize.width { heights.reset(count: rows.count) }
+        measuredSize = contentSize
+        let tail = follows && !state.paused
+        let id = find ?? anchor?.id ?? rows[0].sequence
+        let target = min(rows.lowerBound(id), rows.count - 1)
+        let offset = rows[target].sequence == id ? anchor?.offset ?? 0 : 0
+        // Walk backwards from the newest row only until the visible strip is
+        // covered. Reassign outgoing cells directly without detaching views.
+        let tentative = tail ? max(0, rows.count - Int(ceil(height / 21)) - 1) :
+            max(0, target - (find == nil ? 1 : Int(ceil(height / 40))))
+        let end = min(rows.count, tentative + Int(ceil(height / 21)) + 4)
+        let needed = Set(rows[tentative..<end].map(\.sequence))
+        for (id, cell) in cells where !needed.contains(id) {
+            cell.recycle()
+            cells[id] = nil
+            spare.append(cell)
+        }
+        var measured = [(Int, NativeLogCell, CGFloat)]()
+        var covered: CGFloat = 0
+        let lastNeeded = height + max(0, offset) + 48
+        for j in tentative..<end {
+            let i = tail ? end - 1 - (j - tentative) : j
+            let entry = rows[i]
+            let cell: NativeLogCell
+            if let existing = cells[entry.sequence] { cell = existing }
+            else {
+                if let recycled = spare.popLast() { cell = recycled }
+                else {
+                    cell = NativeLogCell(frame: .zero)
+                    cell.refresh = { [weak self] in self?.scheduleRefresh() }
+                    canvas.addSubview(cell)
+                }
+                cells[entry.sequence] = cell
+            }
+            let h = cell.configure(state.row(entry), width: width - 12)
+            heights.measure(i, height: h + 2)
+            measured.append((i, cell, h))
+            covered += h + 2
+            if tail && covered >= height + 24 { break }
+            if !tail && find == nil && i >= target && covered >= lastNeeded + (measured.first?.2 ?? 0) { break }
+        }
+        if tail { measured.reverse() }
+        let first = measured.first?.0 ?? tentative
+        if first > tentative {
+            for i in tentative..<first {
+                if let old = cells.removeValue(forKey: rows[i].sequence) {
+                    old.recycle()
+                    spare.append(old)
+                }
+            }
+        }
+        if let last = measured.last?.0, last + 1 < end {
+            for i in (last+1)..<end {
+                if let old = cells.removeValue(forKey: rows[i].sequence) {
+                    old.recycle()
+                    spare.append(old)
+                }
+            }
+        }
+        var y = heights.y(first)
+        for (_, cell, h) in measured {
+            cell.frame = NSRect(x: 6, y: y, width: width-12, height: h)
+            y += h + 2
+        }
+        canvas.setFrameSize(NSSize(width: width, height: max(height, heights.y(rows.count))))
+        let bottom = max(0, canvas.frame.height - height)
+        let wanted = tail ? bottom : heights.y(target) + (find == nil ? offset : -height / 2)
+        contentView.scroll(to: NSPoint(x: 0, y: min(bottom, max(0, wanted))))
+        reflectScrolledClipView(contentView)
+        latest.isHidden = tail
+        if tail { lastSeen = rows.last?.sequence }
+        else {
+            let unseen = lastSeen.map { rows.count - rows.lowerBound($0 &+ 1) } ?? 0
+            latest.title = unseen > 0 ? "\(unseen) new • Latest" : "Jump to latest"
+        }
+        #if CONSOLE_BENCHMARK
+        ConsoleBenchmark.offset = contentView.bounds.minY
+        #endif
+    }
+}

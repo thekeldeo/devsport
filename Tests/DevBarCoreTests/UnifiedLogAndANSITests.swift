@@ -93,3 +93,14 @@ import Testing
         Issue.record("Expected status event when log stream exits non-zero")
     }
 }
+
+@Test func ansiScannerPreservesUTF8RunsAndPartialControlSemantics() {
+    let esc = "\u{1B}"
+    let text = String(repeating: "👩🏽‍💻αé💡", count: 500)
+    #expect(ANSISanitizer.strip(text + esc + "[38;5;14m" + text + esc + "[0m") == text + text)
+    #expect(ANSISanitizer.strip("before" + esc + "(🙂after") == "beforeafter")
+    #expect(ANSISanitizer.strip("a" + esc + "Ωb\r" + esc) == "aΩb")
+    #expect(ANSISanitizer.strip(text + esc + "]unclosed") == text)
+    #expect(ANSISanitizer.strip("α" + esc + "[31") == "α")
+    #expect(ANSISanitizer.strip(esc + "[3;0" + esc + "[1m🙂") == "🙂")
+}

@@ -1,0 +1,32 @@
+{
+  "trials": [
+    {
+      "0": {
+        "screen_max": 120,
+        "requested": 60,
+        "calibration_fps": 60.07237173110165,
+        "verified": true,
+        "navigation_ms": 154981.34908401966,
+        "search_ms_p50": 158.47162508964539,
+        "search_ms_p95": 183.31504094600677,
+        "search_ms_p99": 183.31504094600677
+      },
+      "1": {
+        "screen_max": 120,
+        "requested": 60,
+        "calibration_fps": 60.03483690254014,
+        "verified": true,
+        "navigation_ms": 2.677042007446289,
+        "search_ms_p50": 25.85058295726776,
+        "search_ms_p95": 34.454334020614624,
+        "search_ms_p99": 34.454334020614624
+      }
+    }
+  ],
+  "paired_baseline_over_candidate": {
+    "navigation_ms": 57892.759490860975,
+    "search_ms_p50": 6.130292123454488,
+    "search_ms_p95": 5.320521964996514,
+    "search_ms_p99": 5.320521964996514
+  }
+}

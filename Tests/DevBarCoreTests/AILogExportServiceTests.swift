@@ -191,3 +191,23 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
     #expect(reason.contains("Warp"))
     #expect(clipboardText?.contains("# DevBar Log Context") == true)
 }
+
+@Test func frozenCopyAndAIContextRetainOriginalSelectionDuringRollover() async {
+    var rows = (1...600).map {
+        LogEntry(sequence: UInt64($0), source: .supervised, severity: $0 == 3 ? .error : .info,
+                 message: "record-\($0)", serviceLabel: "fixture")
+    }
+    let snapshot = LogCopy(rows: rows, selected: [3, 1], includeService: true)
+    let context = AILogExportContext(services: [.init(name: "fixture", targetIdentifier: "PID 42")],
+                                     visibleEntries: rows, selectedEntryIDs: [3, 1])
+    rows.removeAll()
+    let output = await Task.detached {
+        (snapshot.format(.selected), snapshot.format(.errors), snapshot.format(.last(100)),
+         snapshot.format(.raw), AILogExportService.formatMarkdownBundle(context))
+    }.value
+    #expect(output.0.split(separator: "\n").map { $0.split(separator: " ").last! } == ["record-1", "record-3"])
+    #expect(output.1.contains("record-3") && !output.1.contains("record-4"))
+    #expect(output.2.split(separator: "\n").count == 100)
+    #expect(output.3.hasPrefix("record-1\nrecord-2"))
+    #expect(output.4.contains("fixture") && output.4.contains("record-3") && !output.4.contains("record-2"))
+}

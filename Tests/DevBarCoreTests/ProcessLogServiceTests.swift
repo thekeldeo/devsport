@@ -666,3 +666,103 @@ private struct StubProcessTreePortProbe: PortProbing {
     #expect(entries.map(\.message) == Array(lines.suffix(5_000)))
     #expect(count > 0 && count < 20)
 }
+
+@Test func supervisedReplayAndConcurrentChunksPrecedeDescriptorInspection() async throws {
+    final class HeldProbe: PortProbing, @unchecked Sendable {
+        let held = OSAllocatedUnfairLock(initialState: false)
+        let release = DispatchSemaphore(value: 0)
+        func scanListeners() -> [RawPortSample] { [] }
+        func inspectProcess(pid: Int32) -> RawProcessInfo? { nil }
+        func inspectOpenFiles(pid: Int32) -> [ProcessOpenFile] {
+            held.withLock { $0 = true }
+            _ = release.wait(timeout: .now() + 5)
+            return []
+        }
+    }
+    let probe = HeldProbe()
+    let service = ProcessLogService(portProbe: probe, unifiedLogStreamer: MockUnifiedLogStreamer(), flushInterval: 0.01)
+    let proc = SupervisedProcess(workspacePath: "/tmp", command: "python", pid: 120, state: .running,
+                                 logBuffer: LogRingBuffer(lines: ["seed"]))
+    let selection = Task { await service.selectTarget(.hostProcess(pid: 120), supervisedProcesses: [proc]) }
+    for _ in 0..<100 where !probe.held.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(5)) }
+    #expect(probe.held.withLock { $0 })
+    #expect(await service.currentSnapshot().entries.map(\.message) == ["seed"])
+    await service.appendSupervisedOutput(id: proc.id, startedAt: proc.startedAt.addingTimeInterval(1), lines: ["wrong"], total: 2)
+    await service.appendSupervisedOutput(id: proc.id, startedAt: proc.startedAt, lines: ["seed","live"], total: 2)
+    for _ in 0..<100 {
+        if await service.currentSnapshot().entries.count == 2 { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(await service.currentSnapshot().entries.map(\.message) == ["seed", "live"])
+    await service.stop()
+    probe.release.signal()
+    await selection.value
+    #expect(await service.currentSnapshot().entries.isEmpty)
+}
+
+@Test func pagedSessionSharesCompletePagesAndPreservesFrozenRevisions() async throws {
+    let service = ProcessLogService(portProbe: StubLogPortProbe(openFilesByPID: [:]), flushInterval: 0.005)
+    let proc = SupervisedProcess(workspacePath: "/tmp", command: "node", pid: 71, state: .running)
+    await service.selectTarget(.hostProcess(pid: 71), supervisedProcesses: [proc])
+    await service.appendSupervisedOutput(id: proc.id, lines: (1...5000).map(String.init), total: 5000)
+    for _ in 0..<100 {
+        if await service.currentSnapshot().entryCount == 5000 { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    let first = await service.currentSnapshot()
+    #expect(first.pages.sharedTailUpperBound == 8)
+    await service.appendSupervisedOutput(id: proc.id, lines: (5001...5020).map(String.init), total: 5020)
+    for _ in 0..<100 {
+        if await service.currentSnapshot().lastSequence == 5020 { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    let second = await service.currentSnapshot()
+    #expect(first.revision < second.revision)
+    #if DEBUG
+    #expect(first.pages.sharesCompletedPages(with: second.pages))
+    #endif
+    #expect(first.entries.map(\.sequence) == Array(UInt64(1)...5000))
+    #expect(second.entries.map(\.sequence) == Array(UInt64(21)...5020))
+    #expect(second.entries.map(\.message) == (21...5020).map(String.init))
+}
+
+@MainActor
+@Test func stalledMainConsumerReceivesOnlyNewestCompleteRevision() async throws {
+    var received: [ProcessLogSessionSnapshot] = []
+    let delivery = LogDelivery { received.append($0) }
+    var scheduled = 0
+    var pages = LogPages<LogEntry>()
+    for revision in 1...100 {
+        for i in 0..<100 {
+            let seq = UInt64((revision-1)*100+i+1)
+            pages.append(LogEntry(sequence: seq, timestamp: Date(), source: .supervised, message: "line"))
+        }
+        pages.trim(to: 1000)
+        var snapshot = ProcessLogSessionSnapshot(statusMessages: ["status-\(revision)"])
+        snapshot.revision = UInt64(revision)
+        snapshot.pages = pages
+        if delivery.submit(snapshot) { scheduled += 1 }
+    }
+    #expect(scheduled == 1)
+    for _ in 0..<50 where received.isEmpty { await Task.yield() }
+    #expect(received.count == 1)
+    #expect(received.first?.entries.map(\.sequence) == Array(UInt64(9001)...10000))
+    #expect(received.first?.statusMessages == ["status-100"])
+}
+
+@Test func staleClearCannotAffectNewRequestAndClearingCancelsFlush() async throws {
+    let service = ProcessLogService(portProbe: StubLogPortProbe(openFilesByPID: [:]), flushInterval: 5)
+    let request = UUID()
+    let proc = SupervisedProcess(workspacePath: "/tmp", command: "node", pid: 21, state: .running)
+    let descriptor = ProcessLogTargetDescriptor(target: .hostProcess(pid: 21), targetID: "pid:21",
+                                                serviceLabel: "app", colorIndex: 0)
+    await service.selectTargets([descriptor], supervisedProcesses: [proc], requestID: request)
+    await service.appendSupervisedOutput(id: proc.id, lines: ["one"], total: 1)
+    await service.clearLogs(request: UUID(), epoch: 1)
+    #expect(await service.hasScheduledFlush)
+    await service.clearLogs(request: request, epoch: 2)
+    await service.clearLogs(request: request, epoch: 1)
+    #expect(await !service.hasScheduledFlush)
+    #expect(await service.currentSnapshot().clearEpoch == 2)
+    #expect(await service.currentSnapshot().entryCount == 0)
+}

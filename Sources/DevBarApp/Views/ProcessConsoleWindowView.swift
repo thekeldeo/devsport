@@ -54,13 +54,13 @@ struct ProcessConsoleWindowView: View {
 
                 M3Divider()
 
-                if let ttyPath = store.logSession.attachedTTYPath {
+                if let ttyPath = store.logMetadata.attachedTTYPath {
                     externalTTYBanner(ttyPath: ttyPath)
                         .padding(.horizontal, M3Spacing.md)
                         .padding(.top, M3Spacing.sm)
                 }
 
-                if !store.logSession.statusMessages.isEmpty {
+                if !store.logMetadata.statusMessages.isEmpty {
                     statusMessagesBanner
                         .padding(.horizontal, M3Spacing.md)
                         .padding(.top, M3Spacing.sm)
@@ -358,7 +358,7 @@ struct ProcessConsoleWindowView: View {
 
             M3Divider()
 
-            if !store.logSession.statusMessages.isEmpty {
+            if !store.logMetadata.statusMessages.isEmpty {
                 statusMessagesBanner
                     .padding(.horizontal, M3Spacing.md)
                     .padding(.top, M3Spacing.sm)
@@ -377,7 +377,7 @@ struct ProcessConsoleWindowView: View {
 
             M3Divider()
 
-            if logTargets.isEmpty && store.logSession.entries.isEmpty {
+            if logTargets.isEmpty && !store.hasLogEntries {
                 ContentUnavailableView(
                     "No Active Log Streams",
                     systemImage: "checklist",
@@ -539,17 +539,17 @@ struct ProcessConsoleWindowView: View {
 
     private var activeSourceBadges: some View {
         HStack(spacing: 4) {
-            ForEach(store.logSession.activeSources, id: \.self) { source in
+            ForEach(store.logMetadata.activeSources, id: \.self) { source in
                 M3Badge(text: source.displayName, tone: sourceTone(source))
             }
-            if let inspection = store.logSession.streamInspection {
+            if let inspection = store.logMetadata.streamInspection {
                 M3Badge(text: "FD1: \(inspection.stdout.displayDescription)", tone: .neutral)
             }
         }
     }
 
     private func externalTTYBanner(ttyPath: String) -> some View {
-        let detail = store.logSession.targets.first?.stdoutOnly == true
+        let detail = store.logMetadata.targets.first?.stdoutOnly == true
             ? "Relaunch Supervised to capture stdout."
             : store.processLogsOnly
             ? "System com.apple.* logs are filtered. Relaunch Supervised to capture full stdout/stderr."
@@ -571,7 +571,7 @@ struct ProcessConsoleWindowView: View {
 
     private var statusMessagesBanner: some View {
         VStack(alignment: .leading, spacing: 4) {
-            ForEach(store.logSession.statusMessages, id: \.self) { msg in
+            ForEach(store.logMetadata.statusMessages, id: \.self) { msg in
                 HStack(spacing: M3Spacing.xs) {
                     Image(systemName: "exclamationmark.circle")
                         .font(.caption)
@@ -665,13 +665,13 @@ struct ProcessConsoleWindowView: View {
 
 // MARK: - Shared Helpers
 
-private func copyStringToPasteboard(_ text: String) {
+func copyStringToPasteboard(_ text: String) {
     let pasteboard = NSPasteboard.general
     pasteboard.clearContents()
     pasteboard.setString(text, forType: .string)
 }
 
-private func consoleServiceToneColor(for index: Int) -> Color {
+func consoleServiceToneColor(for index: Int) -> Color {
     let palette: [Color] = [
         M3Color.primary,
         M3Color.tertiary,
@@ -683,7 +683,7 @@ private func consoleServiceToneColor(for index: Int) -> Color {
     return palette[abs(index) % palette.count]
 }
 
-private func consoleStructuredTokenColor(_ kind: StructuredTokenKind) -> Color {
+func consoleStructuredTokenColor(_ kind: StructuredTokenKind) -> Color {
     switch kind {
     case .key: return M3Color.primary
     case .string: return M3Color.success
@@ -695,7 +695,7 @@ private func consoleStructuredTokenColor(_ kind: StructuredTokenKind) -> Color {
     }
 }
 
-private func consoleSourceTone(_ source: LogSourceKind) -> M3Tone {
+func consoleSourceTone(_ source: LogSourceKind) -> M3Tone {
     switch source {
     case .unifiedLog: return .unifiedLog
     case .file: return .primary
@@ -704,7 +704,7 @@ private func consoleSourceTone(_ source: LogSourceKind) -> M3Tone {
     }
 }
 
-private func consoleSeverityColor(_ severity: LogSeverity) -> Color {
+func consoleSeverityColor(_ severity: LogSeverity) -> Color {
     switch severity {
     case .debug: return M3Color.onSurfaceVariant
     case .info: return M3Color.primary
@@ -833,6 +833,10 @@ private struct SelectionSummary {
 // MARK: - Isolated Sidebar View
 
 private struct ConsoleSidebarView: View {
+    private final class Expansion: ObservableObject {
+        @Published var active = false
+    }
+    @StateObject private var searchExpansion = Expansion()
     @Bindable var store: RuntimeStore
     let onImportMprocs: () -> Void
     let onExportMprocs: (SavedProject) -> Void
@@ -920,6 +924,7 @@ private struct ConsoleSidebarView: View {
             let savedProjects = store.consoleSavedProjects
             let layout = store.consoleRuntimeLayout
             let queryActive = !store.consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let expandMatches = queryActive && (searchExpansion.active || !store.hasLogEntries)
             if savedProjects.isEmpty && layout.projects.isEmpty && layout.other.isEmpty {
                 VStack(spacing: M3Spacing.xs) {
                     Image(systemName: queryActive ? "line.3.horizontal.decrease.circle" : store.consoleTab.systemImage)
@@ -944,7 +949,7 @@ private struct ConsoleSidebarView: View {
                     if !savedProjects.isEmpty {
                         Section {
                             ForEach(savedProjects) { projection in
-                                savedProjectRows(projection, queryActive: queryActive)
+                                savedProjectRows(projection, queryActive: expandMatches)
                             }
                         } header: {
                             Text("Saved Projects")
@@ -957,7 +962,7 @@ private struct ConsoleSidebarView: View {
                     if !layout.projects.isEmpty {
                         Section {
                             ForEach(layout.projects) { group in
-                                sidebarGroupRows(group, queryActive: queryActive)
+                                sidebarGroupRows(group, queryActive: expandMatches)
                             }
                         } header: {
                             Text("Workspaces")
@@ -970,7 +975,7 @@ private struct ConsoleSidebarView: View {
                     if !layout.other.isEmpty {
                         Section {
                             ForEach(layout.other) { group in
-                                sidebarGroupRows(group, queryActive: queryActive)
+                                sidebarGroupRows(group, queryActive: expandMatches)
                             }
                         } header: {
                             Text("Other")
@@ -990,6 +995,17 @@ private struct ConsoleSidebarView: View {
         .padding(.top, M3Spacing.sm)
         .padding(.horizontal, M3Spacing.sm)
         .background(M3Color.surfaceContainerLow)
+        // A live list competes with the text field for a display pass.
+        // During opening, expand immediately to avoid a second list update
+        // during the inventory scan and initial log layout.
+        .task(id: !store.consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            if store.consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if searchExpansion.active { searchExpansion.active = false }
+            } else {
+                if store.hasLogEntries { try? await Task.sleep(for: .milliseconds(35)) }
+                if !Task.isCancelled { searchExpansion.active = true }
+            }
+        }
     }
 
     @ViewBuilder
@@ -1925,9 +1941,8 @@ private struct ConsoleFilterToolbarView: View {
     @Bindable var store: RuntimeStore
 
     var body: some View {
-        let visibleEntries = store.filteredConsoleLogEntries
         let trimmedQuery = store.logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let searchIndex = store.currentLogSearchIndex()
+        let searchIndex = store.displayedLogIndex
 
         VStack(alignment: .leading, spacing: M3Spacing.xs) {
             HStack(spacing: M3Spacing.xs) {
@@ -1955,7 +1970,7 @@ private struct ConsoleFilterToolbarView: View {
                         return "\(clamped + 1)/\(searchIndex.totalCount)"
                     }()
 
-                    Text(countLabel)
+                    Text(store.isLogSearchPending ? "Searching…" : countLabel)
                         .font(M3Typography.monoCaption)
                         .foregroundStyle(searchIndex.totalCount > 0 ? M3Color.onSurface : M3Color.error)
                         .padding(.horizontal, 6)
@@ -1965,23 +1980,21 @@ private struct ConsoleFilterToolbarView: View {
                         .fixedSize(horizontal: true, vertical: false)
 
                     Button {
-                        let payloads = store.currentExpandedStructuredPayloads()
-                        _ = store.stepSearchMatch(delta: -1, expandedStructuredPayloads: payloads)
+                        store.stepDisplayedMatch(delta: -1)
                     } label: {
                         Image(systemName: "chevron.up")
                     }
                     .m3Button(.icon, density: .mini)
-                    .disabled(searchIndex.totalCount == 0)
+                    .disabled(store.isLogSearchPending || searchIndex.totalCount == 0)
                     .help("Previous match")
 
                     Button {
-                        let payloads = store.currentExpandedStructuredPayloads()
-                        _ = store.stepSearchMatch(delta: 1, expandedStructuredPayloads: payloads)
+                        store.stepDisplayedMatch(delta: 1)
                     } label: {
                         Image(systemName: "chevron.down")
                     }
                     .m3Button(.icon, density: .mini)
-                    .disabled(searchIndex.totalCount == 0)
+                    .disabled(store.isLogSearchPending || searchIndex.totalCount == 0)
                     .help("Next match")
                 }
             }
@@ -1989,7 +2002,7 @@ private struct ConsoleFilterToolbarView: View {
             M3FlowLayout(horizontalSpacing: M3Spacing.xs, verticalSpacing: M3Spacing.xs) {
                 Picker("Source", selection: $store.logSourceFilter) {
                     Text("All Sources").tag(LogSourceFilter.all)
-                    ForEach(store.logSession.activeSources, id: \.self) { source in
+                    ForEach(store.logMetadata.activeSources, id: \.self) { source in
                         Text(source.displayName).tag(LogSourceFilter.specific(source))
                     }
                 }
@@ -2002,7 +2015,7 @@ private struct ConsoleFilterToolbarView: View {
                 }
                 .frame(width: 118)
 
-                if !store.logSession.targets.isEmpty && store.logSession.targets.allSatisfy(\.stdoutOnly) {
+                if !store.logMetadata.targets.isEmpty && store.logMetadata.targets.allSatisfy(\.stdoutOnly) {
                     Text("Stdout only")
                 } else {
                     Toggle("Process only", isOn: $store.processLogsOnly)
@@ -2023,43 +2036,43 @@ private struct ConsoleFilterToolbarView: View {
 
                 Menu {
                     Button("Copy Selected (\(store.selectedLogEntryIDs.count))") {
-                        copyStringToPasteboard(store.formattedSelectedLogsForClipboard())
+                        store.copyDisplayedLogs(.selected)
                     }
                     .disabled(store.selectedLogEntryIDs.isEmpty)
 
                     Button("Copy Visible") {
-                        copyStringToPasteboard(store.formattedVisibleLogsForClipboard())
+                        store.copyDisplayedLogs(.visible)
                     }
-                    .disabled(visibleEntries.isEmpty)
+                    .disabled(!store.hasDisplayedRows)
 
                     Button("Copy Last 100 Lines") {
-                        copyStringToPasteboard(store.formattedLastLinesForClipboard(count: 100))
+                        store.copyDisplayedLogs(.last(100))
                     }
-                    .disabled(visibleEntries.isEmpty)
+                    .disabled(!store.hasDisplayedRows)
 
                     Button("Copy Errors Only") {
-                        copyStringToPasteboard(store.formattedErrorLogsForClipboard())
+                        store.copyDisplayedLogs(.errors)
                     }
-                    .disabled(!visibleEntries.contains(where: { $0.severity >= .error }))
+                    .disabled(!store.hasDisplayedErrors)
 
                     Button("Copy Raw Messages") {
-                        copyStringToPasteboard(store.formattedRawMessagesForClipboard())
+                        store.copyDisplayedLogs(.raw)
                     }
-                    .disabled(visibleEntries.isEmpty)
+                    .disabled(!store.hasDisplayedRows)
                 } label: {
                     M3MenuPillLabel(title: "Copy", systemImage: "doc.on.doc", variant: .outlined, density: .small)
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .disabled(visibleEntries.isEmpty)
+                .disabled(!store.hasDisplayedRows)
 
                 Menu {
                     Button {
-                        _ = store.copyLogsForAI()
+                        store.exportDisplayedLogs()
                     } label: {
                         Label("Copy for AI", systemImage: "doc.on.clipboard")
                     }
-                    .disabled(visibleEntries.isEmpty && store.selectedLogTargets.isEmpty)
+                    .disabled(!store.hasDisplayedRows && store.selectedLogTargets.isEmpty)
 
                     Divider()
 
@@ -2069,7 +2082,7 @@ private struct ConsoleFilterToolbarView: View {
                     } else {
                         ForEach(store.installedAICLIs) { agent in
                             Button {
-                                _ = store.launchAIAgent(agent)
+                                store.exportDisplayedLogs(agent: agent)
                             } label: {
                                 Label("Open in \(agent.cli.displayName)", systemImage: "terminal")
                             }
@@ -2094,13 +2107,23 @@ private struct ConsoleFilterToolbarView: View {
                     Label("Clear", systemImage: "trash")
                 }
                 .m3Button(.outlined, density: .small)
-                .disabled(store.logSession.entries.isEmpty)
+                .disabled(!store.hasLogEntries)
             }
         }
     }
 }
 
 // MARK: - Isolated Log Stream View
+
+func selectedLogProvider(_ snapshot: LogCopy) -> NSItemProvider {
+    let provider = NSItemProvider()
+    provider.registerDataRepresentation(forTypeIdentifier: UTType.utf8PlainText.identifier,
+                                         visibility: .all) { completion in
+        completion(Data(snapshot.format(.selected).utf8), nil)
+        return nil
+    }
+    return provider
+}
 
 private struct ConsoleLogStreamView: View {
     @Bindable var store: RuntimeStore
@@ -2109,16 +2132,28 @@ private struct ConsoleLogStreamView: View {
     @StateObject private var follow = LogFollowState()
 
     var body: some View {
-        let entries = store.filteredConsoleLogEntries
-        let trimmedQuery = store.logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let searchIndex = store.currentLogSearchIndex()
-        let showServiceBadge = store.logSession.targets.count > 1
+        let entries = store.displayedLogRows
+        let trimmedQuery = store.displayedLogQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let searchIndex = store.displayedLogIndex
+        let showServiceBadge = store.logMetadata.targets.count > 1
 
+        if LogViewport.enabled && !entries.isEmpty {
+            LogViewport(store: store, entries: entries, showService: showServiceBadge,
+                        query: trimmedQuery, active: searchIndex.activeLocation(at: store.activeSearchMatchIndex),
+                        selection: store.selectedLogEntryIDs, expanded: store.expandedStructuredViewModes,
+                        paused: store.isLogTailPaused, findToken: store.searchScrollRequestToken)
+        } else {
+            swiftList(entries: store.displayedLogEntries, trimmedQuery: trimmedQuery, searchIndex: searchIndex, showServiceBadge: showServiceBadge)
+        }
+    }
+
+    private func swiftList(entries: [LogEntry], trimmedQuery: String, searchIndex: LogSearchIndex,
+                           showServiceBadge: Bool) -> some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 if entries.isEmpty {
                     VStack(alignment: .leading, spacing: M3Spacing.xs) {
-                        Text(store.logSession.entries.isEmpty
+                        Text(!store.hasLogEntries
                              ? "Waiting for log entries..."
                              : "No log entries match the current filters.")
                             .font(M3Typography.monoBody)
@@ -2130,8 +2165,7 @@ private struct ConsoleLogStreamView: View {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(entries) { entry in
                             let isSelected = store.selectedLogEntryIDs.contains(entry.sequence)
-                            let badgeInfo = store.structuredBadgeInfo(for: entry)
-                            let isExpanded = badgeInfo != nil && store.expandedStructuredLogEntryIDs.contains(entry.sequence)
+                            let isExpanded = store.expandedStructuredLogEntryIDs.contains(entry.sequence)
                             let expandedMode = store.expandedStructuredViewModes[entry.sequence] ?? .primary
                             let activeMessageMatch = trimmedQuery.isEmpty ? nil : searchIndex.activeMatchIndexInSegment(
                                 for: entry.sequence,
@@ -2150,8 +2184,7 @@ private struct ConsoleLogStreamView: View {
                                 isSelected: isSelected,
                                 isExpanded: isExpanded,
                                 expandedMode: expandedMode,
-                                badgeInfo: badgeInfo,
-                                searchQuery: trimmedQuery.isEmpty ? "" : store.logSearchQuery,
+                                searchQuery: trimmedQuery.isEmpty ? "" : store.displayedLogQuery,
                                 activeMessageMatch: activeMessageMatch,
                                 activeStructuredMatch: activeStructuredMatch,
                                 store: store,
@@ -2177,13 +2210,15 @@ private struct ConsoleLogStreamView: View {
             .focused($isLogStreamFocused)
             .onCopyCommand {
                 guard !store.selectedLogEntryIDs.isEmpty else { return [] }
-                return [NSItemProvider(object: store.formattedSelectedLogsForClipboard() as NSString)]
+                let snapshot = store.freezeDisplayedLogs()
+                let provider = selectedLogProvider(snapshot)
+                return [provider]
             }
-            .trackScrollBottom { atBottom, contentChanged in
+            .trackScrollBottom(follow: follow, paused: store.isLogTailPaused) { atBottom, contentChanged in
                 if atBottom {
                     if !follow.isFollowingTail { follow.isFollowingTail = true }
                     if follow.unseenLogCount != 0 { follow.unseenLogCount = 0 }
-                } else if !contentChanged && follow.isFollowingTail {
+                } else if (follow.userScrolling || !contentChanged && NSApp.currentEvent?.type == .scrollWheel) && follow.isFollowingTail {
                     // Content unchanged but offset moved away from bottom: the user scrolled.
                     follow.isFollowingTail = false
                 }
@@ -2195,8 +2230,11 @@ private struct ConsoleLogStreamView: View {
                 follow.lastSeenSequence = last
                 proxy.scrollTo(last, anchor: .bottom)
             }
-            .onChange(of: entries.last?.sequence) { _, lastSequence in
-                guard let lastSequence else { return }
+            .task(id: entries.last?.sequence) { @MainActor in
+                guard let lastSequence = entries.last?.sequence else { return }
+                // Resolve the new last ID after the lazy stack has applied a rolling replacement.
+                await Task.yield()
+                guard !Task.isCancelled else { return }
                 if follow.isFollowingTail && !store.isLogTailPaused {
                     proxy.scrollTo(lastSequence, anchor: .bottom)
                 } else {
@@ -2229,6 +2267,7 @@ private struct ConsoleLogStreamView: View {
             }
             .onChange(of: store.searchScrollRequestToken) { _, _ in
                 guard let targetSeq = store.searchScrollTargetSequence else { return }
+                follow.isFollowingTail = false
                 withAnimation(.easeInOut(duration: 0.15)) {
                     proxy.scrollTo(targetSeq, anchor: .center)
                 }
@@ -2243,6 +2282,7 @@ private struct ConsoleLogStreamView: View {
 private final class LogFollowState: ObservableObject {
     @Published var isFollowingTail = true
     @Published var unseenLogCount = 0
+    var userScrolling = false
     var lastSeenSequence: UInt64?
 }
 
@@ -2259,9 +2299,13 @@ private struct ScrollBottomState: Equatable {
 private extension View {
     /// Reports whether the scroll view is at its bottom edge (macOS 15+; no-op on older systems).
     @ViewBuilder
-    func trackScrollBottom(_ handler: @escaping (_ atBottom: Bool, _ contentChanged: Bool) -> Void) -> some View {
+    func trackScrollBottom(follow: LogFollowState, paused: Bool, _ handler: @escaping (_ atBottom: Bool, _ contentChanged: Bool) -> Void) -> some View {
         if #available(macOS 15.0, *) {
-            self.onScrollGeometryChange(for: ScrollBottomState.self) { geo in
+            self.defaultScrollAnchor(follow.isFollowingTail && !paused ? .bottom : nil, for: .sizeChanges)
+                .onScrollPhaseChange { _, phase in
+                    follow.userScrolling = phase == .interacting || phase == .decelerating
+                }
+                .onScrollGeometryChange(for: ScrollBottomState.self) { geo in
                 let maxOffset = geo.contentSize.height - geo.containerSize.height
                 var state = ScrollBottomState(
                     atBottom: geo.contentOffset.y >= maxOffset - 24,
@@ -2285,13 +2329,33 @@ private extension View {
 
 // MARK: - Equatable Log Row View
 
-private struct ConsoleLogRowView: View, Equatable {
+struct ConsoleLogRowView: View, Equatable {
     let entry: LogEntry
     let showServiceBadge: Bool
     let isSelected: Bool
     let isExpanded: Bool
     let expandedMode: StructuredLogExpandedMode
-    let badgeInfo: StructuredLogBadgeInfo?
+    private final class Prepared: ObservableObject {
+        @Published var decoration: LogDecoration?
+        @Published var highlights: (Token, AttributedString?, AttributedString?)?
+    }
+    @StateObject private var prepared = Prepared()
+    private var decoration: LogDecoration? { prepared.decoration }
+    private var current: LogDecoration? { decoration?.sequence == entry.sequence ? decoration : nil }
+    private var badgeInfo: StructuredLogBadgeInfo? { current?.badge }
+    private struct Token: Hashable {
+        let id: UInt64
+        let expanded: Bool
+        let mode: StructuredLogExpandedMode
+        let query: String
+        let active: Int?
+        let structured: Int?
+    }
+    private var token: Token {
+        Token(id: entry.sequence, expanded: isExpanded, mode: expandedMode, query: searchQuery,
+              active: activeMessageMatch, structured: activeStructuredMatch)
+    }
+    private var highlights: (Token, AttributedString?, AttributedString?)? { prepared.highlights }
     let searchQuery: String
     let activeMessageMatch: Int?
     let activeStructuredMatch: Int?
@@ -2305,13 +2369,23 @@ private struct ConsoleLogRowView: View, Equatable {
             && lhs.isSelected == rhs.isSelected
             && lhs.isExpanded == rhs.isExpanded
             && lhs.expandedMode == rhs.expandedMode
-            && lhs.badgeInfo == rhs.badgeInfo
             && lhs.searchQuery == rhs.searchQuery
             && lhs.activeMessageMatch == rhs.activeMessageMatch
             && lhs.activeStructuredMatch == rhs.activeStructuredMatch
     }
 
+    private func copyStructured(_ extract: @escaping @Sendable (LogDecoration) -> String?) {
+        let cache = store.logDecorations
+        store.copyPrepared { [entry] in
+            guard let result = try? await cache.prepare(entry, expanded: true) else { return nil }
+            return extract(result)
+        }
+    }
+
     var body: some View {
+        #if CONSOLE_BENCHMARK
+        ConsoleBenchmark.configured += 1
+        #endif
         let sourceStyle = consoleSourceTone(entry.source)
         let baseMessageColor = entry.severity >= .error ? consoleSeverityColor(entry.severity) : M3Color.onSurface
 
@@ -2416,14 +2490,8 @@ private struct ConsoleLogRowView: View, Equatable {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text(
-                        LogSearchHighlighter.highlightedString(
-                            entry.message.isEmpty ? " " : entry.message,
-                            query: searchQuery,
-                            activeMatchIndex: activeMessageMatch,
-                            baseForeground: baseMessageColor
-                        )
-                    )
+                    Text((highlights?.0 == token ? highlights?.1 : nil) ?? AttributedString(entry.message))
+                    .foregroundStyle(baseMessageColor)
                     .font(M3Typography.monoBody)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2432,10 +2500,12 @@ private struct ConsoleLogRowView: View, Equatable {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if isExpanded, let parsed = store.parsedStructuredContent(for: entry) {
+            if isExpanded, let parsed = current?.parsed {
                 ConsoleExpandedStructuredBlockView(
                     entry: entry,
                     parsed: parsed,
+                    nested: current?.nested,
+                    highlighted: highlights?.0 == token ? highlights?.2 : nil,
                     expandedMode: expandedMode,
                     searchQuery: searchQuery,
                     activeStructuredMatch: activeStructuredMatch,
@@ -2461,6 +2531,28 @@ private struct ConsoleLogRowView: View, Equatable {
                 onSelect()
             }
         )
+        .task(id: token) {
+            let key = token
+            guard let result = try? await store.logDecorations.prepare(entry, expanded: isExpanded),
+                  !Task.isCancelled else { return }
+            if result.badge != nil { prepared.decoration = result }
+            guard !key.query.isEmpty || key.expanded else { return }
+            let worker = Task.detached(priority: .userInitiated) { [entry] in
+                let message = key.query.isEmpty ? nil : LogSearchHighlighter.highlightedString(
+                    entry.message, query: key.query, activeMatchIndex: key.active)
+                var block: AttributedString?
+                if key.expanded, let parsed = result.parsed, !Task.isCancelled {
+                    var tokens = parsed.tokens
+                    if key.mode == .embeddedSQL { tokens = parsed.embeddedSQLFields.first?.tokens ?? tokens }
+                    if key.mode == .expandedNestedJSON { tokens = result.nested?.tokens ?? tokens }
+                    block = LogSearchHighlighter.highlightedStructuredString(tokens: tokens, query: key.query,
+                        activeMatchIndex: key.structured, colorForToken: consoleStructuredTokenColor)
+                }
+                return (message, block)
+            }
+            let colors = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            if !Task.isCancelled { prepared.highlights = (key, colors.0, colors.1) }
+        }
         .contextMenu {
             Button("Copy Message") {
                 copyStringToPasteboard(entry.message)
@@ -2470,31 +2562,23 @@ private struct ConsoleLogRowView: View, Equatable {
                 copyStringToPasteboard(store.formattedSingleLogLine(entry))
             }
 
-            if badgeInfo != nil, let parsed = store.parsedStructuredContent(for: entry) {
+            if let badgeInfo {
                 Divider()
-                let kindName = parsed.kind == .json ? "JSON" : "SQL"
-                Button("Copy Formatted \(kindName)") {
-                    copyStringToPasteboard(parsed.formattedPayload)
+                let kindName = badgeInfo.primaryKind == .json ? "JSON" : "SQL"
+                Button("Copy Formatted \(kindName)") { copyStructured { $0.parsed?.formattedPayload } }
+                Button("Copy Raw \(kindName)") { copyStructured { $0.parsed?.rawPayload } }
+                if badgeInfo.hasEmbeddedSQL {
+                    Button("Copy Formatted SQL") { copyStructured { $0.parsed?.embeddedSQLFields.first?.formattedPayload } }
                 }
-                Button("Copy Raw \(kindName)") {
-                    copyStringToPasteboard(parsed.rawPayload)
-                }
-                if let sqlField = parsed.embeddedSQLFields.first {
-                    Button("Copy Formatted SQL (\(sqlField.keyPath))") {
-                        copyStringToPasteboard(sqlField.formattedPayload)
-                    }
-                }
-                if parsed.hasEmbeddedJSON, let nested = store.expandedNestedJSONContent(for: entry) {
-                    Button("Copy JSON (Formatted Strings)") {
-                        copyStringToPasteboard(nested.formatted)
-                    }
+                if badgeInfo.hasEmbeddedJSON {
+                    Button("Copy JSON (Formatted Strings)") { copyStructured { $0.nested?.formatted } }
                 }
             }
 
             if !store.selectedLogEntryIDs.isEmpty {
                 Divider()
                 Button("Copy Selected (\(store.selectedLogEntryIDs.count))") {
-                    copyStringToPasteboard(store.formattedSelectedLogsForClipboard())
+                    store.copyDisplayedLogs(.selected)
                 }
             }
 
@@ -2503,7 +2587,7 @@ private struct ConsoleLogRowView: View, Equatable {
             Menu("Send to AI...") {
                 let overrideSeq: UInt64? = store.selectedLogEntryIDs.contains(entry.sequence) ? nil : entry.sequence
                 Button("Copy for AI") {
-                    _ = store.copyLogsForAI(entrySequenceOverride: overrideSeq)
+                    store.exportDisplayedLogs(entrySequenceOverride: overrideSeq)
                 }
 
                 Divider()
@@ -2514,7 +2598,7 @@ private struct ConsoleLogRowView: View, Equatable {
                 } else {
                     ForEach(store.installedAICLIs) { agent in
                         Button("Open in \(agent.cli.displayName)") {
-                            _ = store.launchAIAgent(agent, entrySequenceOverride: overrideSeq)
+                            store.exportDisplayedLogs(agent: agent, entrySequenceOverride: overrideSeq)
                         }
                     }
                 }
@@ -2528,6 +2612,8 @@ private struct ConsoleLogRowView: View, Equatable {
 private struct ConsoleExpandedStructuredBlockView: View {
     let entry: LogEntry
     let parsed: ParsedStructuredLogContent
+    let nested: (formatted: String, tokens: [StructuredToken])?
+    let highlighted: AttributedString?
     let expandedMode: StructuredLogExpandedMode
     let searchQuery: String
     let activeStructuredMatch: Int?
@@ -2540,7 +2626,7 @@ private struct ConsoleExpandedStructuredBlockView: View {
 
     private var activeNestedJSON: (formatted: String, tokens: [StructuredToken])? {
         guard expandedMode == .expandedNestedJSON else { return nil }
-        return store.expandedNestedJSONContent(for: entry)
+        return nested
     }
 
     private var activeTokens: [StructuredToken] {
@@ -2635,16 +2721,7 @@ private struct ConsoleExpandedStructuredBlockView: View {
             }
 
             ScrollView([.vertical, .horizontal]) {
-                Text(
-                    store.highlightedStructuredString(
-                        for: entry,
-                        mode: expandedMode,
-                        tokens: activeTokens,
-                        query: searchQuery,
-                        activeMatchIndex: activeStructuredMatch,
-                        colorForToken: consoleStructuredTokenColor
-                    )
-                )
+                Text(highlighted ?? AttributedString(activeFormattedPayload))
                     .font(M3Typography.monoBody)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)

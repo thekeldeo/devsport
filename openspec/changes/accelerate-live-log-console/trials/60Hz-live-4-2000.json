@@ -1,0 +1,71 @@
+{
+  "trials": [
+    {
+      "0": {
+        "screen_max": 120,
+        "requested": 60,
+        "calibration_fps": 60.236486211123704,
+        "verified": true,
+        "achieved_lps": 2000.3207639353254,
+        "typing_ms_p50": 18.57799994945526,
+        "typing_ms_p95": 58.623125076293945,
+        "typing_ms_p99": 58.623125076293945,
+        "fps": 37.23498985685965,
+        "single_miss_pct": 33.78176382660688,
+        "miss_pct": 25.411061285500747,
+        "worst_gap_ms": 71.16708397865295,
+        "scroll_ms_p50": 16.7150000333786,
+        "scroll_ms_p95": 59.35729205608368,
+        "scroll_ms_p99": 64.15770900249481,
+        "callback_ms_p50": 17.182042002677917,
+        "callback_ms_p95": 56.138707995414734,
+        "callback_ms_p99": 63.16600000858307,
+        "display_proxy_ms_p50": 96.52966606616974,
+        "display_proxy_ms_p95": 146.30658400058746,
+        "display_proxy_ms_p99": 154.06837499141693
+      },
+      "1": {
+        "screen_max": 120,
+        "requested": 60,
+        "calibration_fps": 59.97318581818428,
+        "verified": true,
+        "achieved_lps": 2000.293331913965,
+        "main_cpu_ms": 22266.908,
+        "main_cpu_ms_per_mb": 1159.7347916666668,
+        "rows_configured": 21439,
+        "height_queries": 21439,
+        "typing_ms_p50": 12.268417000770569,
+        "typing_ms_p95": 18.590958952903748,
+        "typing_ms_p99": 18.590958952903748,
+        "fps": 59.93610760207225,
+        "single_miss_pct": 3.7288135593220337,
+        "miss_pct": 0.0,
+        "worst_gap_ms": 25.6875,
+        "scroll_ms_p50": 16.68766701221466,
+        "scroll_ms_p95": 24.472167015075684,
+        "scroll_ms_p99": 25.58662497997284,
+        "callback_ms_p50": 16.66433298587799,
+        "callback_ms_p95": 26.827749967575073,
+        "callback_ms_p99": 27.49691605567932,
+        "display_proxy_ms_p50": 32.61133301258087,
+        "display_proxy_ms_p95": 49.94291698932648,
+        "display_proxy_ms_p99": 57.39258301258087
+      }
+    }
+  ],
+  "paired_baseline_over_candidate": {
+    "typing_ms_p50": 1.5142947902967754,
+    "typing_ms_p95": 3.153313673856373,
+    "typing_ms_p99": 3.153313673856373,
+    "worst_gap_ms": 2.770494753426879,
+    "scroll_ms_p50": 1.0016379174598782,
+    "scroll_ms_p95": 2.4255020824072333,
+    "scroll_ms_p99": 2.5074705652938722,
+    "callback_ms_p50": 1.0310668910204,
+    "callback_ms_p95": 2.0925611750245876,
+    "callback_ms_p99": 2.2972030710890037,
+    "display_proxy_ms_p50": 2.9600036904020546,
+    "display_proxy_ms_p95": 2.9294761463743755,
+    "display_proxy_ms_p99": 2.6844649065131643
+  }
+}

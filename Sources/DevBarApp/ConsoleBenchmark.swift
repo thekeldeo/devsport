@@ -9,9 +9,21 @@ private struct FixturePreferences: PreferencesPersisting {
 }
 
 private struct FixtureProbe: PortProbing {
+    var logPath: String? = nil
+    var slowInspection = false
+    func inspectOpenFiles(pid: Int32) -> [ProcessOpenFile] {
+        if slowInspection {
+            ConsoleTrace.event("InspectionBegin")
+            Thread.sleep(forTimeInterval: 1)
+            ConsoleTrace.event("InspectionEnd")
+        }
+        guard let logPath else { return [] }
+        return [ProcessOpenFile(fd: 1, kind: .regularFile, path: logPath)]
+    }
     let samples = (0..<1000).map { i in
-        RawProcessSample(process: RawProcessInfo(pid: Int32(100000+i), ppid: 1, pgid: Int32(100000+i),
-            uid: getuid(), name: "node", commandLine: "node service-\(i)"))
+        let name = i == 0 && CommandLine.arguments.contains("seed") ? "python" : "node"
+        return RawProcessSample(process: RawProcessInfo(pid: Int32(100000+i), ppid: 1, pgid: Int32(100000+i),
+            uid: getuid(), name: name, commandLine: "\(name) service-\(i)"))
     }
     func scanListeners() -> [RawPortSample] {
         samples.prefix(32).enumerated().map { RawPortSample(port: UInt16(3000+$0.offset), process: $0.element.process) }
@@ -37,11 +49,12 @@ enum ConsoleBenchmark {
     static func run() async {
         let mode = CommandLine.arguments[1]
         let busy = CommandLine.arguments.contains("busy")
-        let store = RuntimeStore(preferencesStore: FixturePreferences(), portProbe: FixtureProbe(),
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".log")
+        let store = RuntimeStore(preferencesStore: FixturePreferences(), portProbe: FixtureProbe(logPath: mode == "file" ? file.path : nil, slowInspection: mode == "seed"),
                                  openPollInterval: 30, aiCLIDiscoverer: { [] })
         await store.prepareConsoleBenchmark()
         let supervisor = store.supervisor
-        await supervisor.benchmarkChunk((0..<400).map { "record \($0) {\"id\":\($0)}\n" }.joined())
+        if !["live", "drawer", "seed", "stopped"].contains(mode) { await supervisor.benchmarkChunk((0..<400).map { "record \($0) {\"id\":\($0)}\n" }.joined()) }
         let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1120, height: 720),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         let show: @MainActor () -> Void = {
@@ -49,13 +62,90 @@ enum ConsoleBenchmark {
             window.orderFrontRegardless()
             window.display()
         }
+        if mode == "seed" || mode == "stopped" {
+            store.setConsoleWindowOpen(true)
+            while store.refreshCount == 0 { try? await Task.sleep(for: .milliseconds(10)) }
+            var items: Set<ConsoleSidebarItem> = [.hostProcess(pid: 100000)]
+            if mode == "stopped" {
+                let job = SavedProjectProcess(name: "fixture", command: "/usr/bin/seq 1 400",
+                                               workingDirectory: "/tmp", port: nil)
+                let project = store.createSavedProject(name: "fixture", processes: [job])
+                await store.startSavedProcesses([(projectID: project.id, processID: job.id)])
+                items.insert(.savedProcess(projectID: project.id, processID: job.id))
+            } else {
+                await supervisor.benchmarkChunk((0..<400).map(record).joined(), command: "python")
+            }
+            for _ in 0..<200 {
+                if store.supervisedProcesses.first?.logBuffer.count == 400 { break }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            precondition(store.supervisedProcesses.first?.logBuffer.count == 400)
+            show()
+            try? await Task.sleep(for: .milliseconds(500))
+            ConsoleTrace.event("SeedSelection")
+            store.selectedConsoleItems = items
+            for _ in 0..<200 {
+                if store.logSession.entryCount == 400 { break }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            precondition(store.logSession.entryCount == 400)
+            await Task.yield()
+            window.display()
+            ConsoleTrace.event("SeedDisplay")
+            try? await Task.sleep(for: .milliseconds(1100))
+            fflush(nil)
+            exit(0)
+        }
+        if mode == "drawer" {
+            await drawer(store, window)
+            fflush(nil)
+            exit(0)
+        }
+        if mode == "file" {
+            try! Data("seed\n".utf8).write(to: file)
+            store.setConsoleWindowOpen(true)
+            while store.refreshCount == 0 { try? await Task.sleep(for: .milliseconds(10)) }
+            store.selectConsoleTarget(.hostProcess(pid: 100001))
+            show()
+            for _ in 0..<200 {
+                if store.logSession.entryCount > 0 { break }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            precondition(store.logSession.entryCount == 1)
+            let handle = try! FileHandle(forWritingTo: file)
+            try! handle.seekToEnd()
+            ConsoleTrace.event("IdleStart")
+            try? await Task.sleep(for: .seconds(5))
+            ConsoleTrace.event("IdleEnd")
+            for i in 0..<20 {
+                ConsoleTrace.sample("Write", UInt64(i))
+                try! handle.write(contentsOf: Data(record(i).utf8))
+                for _ in 0..<200 {
+                    if store.logSession.entryCount == i + 2 { break }
+                    try? await Task.sleep(for: .milliseconds(2))
+                }
+                precondition(store.logSession.entryCount == i + 2)
+                await Task.yield()
+                window.display()
+                ConsoleTrace.sample("FileDisplay", UInt64(i))
+            }
+            try? handle.close()
+            try? FileManager.default.removeItem(at: file)
+            fflush(nil)
+            exit(0)
+        }
+        if mode == "live" {
+            await replay(store, window, show)
+            fflush(nil)
+            exit(0)
+        }
         if mode != "first" && mode != "tabs" {
             store.setConsoleWindowOpen(true)
             while store.refreshCount == 0 { try? await Task.sleep(for: .milliseconds(5)) }
             if mode == "reopen" || mode == "controls" {
                 store.selectConsoleTarget(.hostProcess(pid: 100000))
                 show()
-                while store.logSession.entries.isEmpty { try? await Task.sleep(for: .milliseconds(5)) }
+                while store.logSession.entryCount == 0 { try? await Task.sleep(for: .milliseconds(5)) }
                 try? await Task.sleep(for: .milliseconds(100))
                 window.orderOut(nil)
                 window.contentView = nil
@@ -110,10 +200,10 @@ enum ConsoleBenchmark {
             store.isLogTailPaused = true
             try? await Task.sleep(for: .milliseconds(200))
             let held = offset
-            let before = store.logSession.entries.count
+            let before = store.logSession.entryCount
             try? await Task.sleep(for: .milliseconds(500))
-            print("held", held as Any, offset as Any, before, store.logSession.entries.count)
-            precondition(held != nil && held == offset && store.logSession.entries.count > before)
+            print("held", held as Any, offset as Any, before, store.logSession.entryCount)
+            precondition(held != nil && held == offset && store.logSession.entryCount > before)
             store.isLogTailPaused = false
             try? await Task.sleep(for: .milliseconds(500))
             print("resume", offset as Any)
@@ -132,10 +222,10 @@ enum ConsoleBenchmark {
         exit(0)
     }
 
-    static func fieldHasQuery(_ view: NSView?) -> Bool {
+    static func fieldHasQuery(_ view: NSView?, query: String = "node") -> Bool {
         guard let view else { return false }
-        if let field = view as? NSTextField, field.isEditable, field.stringValue == "node", !field.isHiddenOrHasHiddenAncestor { return true }
-        return view.subviews.contains { fieldHasQuery($0) }
+        if let field = view as? NSTextField, field.isEditable, field.stringValue == query, !field.isHiddenOrHasHiddenAncestor { return true }
+        return view.subviews.contains { fieldHasQuery($0, query: query) }
     }
 }
 #endif

@@ -223,3 +223,35 @@ import Testing
     let expected = (28_002...30_000).map(String.init) + ["done"]
     #expect(result.logLines == expected)
 }
+
+@Test func pagedReplayMatchesArrayAfterRolloverAndCodableRoundTrip() throws {
+    var state: UInt64 = 107
+    for cap in [1, 127, 128, 129, 2000] {
+        var ring = LogRingBuffer(capacity: cap)
+        var expected: [String] = []
+        var total: UInt64 = 0
+        for i in 0..<120 {
+            state = state &* 6364136223846793005 &+ 1
+            let count = Int(state % 260)
+            let batch = (0..<count).map { "\(i)-\($0)" }
+            let frozen = ring
+            let previous = expected
+            if i.isMultiple(of: 37) {
+                expected = []
+                ring.clear()
+            } else {
+                ring.appendContents(of: batch)
+                expected = Array((expected + batch).suffix(cap))
+                total += UInt64(count)
+            }
+            #expect(frozen.lines == previous)
+            #expect(ring.lines == expected)
+            #expect(ring.totalAppendedCount == total)
+            if i.isMultiple(of: 10) {
+                let copy = try JSONDecoder().decode(LogRingBuffer.self, from: JSONEncoder().encode(ring))
+                #expect(copy == ring)
+                #expect(copy.hashValue == ring.hashValue)
+            }
+        }
+    }
+}

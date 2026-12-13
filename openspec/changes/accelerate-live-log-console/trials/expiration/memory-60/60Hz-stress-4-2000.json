@@ -1,0 +1,27 @@
+{
+  "first_trial": 0,
+  "trials": [
+    {
+      "0": {
+        "screen_max": 120,
+        "requested": 60,
+        "calibration_fps": 60.233926340308344,
+        "verified": true,
+        "reopens": 60,
+        "replayed_records": 480000,
+        "live_acceptances": 1199880,
+        "emitted_without_live_ack_at_reopen": 120,
+        "achieved_lps": 2000.0323223255305,
+        "main_cpu_ms": 256529.92375,
+        "rows_configured": 202638,
+        "height_queries": 202586,
+        "process_cpu_pct": 46.98493881109287,
+        "interrupt_wakeups_per_s": 255.37809936762739,
+        "idle_wakeups_per_s": 1.3108472860899054,
+        "peak_footprint_kb": 143521,
+        "peak_kb": 214768,
+        "growth_pct": 3.9799003913198128
+      }
+    }
+  ]
+}

@@ -38,7 +38,7 @@ public actor ProcessSupervisor {
     private var processesByID: [String: SupervisedProcess] = [:]
     private var partialLinesByID: [String: [UInt8]] = [:]
     private var readPipesByID: [String: (pid: Int32, pipe: Pipe)] = [:]
-    private var outputHandler: (@Sendable (String, [String], UInt64) async -> Void)?
+    private var outputHandler: (@Sendable (String, Date, [String], UInt64) async -> Void)?
     private var outputPublication: Task<Void, Never>?
     private var onChangeHandler: (@Sendable ([SupervisedProcess]) -> Void)?
 
@@ -53,16 +53,18 @@ public actor ProcessSupervisor {
     }
 
     #if CONSOLE_BENCHMARK
-    public func benchmarkChunk(_ chunk: String) async {
-        if processesByID["fixture"] == nil {
-            processesByID["fixture"] = SupervisedProcess(id: "fixture", port: 3000, workspacePath: "/tmp",
-                command: "node", pid: 100000, pgid: 100000, state: .running)
+    public func benchmarkChunk(_ chunk: String, source: Int = 0, command: String = "node") async {
+        let key = "fixture-\(source)"
+        let pid = Int32(100000 + source)
+        if processesByID[key] == nil {
+            processesByID[key] = SupervisedProcess(id: key, port: UInt16(3000 + source), workspacePath: "/tmp",
+                command: command, pid: pid, pgid: pid, state: .running)
         }
-        await appendStreamChunk(entryID: "fixture", childPID: 100000, chunk: Array(chunk.utf8)[...])
+        await appendStreamChunk(entryID: key, childPID: pid, chunk: Array(chunk.utf8)[...])
     }
     #endif
 
-    func setOutputHandler(_ handler: @escaping @Sendable (String, [String], UInt64) async -> Void) {
+    func setOutputHandler(_ handler: @escaping @Sendable (String, Date, [String], UInt64) async -> Void) {
         outputHandler = handler
     }
 
@@ -458,7 +460,8 @@ public actor ProcessSupervisor {
 
         if !segments.isEmpty {
             processesByID[entryID]?.logBuffer.appendContents(of: segments)
-            guard let total = processesByID[entryID]?.logBuffer.totalAppendedCount else { return }
+            guard let startTime = processesByID[entryID]?.startedAt,
+                  let total = processesByID[entryID]?.logBuffer.totalAppendedCount else { return }
             guard let outputHandler else { notifyChange(); return }
             // Keep live output independent of the sidebar and drawer snapshot cadence.
             if outputPublication == nil {
@@ -468,7 +471,7 @@ public actor ProcessSupervisor {
                     self.notifyChange()
                 }
             }
-            await outputHandler(entryID, segments, total)
+            await outputHandler(entryID, startTime, segments, total)
         }
     }
 

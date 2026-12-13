@@ -1,0 +1,46 @@
+{
+  "60Hz-live-4-2000-0-0": {
+    "moving_intervals": 654,
+    "moving_span_ms": 17982.727625012398,
+    "scroll_samples": 656,
+    "fps": 36.368231429493676,
+    "miss_pct": 25.07645259938838,
+    "first4s_fps": 36.59778724488663,
+    "first4s_miss_pct": 24.82758620689655,
+    "first4s_moving_intervals": 145,
+    "first4s_moving_span_ms": 3961.9881669282913
+  },
+  "60Hz-live-4-2000-0-1": {
+    "moving_intervals": 295,
+    "moving_span_ms": 4921.095624923706,
+    "scroll_samples": 1077,
+    "fps": 59.946000339014645,
+    "miss_pct": 0.0,
+    "first4s_fps": 59.92779269950623,
+    "first4s_miss_pct": 0.0,
+    "first4s_moving_intervals": 237,
+    "first4s_moving_span_ms": 3954.759374976158
+  },
+  "120Hz-live-4-2000-0-0": {
+    "moving_intervals": 1202,
+    "moving_span_ms": 17983.181583046913,
+    "scroll_samples": 1204,
+    "fps": 66.84023038132186,
+    "miss_pct": 18.302828618968388,
+    "first4s_fps": 66.30546366119778,
+    "first4s_miss_pct": 17.870722433460077,
+    "first4s_moving_intervals": 263,
+    "first4s_moving_span_ms": 3966.490625023842
+  },
+  "120Hz-live-4-2000-0-1": {
+    "moving_intervals": 568,
+    "moving_span_ms": 4852.405084013939,
+    "scroll_samples": 2061,
+    "fps": 117.0553550591343,
+    "miss_pct": 1.232394366197183,
+    "first4s_fps": 117.015289984569,
+    "first4s_miss_pct": 1.2958963282937366,
+    "first4s_moving_intervals": 463,
+    "first4s_moving_span_ms": 3956.7478750944138
+  }
+}

@@ -259,40 +259,55 @@ public struct ComposeStack: Codable, Equatable, Hashable, Identifiable, Sendable
 
 public struct LogRingBuffer: Codable, Equatable, Hashable, Sendable {
     public let capacity: Int
-    public private(set) var lines: [String]
+    private var pages = LogPages<String>()
+    public var lines: [String] { Array(pages) }
+    public var retainedIDs: Range<UInt64> {
+        (totalAppendedCount - UInt64(count))..<totalAppendedCount
+    }
+    public subscript(lineID id: UInt64) -> String {
+        pages[Int(id - retainedIDs.lowerBound)]
+    }
+    public var count: Int { pages.count }
     public private(set) var totalAppendedCount: UInt64
 
     public init(capacity: Int = 500, lines: [String] = [], totalAppendedCount: UInt64? = nil) {
-        let safeCapacity = max(1, capacity)
-        self.capacity = safeCapacity
+        self.capacity = max(1, capacity)
         self.totalAppendedCount = totalAppendedCount ?? UInt64(lines.count)
-        if lines.count > safeCapacity {
-            self.lines = Array(lines.suffix(safeCapacity))
-        } else {
-            self.lines = lines
-        }
+        for line in lines.suffix(self.capacity) { pages.append(line) }
     }
 
     public mutating func append(_ line: String) {
-        lines.append(line)
+        pages.append(line)
         totalAppendedCount &+= 1
-        if lines.count > capacity {
-            lines.removeFirst(lines.count - capacity)
-        }
+        pages.trim(to: capacity)
     }
 
     public mutating func appendContents<S: Sequence>(of newLines: S) where S.Element == String {
-        let beforeCount = lines.count
-        lines.append(contentsOf: newLines)
-        let added = lines.count - beforeCount
-        totalAppendedCount &+= UInt64(max(0, added))
-        if lines.count > capacity {
-            lines.removeFirst(lines.count - capacity)
-        }
+        for line in newLines { append(line) }
     }
 
-    public mutating func clear() {
-        lines.removeAll(keepingCapacity: false)
+    public mutating func clear() { pages = LogPages() }
+
+    private enum CodingKeys: CodingKey { case capacity, lines, totalAppendedCount }
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(capacity: try container.decode(Int.self, forKey: .capacity),
+                  lines: try container.decode([String].self, forKey: .lines),
+                  totalAppendedCount: try container.decodeIfPresent(UInt64.self, forKey: .totalAppendedCount))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(capacity, forKey: .capacity)
+        try container.encode(lines, forKey: .lines)
+        try container.encode(totalAppendedCount, forKey: .totalAppendedCount)
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(capacity)
+        hasher.combine(totalAppendedCount)
+        hasher.combine(count)
+        for line in pages { hasher.combine(line) }
     }
 }
 

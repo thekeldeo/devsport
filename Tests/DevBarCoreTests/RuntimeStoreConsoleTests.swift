@@ -878,7 +878,16 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
         try await Task.sleep(nanoseconds: 25_000_000)
     }
 
-    #expect(store.selectedLogTargets.count == 2)
+    let replays = store.replayConstructionCount
+    #expect(replays >= 2)
+    for _ in 0..<100 { #expect(store.selectedLogTargets.count == 2) }
+    #expect(store.replayConstructionCount == replays)
+    var stopped = (await supervisor.allSupervisedProcesses())[0]
+    stopped.logBuffer = LogRingBuffer(capacity: 2, lines: ["a", "b"])
+    let stamp = RuntimeStore.ReplayStamp(stopped)
+    stopped.logBuffer.append("c")
+    #expect(stamp.count == stopped.logLines.count)
+    #expect(stamp != RuntimeStore.ReplayStamp(stopped))
     #expect(store.logSession.entries.count == 4)
     #expect(store.filteredConsoleLogEntries.count == 4)
 
@@ -905,6 +914,15 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     #expect(firstLoc != nil)
     #expect(secondLoc != nil)
     #expect(firstLoc != secondLoc)
+    let buildCount = store.logSearchBuildCount
+    for i in 0..<1000 {
+        let next = store.stepSearchMatch(delta: 1)
+        #expect(next == (i.isMultiple(of: 2) ? firstLoc : secondLoc))
+    }
+    #expect(store.logSearchBuildCount == buildCount)
+    store.logSearchQuery = "absent phrase"
+    #expect(store.stepSearchMatch(delta: -1) == nil)
+    store.logSearchQuery = "timeout"
 
     // Multi-row selection (Click + Shift-click + Cmd-click) & granular copy
     let visible = store.filteredConsoleLogEntries
@@ -1278,5 +1296,57 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     #expect(store.logSession.entries.isEmpty)
     #expect(store.allProcesses.isEmpty)
     #expect(store.hostPorts.map(\.port) == [3000])
+    store.setConsoleWindowOpen(false)
+}
+
+@MainActor
+@Test func latestProjectionCatchesUpPreservesActiveAndRejectsClearedResults() async throws {
+    let probe = SpyConsolePortProbe()
+    let unified = MockConsoleUnifiedLogStreamer()
+    func event(_ i: Int) -> UnifiedLogEntryPayload {
+        UnifiedLogEntryPayload(timestamp: Date(), severity: .info, message: "record \(i) γ")
+    }
+    unified.recentByPID[4821] = (1...500).map(event)
+    let service = ProcessLogService(portProbe: probe, unifiedLogStreamer: unified, maxEntries: 500, flushInterval: 0.005)
+    let store = RuntimeStore(preferencesStore: InMemoryConsolePrefsStore(), portProbe: probe,
+                             processLogService: service, currentUIDProvider: { 501 })
+    store.processLogsOnly = false
+    store.setConsoleWindowOpen(true)
+    store.selectConsoleTarget(.hostProcess(pid: 4821))
+    for _ in 0..<200 {
+        if store.logSession.entryCount == 500 && unified.hasContinuation(forPID: 4821) { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    store.logSearchMode = .find
+    store.logSearchQuery = "record"
+    await Task.yield()
+    store.logSearchQuery = "absent"
+    store.logSearchQuery = "Γ"
+    for _ in 0..<200 where store.isLogSearchPending { try await Task.sleep(for: .milliseconds(5)) }
+    #expect(store.displayedLogQuery == "Γ")
+    #expect(store.displayedLogIndex.totalCount == 500)
+    store.activeSearchMatchIndex = 300
+    for i in 501...600 {
+        unified.emit(.entry(event(i)), forPID: 4821)
+        if i.isMultiple(of: 10) { try await Task.sleep(for: .milliseconds(7)) }
+    }
+    for _ in 0..<200 {
+        if store.displayedLogEntries.last?.sequence == 600 { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(store.displayedLogEntries.last?.sequence == 600)
+    #expect(store.activeSearchMatchIndex == 200)
+    store.activeSearchMatchIndex = 0
+    for i in 601...610 { unified.emit(.entry(event(i)), forPID: 4821) }
+    for _ in 0..<200 {
+        if store.displayedLogEntries.last?.sequence == 610 { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(store.displayedLogIndex.activeLocation(at: store.activeSearchMatchIndex)?.entrySequence == 111)
+    store.logSearchQuery = "record"
+    store.clearConsoleLogs()
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(store.displayedLogEntries.isEmpty)
+    #expect(store.displayedLogIndex.totalCount == 0)
     store.setConsoleWindowOpen(false)
 }

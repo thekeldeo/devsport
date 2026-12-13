@@ -193,3 +193,15 @@ import Testing
     #expect(reloaded.showRunningOnly == true)
     #expect(reloaded.ignoredProcessRules == ignoreRules)
 }
+
+@Test func drawerLineIdentitySurvivesRollover() {
+    var ring = LogRingBuffer(capacity: SupervisedProcess.defaultLogCapacity)
+    for batch in 0..<13 {
+        ring.appendContents(of: (batch*500..<(batch+1)*500).map(String.init))
+        let ending = (batch+1)*500
+        let expected = (max(0, ending-2000)..<ending).map(String.init)
+        #expect(ring.retainedIDs.last == UInt64(ending-1))
+        #expect(ring.retainedIDs.map { ring[lineID: $0] } == expected)
+        #expect(ring.lines.joined(separator: "\n") == expected.joined(separator: "\n"))
+    }
+}
