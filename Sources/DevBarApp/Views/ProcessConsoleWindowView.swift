@@ -2308,6 +2308,45 @@ private extension View {
 
 // MARK: - Equatable Log Row View
 
+// Keep a useful message column even after asynchronous JSON/SQL controls appear.
+// The same threshold is used by the paged AppKit renderer.
+enum LogRowMetrics {
+    static let minimumInlineMessageWidth: CGFloat = 220
+}
+
+private struct LogLineLayout: Layout {
+    private func frames(width: CGFloat, subviews: Subviews) -> (metadata: CGRect, message: CGRect) {
+        let metadata = subviews[0]
+        let message = subviews[1]
+        let ideal = metadata.sizeThatFits(.unspecified)
+        let inline = width >= ideal.width + 8 + LogRowMetrics.minimumInlineMessageWidth
+        let header = inline ? ideal : metadata.sizeThatFits(ProposedViewSize(width: width, height: nil))
+        let x = inline ? header.width + 8 : 0
+        let y = inline ? 0 : header.height + 2
+        let messageSize = message.sizeThatFits(ProposedViewSize(width: width - x, height: nil))
+        return (
+            CGRect(origin: .zero, size: header),
+            CGRect(x: x, y: y, width: width - x, height: messageSize.height)
+        )
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let width = proposal.width, width.isFinite else {
+            return CGSize(width: LogRowMetrics.minimumInlineMessageWidth, height: 0)
+        }
+        guard width > 0 else { return .zero }
+        let row = frames(width: width, subviews: subviews)
+        return CGSize(width: width, height: max(row.metadata.maxY, row.message.maxY))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let row = frames(width: bounds.width, subviews: subviews)
+        subviews[0].place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(row.metadata.size))
+        subviews[1].place(at: CGPoint(x: bounds.minX + row.message.minX, y: bounds.minY + row.message.minY),
+                          anchor: .topLeading, proposal: ProposedViewSize(row.message.size))
+    }
+}
+
 struct ConsoleLogRowView: View, Equatable {
     let entry: LogEntry
     let showServiceBadge: Bool
@@ -2361,113 +2400,106 @@ struct ConsoleLogRowView: View, Equatable {
         }
     }
 
-    var body: some View {
-        #if CONSOLE_BENCHMARK
-        ConsoleBenchmark.configured += 1
-        #endif
-        let sourceStyle = consoleSourceTone(entry.source)
-        let baseMessageColor = entry.severity >= .error ? consoleSeverityColor(entry.severity) : Color.primary
+    private var message: Text {
+        if !searchQuery.isEmpty, highlights?.0 == token, let highlighted = highlights?.1 {
+            return Text(highlighted)
+        }
+        return Text(verbatim: entry.message.isEmpty ? " " : entry.message)
+    }
 
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(entry.formattedTimestamp)
+    private var metadata: some View {
+        WrappingLayout(horizontalSpacing: 8, verticalSpacing: 3) {
+            Text(entry.formattedTimestamp)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: true, vertical: false)
+
+            if showServiceBadge, let serviceLabel = entry.serviceLabel {
+                let svcColor = consoleServiceToneColor(for: entry.serviceColorIndex ?? 0)
+                Text("[\(serviceLabel)]")
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(svcColor)
+                    .lineLimit(1)
+                    .frame(maxWidth: 110, alignment: .leading)
+                    .help(serviceLabel)
+            }
+
+            Text(entry.source.shortBadgeLabel)
+                .font(.caption.monospaced())
+                .foregroundStyle(consoleSourceTone(entry.source))
+                .lineLimit(1)
+                .frame(maxWidth: 120, alignment: .leading)
+                .help(entry.source.displayName)
+
+            Text(entry.severity.displayName)
+                .font(.caption.monospaced().weight(.semibold))
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(consoleSeverityColor(entry.severity))
+
+            if let subsystem = entry.subsystem {
+                let meta = entry.category.map { "\(subsystem):\($0)" } ?? subsystem
+                Text("[\(meta)]")
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .lineLimit(1)
+                    .frame(maxWidth: 180, alignment: .leading)
+                    .help(meta)
+            }
 
-                if showServiceBadge, let serviceLabel = entry.serviceLabel {
-                    let svcColor = consoleServiceToneColor(for: entry.serviceColorIndex ?? 0)
-                    Text("[\(serviceLabel)]")
-                        .font(.caption.monospaced().weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .foregroundStyle(svcColor)
-                        .lineLimit(1)
-                        .frame(maxWidth: 110, alignment: .leading)
-                        .help(serviceLabel)
-                }
-
-                Text(entry.source.shortBadgeLabel)
-                    .font(.caption.monospaced())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .foregroundStyle(sourceStyle)
-                    .fixedSize(horizontal: true, vertical: false)
-
-                Text(entry.severity.displayName)
+            if let badgeInfo {
+                let primaryActive = isExpanded && expandedMode != .embeddedSQL
+                Button {
+                    store.openOrToggleStructuredLogEntry(entry.sequence, mode: .primary)
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(badgeInfo.primaryKind.pillLabel)
+                        Image(systemName: primaryActive ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8, weight: .bold))
+                    }
                     .font(.caption.monospaced().weight(.semibold))
-                    .frame(width: 52, alignment: .leading)
-                    .foregroundStyle(consoleSeverityColor(entry.severity))
-
-                if let subsystem = entry.subsystem {
-                    let meta = entry.category.map { "\(subsystem):\($0)" } ?? subsystem
-                    Text("[\(meta)]")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .frame(maxWidth: 180, alignment: .leading)
-                        .help(meta)
+                    .foregroundStyle(badgeInfo.primaryKind == .json ? Color.accentColor : Color.teal)
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(primaryActive ? "Collapse formatted \(badgeInfo.primaryKind.pillLabel)" : "Expand formatted \(badgeInfo.primaryKind.pillLabel)")
 
-                if let badgeInfo {
-                    let primaryActive = isExpanded && expandedMode != .embeddedSQL
+                if badgeInfo.hasEmbeddedSQL {
+                    let sqlActive = isExpanded && expandedMode == .embeddedSQL
                     Button {
-                        store.openOrToggleStructuredLogEntry(entry.sequence, mode: .primary)
+                        store.openOrToggleStructuredLogEntry(entry.sequence, mode: .embeddedSQL)
                     } label: {
                         HStack(spacing: 3) {
-                            Text(badgeInfo.primaryKind.pillLabel)
-                            Image(systemName: primaryActive ? "chevron.down" : "chevron.right")
+                            Text("SQL")
+                            Image(systemName: sqlActive ? "chevron.down" : "chevron.right")
                                 .font(.system(size: 8, weight: .bold))
                         }
                         .font(.caption.monospaced().weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .foregroundStyle(badgeInfo.primaryKind == .json ? Color.accentColor : Color.teal)
+                        .foregroundStyle(Color.teal)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                     .fixedSize(horizontal: true, vertical: false)
-                    .help(primaryActive ? "Collapse formatted \(badgeInfo.primaryKind.pillLabel)" : "Expand formatted \(badgeInfo.primaryKind.pillLabel)")
-
-                    if badgeInfo.hasEmbeddedSQL {
-                        let sqlActive = isExpanded && expandedMode == .embeddedSQL
-                        Button {
-                            store.openOrToggleStructuredLogEntry(entry.sequence, mode: .embeddedSQL)
-                        } label: {
-                            HStack(spacing: 3) {
-                                Text("SQL")
-                                Image(systemName: sqlActive ? "chevron.down" : "chevron.right")
-                                    .font(.system(size: 8, weight: .bold))
-                            }
-                            .font(.caption.monospaced().weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .foregroundStyle(Color.teal)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .help(sqlActive ? "Collapse embedded SQL" : "Expand formatted SQL from log string")
-                    }
+                    .help(sqlActive ? "Collapse embedded SQL" : "Expand formatted SQL from log string")
                 }
+            }
+        }
+    }
 
-                if searchQuery.isEmpty {
-                    Text(entry.message.isEmpty ? " " : entry.message)
-                        .font(.callout.monospaced())
-                        .foregroundStyle(baseMessageColor)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text((highlights?.0 == token ? highlights?.1 : nil) ?? AttributedString(entry.message))
-                    .foregroundStyle(baseMessageColor)
+    var body: some View {
+        #if CONSOLE_BENCHMARK
+        ConsoleBenchmark.configured += 1
+        #endif
+        return VStack(alignment: .leading, spacing: 4) {
+            LogLineLayout {
+                metadata
+                message
                     .font(.callout.monospaced())
+                    .foregroundStyle(entry.severity >= .error ? consoleSeverityColor(entry.severity) : Color.primary)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
-                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
 
             if isExpanded, let parsed = current?.parsed {
                 ConsoleExpandedStructuredBlockView(
@@ -2700,7 +2732,7 @@ private struct ConsoleExpandedStructuredBlockView: View {
             }
             .frame(maxHeight: 240)
         }
-        .padding(.leading, 72)
+        .padding(.leading, 8)
         .padding(.vertical, 4)
     }
 }
