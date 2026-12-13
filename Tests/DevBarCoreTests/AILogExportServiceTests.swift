@@ -211,3 +211,84 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
     #expect(output.3.hasPrefix("record-1\nrecord-2"))
     #expect(output.4.contains("fixture") && output.4.contains("record-3") && !output.4.contains("record-2"))
 }
+
+@Test func aiLogExportServiceFormatsNotesMarkdownAndLaunchesNotesWithWorkingDirFallback() throws {
+    let ts = Date(timeIntervalSince1970: 1_700_000_000)
+    let jsonNote = LogNoteEntry(
+        entryTimestamp: ts,
+        source: .docker,
+        severity: .error,
+        message: #"{"sql":"SELECT * FROM users WHERE id = $1","params":[42]}"#,
+        serviceLabel: "api",
+        annotation: "Investigate slow user lookup",
+        tags: ["Bug", "SQL"],
+        contextLines: [
+            LogNoteContextLine(formattedTimestamp: "12:00:00.000", serviceLabel: "api", source: .docker, severity: .info, message: "before line"),
+            LogNoteContextLine(formattedTimestamp: "12:00:00.100", serviceLabel: "api", source: .docker, severity: .error, message: "primary line", isPrimary: true)
+        ],
+        workingDirectory: "/Users/dev/api-repo"
+    )
+    let sqlNote = LogNoteEntry(
+        entryTimestamp: ts.addingTimeInterval(1),
+        source: .supervised,
+        severity: .default,
+        message: "SELECT * FROM jobs WHERE id = ? bindings=[7]",
+        origin: .scratchpad,
+        title: "Job Query"
+    )
+
+    let context = AINotesExportContext(
+        notes: [jsonNote, sqlNote],
+        filters: AINotesFilterSummary(searchQuery: "SELECT", tagFilter: "Bug")
+    )
+    let markdown = AILogExportService.formatNotesMarkdownBundle(context)
+
+    #expect(markdown.contains("# DevBar Console Notes"))
+    #expect(markdown.contains("Notes Count: 2"))
+    #expect(markdown.contains("Active Filters: Search: \"SELECT\" | Tag: Bug"))
+    #expect(markdown.contains("## Note 1: api"))
+    #expect(markdown.contains("- Tags: `Bug`, `SQL`"))
+    #expect(markdown.contains("- Annotation: Investigate slow user lookup"))
+    #expect(markdown.contains("```json"))
+    #expect(markdown.contains("### Embedded SQL (`sql`)"))
+    #expect(markdown.contains("### Runnable SQL (`sql`)"))
+    #expect(markdown.contains("WHERE id = 42"))
+    #expect(markdown.contains("### Surrounding Context (2 lines)"))
+    #expect(markdown.contains("> [12:00:00.100] [api]"))
+    #expect(markdown.contains("## Note 2: Job Query"))
+    #expect(markdown.contains("- Origin: Scratchpad"))
+    #expect(markdown.contains("WHERE id = 7"))
+
+    // Launch path uses first note working directory and writes 0600 temp file
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-ai-notes-launch-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let launcher = SpyAIToolLauncher()
+    launcher.installedTools = [
+        ExternalToolApp(name: "Ghostty", bundleIdentifier: "com.mitchellh.ghostty", appBundlePath: "/Applications/Ghostty.app", kind: .terminal)
+    ]
+    let agent = InstalledAIAgentCLI(cli: .codex, executablePath: "/opt/homebrew/bin/codex")
+
+    var copied: String?
+    let result = AILogExportService.launchNotes(
+        agent: agent,
+        context: context,
+        preferredTerminalBundleID: "com.mitchellh.ghostty",
+        toolLauncher: launcher,
+        tempDirectory: tempDir,
+        clipboardWriter: { copied = $0 }
+    )
+    guard case let .launched(cli, terminalName, filePath) = result else {
+        Issue.record("Expected launchNotes to succeed")
+        return
+    }
+    #expect(cli == .codex)
+    #expect(terminalName == "Ghostty")
+    #expect(launcher.openedWorkspaces.first?.directoryPath == "/Users/dev/api-repo")
+    #expect(copied == nil)
+
+    let attrs = try FileManager.default.attributesOfItem(atPath: filePath)
+    #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+}

@@ -892,8 +892,12 @@ public enum LogStructuredContentParser {
         switch leadingKeyword {
         case "SELECT":
             guard let fromIndex = words.firstIndex(where: { $0.upper == "FROM" }),
-                  fromIndex >= 2,
                   fromIndex + 1 < words.count else {
+                return false
+            }
+            let projectionText = sqlProjectionSlice(sql)
+            guard !projectionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  fromIndex >= 2 || projectionText.contains("*") else {
                 return false
             }
             let tableWord = words[fromIndex + 1]
@@ -902,7 +906,6 @@ public enum LogStructuredContentParser {
             }
             // Guard against prose like "select an option from users"
             let projectionWords = words[1..<fromIndex]
-            let projectionText = sqlProjectionSlice(sql)
             let hasStructuredProjection = projectionText.contains("*")
                 || projectionText.contains(",")
                 || projectionText.contains("(")

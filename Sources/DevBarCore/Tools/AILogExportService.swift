@@ -99,6 +99,56 @@ public struct AILogExportContext: Equatable, Sendable {
     }
 }
 
+public struct AINotesFilterSummary: Equatable, Hashable, Sendable {
+    public var searchQuery: String
+    public var serviceFilter: String?
+    public var payloadFilter: LogNotePayloadFilter
+    public var severityFilter: LogSeverity?
+    public var tagFilter: String?
+
+    public init(
+        searchQuery: String = "",
+        serviceFilter: String? = nil,
+        payloadFilter: LogNotePayloadFilter = .all,
+        severityFilter: LogSeverity? = nil,
+        tagFilter: String? = nil
+    ) {
+        self.searchQuery = searchQuery
+        self.serviceFilter = serviceFilter
+        self.payloadFilter = payloadFilter
+        self.severityFilter = severityFilter
+        self.tagFilter = tagFilter
+    }
+}
+
+public struct AINotesExportContext: Equatable, Sendable {
+    public var notes: [LogNoteEntry]
+    public var structuredByNoteID: [UUID: LogNoteStructuredContent]
+    public var runnableSQLByNoteID: [UUID: String]
+    public var embeddedRunnableSQLByNoteID: [UUID: [Int: String]]
+    public var filters: AINotesFilterSummary
+    public var fallbackWorkingDirectory: String?
+    public var exportedAt: Date
+
+    public init(
+        notes: [LogNoteEntry],
+        structuredByNoteID: [UUID: LogNoteStructuredContent] = [:],
+        runnableSQLByNoteID: [UUID: String] = [:],
+        embeddedRunnableSQLByNoteID: [UUID: [Int: String]] = [:],
+        filters: AINotesFilterSummary = AINotesFilterSummary(),
+        fallbackWorkingDirectory: String? = nil,
+        exportedAt: Date = Date()
+    ) {
+        self.notes = notes
+        self.structuredByNoteID = structuredByNoteID
+        self.runnableSQLByNoteID = runnableSQLByNoteID
+        self.embeddedRunnableSQLByNoteID = embeddedRunnableSQLByNoteID
+        self.filters = filters
+        self.fallbackWorkingDirectory = fallbackWorkingDirectory
+        self.exportedAt = exportedAt
+    }
+}
+
 public enum AILogLaunchResult: Equatable, Sendable {
     case launched(cli: AIAgentCLI, terminalName: String, filePath: String)
     case copiedFallback(reason: String, filePath: String?)
@@ -190,6 +240,149 @@ public enum AILogExportService {
         return lines.joined(separator: "\n")
     }
 
+    public static func formatNotesMarkdownBundle(_ context: AINotesExportContext) -> String {
+        let isoFormatter = ISO8601DateFormatter()
+        isoFormatter.formatOptions = [.withInternetDateTime]
+
+        var lines: [String] = [
+            "# DevBar Console Notes",
+            "",
+            "- Exported At: \(isoFormatter.string(from: context.exportedAt))",
+            "- Notes Count: \(context.notes.count)"
+        ]
+
+        let trimmedQuery = context.filters.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        var filterParts: [String] = []
+        if !trimmedQuery.isEmpty { filterParts.append("Search: \"\(trimmedQuery)\"") }
+        if let svc = context.filters.serviceFilter { filterParts.append("Service: \(svc)") }
+        if context.filters.payloadFilter != .all { filterParts.append("Kind: \(context.filters.payloadFilter.displayName)") }
+        if let sev = context.filters.severityFilter { filterParts.append("Severity: \(sev.displayName)+") }
+        if let tag = context.filters.tagFilter { filterParts.append("Tag: \(tag)") }
+        if !filterParts.isEmpty {
+            lines.append("- Active Filters: \(filterParts.joined(separator: " | "))")
+        }
+        lines.append("")
+
+        if context.notes.isEmpty {
+            lines.append("_No matching notes._")
+            return lines.joined(separator: "\n")
+        }
+
+        for (index, note) in context.notes.enumerated() {
+            let trimmedTitle = note.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let headingLabel: String
+            if !trimmedTitle.isEmpty {
+                headingLabel = trimmedTitle
+            } else if let service = note.serviceLabel, !service.isEmpty {
+                headingLabel = "\(service) (\(note.formattedTimestamp))"
+            } else if note.origin == .scratchpad {
+                headingLabel = "Scratchpad Note (\(note.formattedTimestamp))"
+            } else {
+                headingLabel = "\(note.source.displayName) (\(note.formattedTimestamp))"
+            }
+
+            lines.append("## Note \(index + 1): \(headingLabel)")
+            lines.append("")
+            lines.append("- Timestamp: `\(note.formattedTimestamp)`")
+            if note.origin == .scratchpad {
+                lines.append("- Origin: Scratchpad")
+            }
+            if let service = note.serviceLabel, !service.isEmpty {
+                lines.append("- Service: `\(service)`")
+            }
+            lines.append("- Source: \(note.source.displayName)")
+            lines.append("- Severity: \(note.severity.displayName)")
+            if let subsystem = note.subsystem, !subsystem.isEmpty {
+                let categorySuffix = note.category.map { ":\($0)" } ?? ""
+                lines.append("- Subsystem: `\(subsystem)\(categorySuffix)`")
+            }
+            if !note.tags.isEmpty {
+                lines.append("- Tags: \(note.tags.map { "`\($0)`" }.joined(separator: ", "))")
+            }
+            let trimmedAnnotation = note.annotation.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedAnnotation.isEmpty {
+                lines.append("- Annotation: \(trimmedAnnotation)")
+            }
+            lines.append("")
+
+            let structured = context.structuredByNoteID[note.id] ?? LogNoteStructuredContent.parse(note.message)
+            if let structured {
+                let parsed = structured.parsed
+                let messagePrefix = note.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                if messagePrefix != parsed.rawPayload.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    lines.append(contentsOf: fencedCodeBlock(language: "log", content: note.message))
+                    lines.append("")
+                }
+
+                switch parsed.kind {
+                case .json:
+                    let jsonText = (note.expandNestedJSON ? structured.nestedJSON?.formatted : nil)
+                        ?? parsed.formattedPayload
+                    lines.append(contentsOf: fencedCodeBlock(language: "json", content: jsonText))
+                    lines.append("")
+
+                    let sqlFields = parsed.embeddedSQLFields
+                    for (fieldIdx, field) in sqlFields.enumerated() {
+                        lines.append("### Embedded SQL (`\(field.keyPath)`)")
+                        lines.append("")
+                        lines.append(contentsOf: fencedCodeBlock(language: "sql", content: field.formattedPayload))
+                        lines.append("")
+
+                        let runnable = context.embeddedRunnableSQLByNoteID[note.id]?[fieldIdx]
+                            ?? SQLParameterBinder.bind(
+                                sql: field.rawPayload,
+                                inJSONMessage: parsed.rawPayload,
+                                keyPath: field.keyPath
+                            )?.formattedSQL
+                        if let runnable {
+                            lines.append("### Runnable SQL (`\(field.keyPath)`)")
+                            lines.append("")
+                            lines.append(contentsOf: fencedCodeBlock(language: "sql", content: runnable))
+                            lines.append("")
+                        }
+                    }
+
+                case .sql:
+                    lines.append(contentsOf: fencedCodeBlock(language: "sql", content: parsed.formattedPayload))
+                    lines.append("")
+                    let runnable = context.runnableSQLByNoteID[note.id]
+                        ?? SQLParameterBinder.bindInline(sql: parsed.rawPayload, inMessage: note.message)?.formattedSQL
+                    if let runnable {
+                        lines.append("### Runnable SQL")
+                        lines.append("")
+                        lines.append(contentsOf: fencedCodeBlock(language: "sql", content: runnable))
+                        lines.append("")
+                    }
+                }
+            } else {
+                lines.append(contentsOf: fencedCodeBlock(language: "log", content: note.message))
+                lines.append("")
+            }
+
+            if !note.contextLines.isEmpty {
+                lines.append("### Surrounding Context (\(note.contextLines.count) lines)")
+                lines.append("")
+                let contextBlock = note.contextLines.map { ctx in
+                    let marker = ctx.isPrimary ? "> " : "  "
+                    let svc = ctx.serviceLabel.map { " [\($0)]" } ?? ""
+                    return "\(marker)[\(ctx.formattedTimestamp)]\(svc) [\(ctx.source.shortBadgeLabel)] [\(ctx.severity.displayName)] \(ctx.message)"
+                }.joined(separator: "\n")
+                lines.append(contentsOf: fencedCodeBlock(language: "log", content: contextBlock))
+                lines.append("")
+            }
+        }
+
+        while lines.last == "" {
+            lines.removeLast()
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func fencedCodeBlock(language: String, content: String) -> [String] {
+        let fence = content.contains("```") ? "````" : "```"
+        return ["\(fence)\(language)", content, fence]
+    }
+
     public static func writeTempMarkdownFile(
         _ markdown: String,
         in directory: URL = FileManager.default.temporaryDirectory
@@ -249,9 +442,10 @@ public enum AILogExportService {
 
     public static func buildCLILaunchCommand(
         agent: InstalledAIAgentCLI,
-        markdownFilePath: String
+        markdownFilePath: String,
+        promptNoun: String = "logs"
     ) -> String {
-        let prompt = "Analyze the logs in '\(markdownFilePath)'"
+        let prompt = "Analyze the \(promptNoun) in '\(markdownFilePath)'"
         return "\(shellSingleQuote(agent.executablePath)) \(shellSingleQuote(prompt))"
     }
 
@@ -267,7 +461,67 @@ public enum AILogExportService {
         clipboardWriter: (String) -> Void
     ) -> AILogLaunchResult {
         let markdown = preparedMarkdown ?? formatMarkdownBundle(context)
+        let workingDir = context.services
+            .compactMap { $0.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+            ?? homeDirectory
+        return launch(
+            agent: agent,
+            markdown: markdown,
+            workingDirectory: workingDir,
+            preferredTerminalBundleID: preferredTerminalBundleID,
+            toolLauncher: toolLauncher,
+            installedTools: installedTools,
+            tempDirectory: tempDirectory,
+            homeDirectory: homeDirectory,
+            promptNoun: "logs",
+            clipboardWriter: clipboardWriter
+        )
+    }
 
+    public static func launchNotes(
+        agent: InstalledAIAgentCLI,
+        context: AINotesExportContext,
+        preferredTerminalBundleID: String?,
+        toolLauncher: any ExternalToolLaunching,
+        installedTools: [ExternalToolApp]? = nil,
+        tempDirectory: URL = FileManager.default.temporaryDirectory,
+        homeDirectory: String = NSHomeDirectory(),
+        preparedMarkdown: String? = nil,
+        clipboardWriter: (String) -> Void
+    ) -> AILogLaunchResult {
+        let markdown = preparedMarkdown ?? formatNotesMarkdownBundle(context)
+        let workingDir = context.notes
+            .compactMap { $0.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+            ?? context.fallbackWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? homeDirectory
+        return launch(
+            agent: agent,
+            markdown: markdown,
+            workingDirectory: workingDir,
+            preferredTerminalBundleID: preferredTerminalBundleID,
+            toolLauncher: toolLauncher,
+            installedTools: installedTools,
+            tempDirectory: tempDirectory,
+            homeDirectory: homeDirectory,
+            promptNoun: "console notes",
+            clipboardWriter: clipboardWriter
+        )
+    }
+
+    public static func launch(
+        agent: InstalledAIAgentCLI,
+        markdown: String,
+        workingDirectory: String?,
+        preferredTerminalBundleID: String?,
+        toolLauncher: any ExternalToolLaunching,
+        installedTools: [ExternalToolApp]? = nil,
+        tempDirectory: URL = FileManager.default.temporaryDirectory,
+        homeDirectory: String = NSHomeDirectory(),
+        promptNoun: String = "logs",
+        clipboardWriter: (String) -> Void
+    ) -> AILogLaunchResult {
         let fileURL: URL
         do {
             fileURL = try writeTempMarkdownFile(markdown, in: tempDirectory)
@@ -300,14 +554,13 @@ public enum AILogExportService {
             )
         }
 
-        let workingDir = context.services
-            .compactMap { $0.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
-            ?? homeDirectory
+        let resolvedWorkingDir = workingDirectory?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty ?? homeDirectory
 
-        let command = buildCLILaunchCommand(agent: agent, markdownFilePath: fileURL.path)
+        let command = buildCLILaunchCommand(agent: agent, markdownFilePath: fileURL.path, promptNoun: promptNoun)
         do {
-            try toolLauncher.openWorkspace(directoryPath: workingDir, with: terminal, command: command)
+            try toolLauncher.openWorkspace(directoryPath: resolvedWorkingDir, with: terminal, command: command)
             return .launched(cli: agent.cli, terminalName: terminal.name, filePath: fileURL.path)
         } catch {
             clipboardWriter(markdown)
@@ -320,5 +573,11 @@ public enum AILogExportService {
 
     private static func shellSingleQuote(_ text: String) -> String {
         "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
     }
 }

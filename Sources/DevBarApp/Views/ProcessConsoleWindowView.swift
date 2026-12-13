@@ -2289,6 +2289,24 @@ private struct ConsoleFilterToolbarView: View {
                 .pointingHandOnHover(canSendToNotes)
 
                 Menu {
+                    Button("Send to Notes") {
+                        store.sendLogEntriesToNotes()
+                    }
+                    Button("Send with Context (±5 lines)") {
+                        if let targetSeq = store.lastSelectedLogEntryID ?? store.selectedLogEntryIDs.sorted().last {
+                            store.sendLogEntryWithContextToNotes(entrySequence: targetSeq)
+                        }
+                    }
+                } label: {
+                    Label("±5", systemImage: "note.text.badge.plus")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(!canSendToNotes)
+                .pointingHandOnHover(canSendToNotes)
+                .help("Send with Context (±5 lines)")
+
+                Menu {
                     Button {
                         store.exportDisplayedLogs()
                     } label: {
@@ -2338,7 +2356,12 @@ private struct ConsoleFilterToolbarView: View {
     }
 }
 
-// MARK: - Log Notes
+// MARK: - Log Notes Workbench
+
+private enum NoteJSONInspectorMode: String, CaseIterable {
+    case formatted = "Formatted"
+    case tree = "Tree"
+}
 
 private struct ConsoleLogNotesView: View {
     @Bindable var store: RuntimeStore
@@ -2346,46 +2369,61 @@ private struct ConsoleLogNotesView: View {
     var body: some View {
         let notes = store.filteredLogNotes
         let total = store.logNotes.count
-        let searching = !store.notesSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let isComparingTwo = store.compareNoteIDs.count == 2
+        let timings = store.noteTimings(for: notes)
+
         VStack(spacing: 0) {
-            WrappingLayout(horizontalSpacing: 8, verticalSpacing: 6) {
-                RuntimeSearchField(placeholder: "Search Notes", text: $store.notesSearchQuery)
-                    .frame(width: 152)
-                Text(searching ? "\(notes.count) of \(total) notes" : "\(total) \(total == 1 ? "note" : "notes")")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                Button("Copy All") { store.copyAllLogNotes() }
-                    .disabled(total == 0)
-                Button("Clear Notes", role: .destructive) { store.clearLogNotes() }
-                    .disabled(total == 0)
+            workbenchToolbar(visibleCount: notes.count, totalCount: total)
+
+            if let aiStatus = store.aiExportStatusMessage {
+                Divider()
+                RuntimeNotice(
+                    color: .accentColor,
+                    systemImage: "sparkles",
+                    message: aiStatus,
+                    trailingAction: {
+                        Button {
+                            store.aiExportStatusMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.mini)
+                        .pointingHandOnHover()
+                        .accessibilityLabel("Dismiss")
+                    }
+                )
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
             }
-            .controlSize(.small)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+
+            if total > 0 && !isComparingTwo {
+                Divider()
+                facetFilterBar
+            }
+
+            if store.compareNoteIDs.count == 1 {
+                Divider()
+                singleCompareBanner
+            }
 
             Divider()
 
-            if total == 0 {
-                ContentUnavailableView(
-                    "No Notes",
-                    systemImage: "note.text",
-                    description: Text("Select log entries and choose Send to Notes.")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if isComparingTwo {
+                ConsoleLogNotesDiffView(store: store)
+            } else if total == 0 {
+                emptyNotesState
             } else if notes.isEmpty {
-                ContentUnavailableView(
-                    "No Matching Notes",
-                    systemImage: "magnifyingglass",
-                    description: Text("Try a different search.")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                noMatchingNotesState
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(notes) { note in
-                            ConsoleLogNoteCardView(store: store, note: note)
+                            ConsoleLogNoteCardView(
+                                store: store,
+                                note: note,
+                                timingInfo: timings[note.id]
+                            )
                         }
                     }
                     .padding(12)
@@ -2395,45 +2433,456 @@ private struct ConsoleLogNotesView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
     }
+
+    private func workbenchToolbar(visibleCount: Int, totalCount: Int) -> some View {
+        WrappingLayout(horizontalSpacing: 8, verticalSpacing: 6) {
+            RuntimeSearchField(placeholder: "Search Notes", text: $store.notesSearchQuery)
+                .frame(width: 156)
+
+            Text(store.hasActiveNotesFilters
+                 ? "\(visibleCount) of \(totalCount) notes"
+                 : "\(totalCount) \(totalCount == 1 ? "note" : "notes")")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+
+            Button {
+                _ = store.createScratchpadNote()
+            } label: {
+                Label("New Note", systemImage: "plus")
+            }
+            .buttonStyle(.bordered)
+            .pointingHandOnHover()
+            .help("Create a freeform scratchpad note")
+
+            Button {
+                _ = store.pasteClipboardAsNote()
+            } label: {
+                Label("Paste", systemImage: "doc.on.clipboard")
+            }
+            .buttonStyle(.bordered)
+            .keyboardShortcut("v", modifiers: [.command, .shift])
+            .pointingHandOnHover()
+            .help("Paste clipboard contents as a new scratchpad note (⌘⇧V)")
+
+            Button {
+                store.setAllLogNotesCollapsed(!store.areAllLogNotesCollapsed)
+            } label: {
+                Label(
+                    store.areAllLogNotesCollapsed ? "Expand All" : "Collapse All",
+                    systemImage: store.areAllLogNotesCollapsed
+                        ? "rectangle.expand.vertical"
+                        : "rectangle.compress.vertical"
+                )
+            }
+            .buttonStyle(.bordered)
+            .disabled(totalCount == 0)
+            .pointingHandOnHover(totalCount > 0)
+
+            Menu {
+                Button("Copy as Markdown") {
+                    store.copyNotesAsMarkdown()
+                }
+                .disabled(visibleCount == 0)
+
+                Button("Copy All Lines") {
+                    store.copyAllLogNotes()
+                }
+                .disabled(visibleCount == 0)
+            } label: {
+                Label("Copy", systemImage: "doc.on.doc")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(visibleCount == 0)
+            .pointingHandOnHover(visibleCount > 0)
+
+            Menu {
+                Button {
+                    store.exportNotesToAI()
+                } label: {
+                    Label("Copy for AI", systemImage: "doc.on.clipboard")
+                }
+                .disabled(visibleCount == 0)
+
+                Divider()
+
+                if store.installedAICLIs.isEmpty {
+                    Button("No AI CLI detected (claude, codex, gemini, opencode)") {}
+                        .disabled(true)
+                } else {
+                    ForEach(store.installedAICLIs) { agent in
+                        Button {
+                            store.exportNotesToAI(agent: agent)
+                        } label: {
+                            Label("Open in \(agent.cli.displayName)", systemImage: "terminal")
+                        }
+                        .disabled(visibleCount == 0)
+                    }
+                }
+
+                Divider()
+
+                Button("Refresh AI CLIs") {
+                    store.refreshInstalledAICLIs()
+                }
+            } label: {
+                Label("Send Notes to AI...", systemImage: "sparkles")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(visibleCount == 0)
+            .pointingHandOnHover(visibleCount > 0)
+
+            Button("Clear Notes", role: .destructive) {
+                store.clearLogNotes()
+            }
+            .disabled(totalCount == 0)
+            .pointingHandOnHover(totalCount > 0)
+        }
+        .controlSize(.small)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private var facetFilterBar: some View {
+        let services = store.availableNoteServices
+        let tags = LogNoteEntry.normalizedTags(LogNoteEntry.presetTags + store.availableNoteTags)
+        return WrappingLayout(horizontalSpacing: 8, verticalSpacing: 6) {
+            Menu {
+                Button("All Services") { store.notesServiceFilter = nil }
+                if !services.isEmpty {
+                    Divider()
+                    ForEach(services, id: \.self) { service in
+                        Button {
+                            store.notesServiceFilter = service
+                        } label: {
+                            if store.notesServiceFilter == service {
+                                Label(service, systemImage: "checkmark")
+                            } else {
+                                Text(service)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Text(store.notesServiceFilter.map { "Service: \($0)" } ?? "Service: All")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Picker("Kind", selection: $store.notesPayloadFilter) {
+                ForEach(LogNotePayloadFilter.allCases, id: \.self) { kind in
+                    Text(kind.displayName).tag(kind)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+
+            Menu {
+                Button("All Severities") { store.notesSeverityFilter = nil }
+                Divider()
+                ForEach(LogSeverity.allCases, id: \.self) { severity in
+                    Button {
+                        store.notesSeverityFilter = severity
+                    } label: {
+                        if store.notesSeverityFilter == severity {
+                            Label(severity.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(severity.displayName)
+                        }
+                    }
+                }
+            } label: {
+                Text(store.notesSeverityFilter.map { "Severity: \($0.displayName)" } ?? "Severity: All")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Menu {
+                Button("All Tags") { store.notesTagFilter = nil }
+                Divider()
+                ForEach(tags, id: \.self) { tag in
+                    Button {
+                        store.notesTagFilter = tag
+                    } label: {
+                        if store.notesTagFilter?.caseInsensitiveCompare(tag) == .orderedSame {
+                            Label(tag, systemImage: "checkmark")
+                        } else {
+                            Text(tag)
+                        }
+                    }
+                }
+            } label: {
+                Text(store.notesTagFilter.map { "Tag: \($0)" } ?? "Tag: All")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            if store.hasActiveNotesFilters {
+                Button("Reset Filters") {
+                    store.resetNotesFilters()
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(Color.accentColor)
+                .pointingHandOnHover()
+            }
+        }
+        .controlSize(.small)
+        .font(.caption)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.02))
+    }
+
+    private var singleCompareBanner: some View {
+        let selectedTitle = store.compareNoteIDs.first
+            .flatMap { id in store.logNotes.first { $0.id == id } }
+            .map { $0.title ?? $0.serviceLabel ?? $0.formattedTimestamp } ?? "1 note"
+        return HStack(spacing: 8) {
+            Image(systemName: "arrow.left.arrow.right")
+                .foregroundStyle(Color.accentColor)
+            Text("Comparing \(selectedTitle) — select Compare on a second note.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Button("Cancel") {
+                store.clearNoteComparison()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .pointingHandOnHover()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.08))
+    }
+
+    private var emptyNotesState: some View {
+        VStack(spacing: 12) {
+            ContentUnavailableView(
+                "No Notes",
+                systemImage: "note.text",
+                description: Text("Send entries from Logs, create a scratchpad note, or paste JSON/SQL from your clipboard.")
+            )
+            HStack(spacing: 8) {
+                Button {
+                    _ = store.createScratchpadNote()
+                } label: {
+                    Label("New Note", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button {
+                    _ = store.pasteClipboardAsNote()
+                } label: {
+                    Label("Paste as Note", systemImage: "doc.on.clipboard")
+                }
+                .buttonStyle(.bordered)
+            }
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var noMatchingNotesState: some View {
+        VStack(spacing: 10) {
+            ContentUnavailableView(
+                "No Matching Notes",
+                systemImage: "magnifyingglass",
+                description: Text("Try a different search or clear active facet filters.")
+            )
+            if store.hasActiveNotesFilters {
+                Button("Reset Filters") {
+                    store.resetNotesFilters()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 }
 
 private struct ConsoleLogNoteCardView: View {
+    @MainActor
+    private final class CardUIState: ObservableObject {
+        @Published var showingTagPopover = false
+        @Published var customTagInput = ""
+        @Published var jsonViewMode: NoteJSONInspectorMode = .formatted
+        @Published var isHeightExpanded = false
+        @Published var expandedSQLFields: Set<Int> = []
+        @Published var isContextExpanded = false
+        @Published var expandedJWTIDs: Set<String> = []
+        @Published var expandedEpochIDs: Set<String> = []
+        @Published var expandedURLIDs: Set<String> = []
+    }
+
     let store: RuntimeStore
     let note: LogNoteEntry
+    let timingInfo: LogNoteTimingInfo?
+
     @FocusState private var editingAnnotation: Bool
+    @StateObject private var ui = CardUIState()
 
     private var query: String {
         store.notesSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
-        let content = store.structuredLogNote(note.id)
+        let analysis = store.noteAnalysis(note.id)
+        let content = analysis?.structured ?? store.structuredLogNote(note.id)
+
         VStack(alignment: .leading, spacing: 8) {
-            header(content)
-            if let content {
-                structuredContent(content)
+            if note.isCollapsed {
+                collapsedHeader(content)
             } else {
-                message
+                header(content)
+                tagBar
+                if note.origin == .scratchpad {
+                    scratchpadEditor
+                }
+                if let content {
+                    structuredContent(content, analysis: analysis)
+                } else if note.origin != .scratchpad {
+                    message
+                }
+                if let insights = analysis?.insights, !insights.isEmpty {
+                    developerInsightsSection(insights)
+                }
+                if !note.contextLines.isEmpty {
+                    contextLinesSection
+                }
+                annotationField
             }
-            annotationField
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(0.035))
+                .fill(store.compareNoteIDs.contains(note.id)
+                      ? Color.accentColor.opacity(0.06)
+                      : Color.primary.opacity(0.035))
         )
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(.quaternary)
+                .strokeBorder(store.compareNoteIDs.contains(note.id)
+                              ? Color.accentColor.opacity(0.45)
+                              : Color.primary.opacity(0.1))
                 .allowsHitTesting(false)
         }
     }
 
+    private func collapsedHeader(_ content: LogNoteStructuredContent?) -> some View {
+        let preview = [
+            note.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+            note.annotation.trimmingCharacters(in: .whitespacesAndNewlines),
+            note.message
+        ]
+            .compactMap { $0 }
+            .first { !$0.isEmpty } ?? ""
+
+        return HStack(spacing: 7) {
+            Button {
+                store.toggleLogNoteCollapsed(id: note.id)
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .pointingHandOnHover()
+            .help("Expand note")
+
+            highlighted(note.formattedTimestamp)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+
+            if note.origin == .scratchpad {
+                Text("Scratchpad")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.purple.opacity(0.15), in: Capsule())
+                    .foregroundStyle(.purple)
+            } else if let service = note.serviceLabel {
+                highlighted(service)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(consoleServiceToneColor(for: note.serviceColorIndex ?? 0))
+            }
+
+            if let timingInfo {
+                timingBadge(timingInfo)
+            }
+
+            if let parsed = content?.parsed {
+                Text(parsed.kind.pillLabel)
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .foregroundStyle(parsed.kind == .json ? Color.accentColor : Color.teal)
+            }
+
+            ForEach(note.tags.prefix(3), id: \.self) { tag in
+                Text(tag)
+                    .font(.caption2)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+            }
+
+            Text(preview)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            compareButton
+
+            Button(role: .destructive) {
+                store.deleteLogNote(id: note.id)
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            store.toggleLogNoteCollapsed(id: note.id)
+        }
+    }
+
     private func header(_ content: LogNoteStructuredContent?) -> some View {
-        WrappingLayout(horizontalSpacing: 7, verticalSpacing: 5) {
+        let canJump = store.canJumpToLiveLog(note)
+        let isBaseline = store.timingBaselineNoteID == note.id
+        return WrappingLayout(horizontalSpacing: 7, verticalSpacing: 5) {
+            Button {
+                store.toggleLogNoteCollapsed(id: note.id)
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .pointingHandOnHover()
+            .help("Collapse note")
+
             highlighted(note.formattedTimestamp)
                 .foregroundStyle(.secondary)
+
+            if note.origin == .scratchpad {
+                Text("Scratchpad")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.purple.opacity(0.15), in: Capsule())
+                    .foregroundStyle(.purple)
+            }
+
             if let service = note.serviceLabel {
                 highlighted(service)
                     .foregroundStyle(consoleServiceToneColor(for: note.serviceColorIndex ?? 0))
@@ -2455,12 +2904,72 @@ private struct ConsoleLogNoteCardView: View {
                     .fontWeight(.semibold)
             }
 
+            if let timingInfo {
+                timingBadge(timingInfo)
+            }
+
+            Button {
+                store.toggleTimingBaseline(id: note.id)
+            } label: {
+                Label(
+                    isBaseline ? "Baseline" : "Set Baseline",
+                    systemImage: isBaseline ? "pin.fill" : "pin"
+                )
+            }
+            .buttonStyle(.bordered)
+            .tint(isBaseline ? .orange : nil)
+            .controlSize(.mini)
+            .pointingHandOnHover()
+            .help("Set as Timing Baseline")
+
+            compareButton
+
+            if note.origin == .logEntry {
+                Button {
+                    store.jumpToLiveLog(for: note)
+                } label: {
+                    Label("Jump to Log", systemImage: "arrow.uturn.backward")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(!canJump)
+                .pointingHandOnHover(canJump)
+                .help(canJump
+                      ? "Switch to Logs tab and scroll to this entry"
+                      : "Source log entry is no longer in the active live buffer")
+            }
+
             Menu {
-                Button("Copy Formatted") { store.copyLogNoteFormatted(note) }
-                Button("Copy Raw") { store.copyLogNoteRaw(note) }
+                if content != nil {
+                    Button("Copy Formatted") { store.copyLogNoteFormatted(note) }
+                    Button("Copy Raw") { store.copyLogNoteRaw(note) }
+                }
                 Button("Copy Full Line") { store.copyLogNoteFullLine(note) }
+                Divider()
+                Button("Copy as Markdown") { store.copyNotesAsMarkdown(noteID: note.id) }
             } label: {
                 Label("Copy", systemImage: "doc.on.doc")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Menu {
+                Button("Copy for AI") {
+                    store.exportNotesToAI(noteID: note.id)
+                }
+                Divider()
+                if store.installedAICLIs.isEmpty {
+                    Button("No AI CLI detected") {}
+                        .disabled(true)
+                } else {
+                    ForEach(store.installedAICLIs) { agent in
+                        Button("Open in \(agent.cli.displayName)") {
+                            store.exportNotesToAI(agent: agent, noteID: note.id)
+                        }
+                    }
+                }
+            } label: {
+                Label("Send to AI...", systemImage: "sparkles")
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -2476,6 +2985,142 @@ private struct ConsoleLogNoteCardView: View {
         }
         .font(.caption.monospaced())
         .controlSize(.small)
+    }
+
+    private var compareButton: some View {
+        let selected = store.compareNoteIDs.contains(note.id)
+        return Button {
+            store.toggleCompareNote(id: note.id)
+        } label: {
+            Label(selected ? "Comparing" : "Compare", systemImage: "arrow.left.arrow.right")
+        }
+        .buttonStyle(.bordered)
+        .tint(selected ? .accentColor : nil)
+        .controlSize(.mini)
+        .pointingHandOnHover()
+    }
+
+    private func timingBadge(_ info: LogNoteTimingInfo) -> some View {
+        Text(info.badgeText)
+            .font(.caption2.monospaced().weight(.semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(
+                (info.isBaseline ? Color.orange : Color.secondary).opacity(0.14),
+                in: Capsule()
+            )
+            .foregroundStyle(info.isBaseline ? Color.orange : Color.secondary)
+    }
+
+    private var tagBar: some View {
+        WrappingLayout(horizontalSpacing: 6, verticalSpacing: 4) {
+            ForEach(note.tags, id: \.self) { tag in
+                HStack(spacing: 4) {
+                    highlighted(tag)
+                        .font(.caption2.weight(.medium))
+                    Button {
+                        store.removeLogNoteTag(id: note.id, tag: tag)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.accentColor.opacity(0.12), in: Capsule())
+            }
+
+            Button {
+                ui.showingTagPopover.toggle()
+            } label: {
+                Label("Tag", systemImage: "plus")
+                    .font(.caption2)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .pointingHandOnHover()
+            .popover(isPresented: $ui.showingTagPopover, arrowEdge: .bottom) {
+                tagPopoverContent
+            }
+        }
+    }
+
+    private var tagPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Tags")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            WrappingLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                ForEach(LogNoteEntry.presetTags, id: \.self) { preset in
+                    let active = note.tags.contains { $0.caseInsensitiveCompare(preset) == .orderedSame }
+                    Button {
+                        if active {
+                            store.removeLogNoteTag(id: note.id, tag: preset)
+                        } else {
+                            store.addLogNoteTag(id: note.id, tag: preset)
+                        }
+                    } label: {
+                        Label(preset, systemImage: active ? "checkmark" : "tag")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(active ? .accentColor : nil)
+                    .controlSize(.mini)
+                }
+            }
+            .frame(maxWidth: 240, alignment: .leading)
+
+            HStack(spacing: 6) {
+                TextField("Custom tag", text: $ui.customTagInput)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .onSubmit { addCustomTag() }
+                Button("Add") { addCustomTag() }
+                    .controlSize(.small)
+                    .disabled(ui.customTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(10)
+        .frame(width: 260)
+    }
+
+    private func addCustomTag() {
+        let trimmed = ui.customTagInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        store.addLogNoteTag(id: note.id, tag: trimmed)
+        ui.customTagInput = ""
+    }
+
+    private var scratchpadEditor: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField(
+                "Note title (optional)",
+                text: Binding(
+                    get: { note.title ?? "" },
+                    set: { store.updateScratchpadNote(id: note.id, title: $0) }
+                )
+            )
+            .textFieldStyle(.plain)
+            .font(.callout.weight(.semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+
+            TextField(
+                "Paste JSON, SQL, stack trace, or write debugging notes...",
+                text: Binding(
+                    get: { note.message },
+                    set: { store.updateScratchpadNote(id: note.id, message: $0) }
+                ),
+                axis: .vertical
+            )
+            .textFieldStyle(.plain)
+            .font(.callout.monospaced())
+            .lineLimit(2...10)
+            .padding(6)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+        }
     }
 
     private var message: some View {
@@ -2521,52 +3166,761 @@ private struct ConsoleLogNoteCardView: View {
         .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
     }
 
-    private func structuredContent(_ content: LogNoteStructuredContent) -> some View {
+    private func structuredContent(
+        _ content: LogNoteStructuredContent,
+        analysis: LogNotePreparedAnalysis?
+    ) -> some View {
         let parsed = content.parsed
         let expanded = note.expandNestedJSON ? content.nestedJSON : nil
         let formatted = expanded?.formatted ?? parsed.formattedPayload
         let fields = parsed.embeddedSQLFields
-        let containsContext = note.message.trimmingCharacters(in: .whitespacesAndNewlines) != parsed.rawPayload
-        let matchesOriginal = !query.isEmpty && note.message.localizedCaseInsensitiveContains(query)
+        let containsContext = note.origin != .scratchpad
+            && note.message.trimmingCharacters(in: .whitespacesAndNewlines) != parsed.rawPayload
+        let matchesOriginal = note.origin != .scratchpad
+            && !query.isEmpty
+            && note.message.localizedCaseInsensitiveContains(query)
             && !formatted.localizedCaseInsensitiveContains(query)
             && !fields.contains { $0.formattedPayload.localizedCaseInsensitiveContains(query) }
+
         return VStack(alignment: .leading, spacing: 8) {
             if containsContext || matchesOriginal {
                 message
             }
 
-            if content.nestedJSON != nil {
-                Button(note.expandNestedJSON ? "Raw JSON Strings" : "Expand Nested JSON") {
-                    store.toggleLogNoteNestedJSONExpansion(id: note.id)
+            WrappingLayout(horizontalSpacing: 7, verticalSpacing: 5) {
+                if parsed.kind == .json {
+                    Picker("JSON View", selection: $ui.jsonViewMode) {
+                        ForEach(NoteJSONInspectorMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
                 }
-                .controlSize(.small)
+
+                if content.nestedJSON != nil {
+                    Button(note.expandNestedJSON ? "Raw JSON Strings" : "Expand Nested JSON") {
+                        store.toggleLogNoteNestedJSONExpansion(id: note.id)
+                    }
+                }
+
+                if parsed.kind == .sql {
+                    Button("Copy Formatted SQL") { store.copyLogNoteFormatted(note) }
+                    Button("Copy Raw SQL") { store.copyLogNoteRaw(note) }
+                    if analysis?.runnableSQL != nil {
+                        Button("Copy Runnable SQL") { store.copyNoteRunnableSQL(note) }
+                            .tint(.teal)
+                    }
+                }
+
+                if ui.jsonViewMode == .formatted || parsed.kind == .sql {
+                    Button(ui.isHeightExpanded ? "Compact Height" : "Expand Height") {
+                        ui.isHeightExpanded.toggle()
+                    }
+                }
+            }
+            .controlSize(.mini)
+
+            if parsed.kind == .json && ui.jsonViewMode == .tree {
+                ConsoleJSONTreeInspectorView(
+                    rawJSON: parsed.rawPayload,
+                    expandNestedJSON: note.expandNestedJSON,
+                    query: query
+                )
+            } else {
+                ConsoleLogNoteCodeBlock(
+                    formatted: formatted,
+                    tokens: expanded?.tokens ?? parsed.tokens,
+                    query: query,
+                    isHeightExpanded: ui.isHeightExpanded
+                )
+                .id("\(note.expandNestedJSON)-\(ui.isHeightExpanded)")
             }
 
-            ConsoleLogNoteCodeBlock(
-                formatted: formatted,
-                tokens: expanded?.tokens ?? parsed.tokens,
-                query: query
-            )
-            .id(note.expandNestedJSON)
+            if parsed.kind == .sql, let runnable = analysis?.runnableSQL {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Runnable SQL")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(.teal)
+                    ConsoleLogNoteCodeBlock(
+                        formatted: runnable,
+                        tokens: LogStructuredContentParser.tokenizeSQL(runnable),
+                        query: query,
+                        isHeightExpanded: ui.isHeightExpanded
+                    )
+                }
+            }
 
             ForEach(fields.indices, id: \.self) { index in
                 let field = fields[index]
+                let runnable = analysis?.embeddedRunnableSQL[index]
+                let sqlExpanded = ui.expandedSQLFields.contains(index)
                 VStack(alignment: .leading, spacing: 4) {
                     WrappingLayout(horizontalSpacing: 7, verticalSpacing: 5) {
                         highlighted("Embedded SQL (\(field.keyPath))")
                             .font(.caption.monospaced().weight(.semibold))
                         Button("Copy Formatted SQL") { store.copyLogNoteSQL(note, fieldIndex: index) }
                         Button("Copy Raw SQL") { store.copyLogNoteSQL(note, fieldIndex: index, raw: true) }
+                        if runnable != nil {
+                            Button("Copy Runnable SQL") { store.copyNoteRunnableSQL(note, fieldIndex: index) }
+                                .tint(.teal)
+                        }
+                        Button(sqlExpanded ? "Compact Height" : "Expand Height") {
+                            if sqlExpanded {
+                                ui.expandedSQLFields.remove(index)
+                            } else {
+                                ui.expandedSQLFields.insert(index)
+                            }
+                        }
                     }
-                    .controlSize(.small)
-                    ConsoleLogNoteCodeBlock(formatted: field.formattedPayload, tokens: field.tokens, query: query)
+                    .controlSize(.mini)
+
+                    ConsoleLogNoteCodeBlock(
+                        formatted: field.formattedPayload,
+                        tokens: field.tokens,
+                        query: query,
+                        isHeightExpanded: sqlExpanded
+                    )
+
+                    if let runnable {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Runnable SQL Preview")
+                                .font(.caption2.monospaced().weight(.semibold))
+                                .foregroundStyle(.teal)
+                            ConsoleLogNoteCodeBlock(
+                                formatted: runnable,
+                                tokens: LogStructuredContentParser.tokenizeSQL(runnable),
+                                query: query,
+                                isHeightExpanded: sqlExpanded
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 
+    private func developerInsightsSection(_ insights: LogNoteDeveloperInsights) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            WrappingLayout(horizontalSpacing: 6, verticalSpacing: 5) {
+                ForEach(insights.jwts) { jwt in
+                    let isExpanded = ui.expandedJWTIDs.contains(jwt.id)
+                    Button {
+                        toggleID(jwt.id, in: &ui.expandedJWTIDs)
+                    } label: {
+                        Label("JWT · \(jwt.expiryStatus.label)", systemImage: "key.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(jwt.expiryStatus.isExpired ? .red : .green)
+                    .controlSize(.mini)
+                    .pointingHandOnHover()
+                    .help(isExpanded ? "Hide decoded JWT" : "Inspect decoded JWT header and claims")
+                }
+
+                ForEach(insights.epochs) { epoch in
+                    let label = epoch.fieldName.map { "Epoch (\($0))" } ?? "Epoch \(epoch.rawValue)"
+                    Button {
+                        toggleID(epoch.id, in: &ui.expandedEpochIDs)
+                    } label: {
+                        Label(label, systemImage: "clock")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .pointingHandOnHover()
+                }
+
+                ForEach(insights.urls) { url in
+                    Button {
+                        toggleID(url.id, in: &ui.expandedURLIDs)
+                    } label: {
+                        Label("URL (\(url.queryParameters.count) params)", systemImage: "link")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .pointingHandOnHover()
+                }
+
+                ForEach(insights.sourceLocations) { loc in
+                    let label = loc.column.map { "\(loc.displayPath):\(loc.line):\($0)" } ?? "\(loc.displayPath):\(loc.line)"
+                    Button {
+                        store.openSourceLocationInIDE(loc)
+                    } label: {
+                        Label(label, systemImage: "doc.text.magnifyingglass")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.indigo)
+                    .controlSize(.mini)
+                    .pointingHandOnHover()
+                    .help("Open \(loc.resolvedPath) at line \(loc.line) in IDE")
+                }
+            }
+
+            ForEach(insights.jwts.filter { ui.expandedJWTIDs.contains($0.id) }) { jwt in
+                jwtInspectorCard(jwt)
+            }
+
+            ForEach(insights.epochs.filter { ui.expandedEpochIDs.contains($0.id) }) { epoch in
+                epochInspectorCard(epoch)
+            }
+
+            ForEach(insights.urls.filter { ui.expandedURLIDs.contains($0.id) }) { url in
+                urlInspectorCard(url)
+            }
+        }
+    }
+
+    private func jwtInspectorCard(_ jwt: DecodedJWTInsight) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Decoded JWT (\(jwt.expiryStatus.label))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(jwt.expiryStatus.isExpired ? .red : .green)
+                Spacer()
+                Button("Copy Payload") { copyStringToPasteboard(jwt.payloadJSON) }
+                    .controlSize(.mini)
+                Button("Copy Token") { copyStringToPasteboard(jwt.rawToken) }
+                    .controlSize(.mini)
+            }
+            if let iat = jwt.issuedAtFormatted {
+                Text("iat: \(iat)").font(.caption2.monospaced()).foregroundStyle(.secondary)
+            }
+            if let exp = jwt.expiresAtFormatted {
+                Text("exp: \(exp)").font(.caption2.monospaced()).foregroundStyle(.secondary)
+            }
+            if let nbf = jwt.notBeforeFormatted {
+                Text("nbf: \(nbf)").font(.caption2.monospaced()).foregroundStyle(.secondary)
+            }
+            Text("Header")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(jwt.headerJSON)
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+            Text("Claims")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(jwt.payloadJSON)
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func epochInspectorCard(_ epoch: DecodedEpochInsight) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(epoch.fieldName.map { "Unix Epoch (\($0) = \(epoch.rawValue))" } ?? "Unix Epoch (\(epoch.rawValue))")
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                Button("Copy UTC") { copyStringToPasteboard(epoch.utcISO8601) }
+                    .controlSize(.mini)
+                Button("Copy Local") { copyStringToPasteboard(epoch.localFormatted) }
+                    .controlSize(.mini)
+            }
+            Text("UTC:   \(epoch.utcISO8601)")
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+            Text("Local: \(epoch.localFormatted)")
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func urlInspectorCard(_ url: DecodedURLInsight) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(url.baseURL)
+                    .font(.caption.monospaced().weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Button("Copy Base URL") { copyStringToPasteboard(url.baseURL) }
+                    .controlSize(.mini)
+                Button("Copy Full URL") { copyStringToPasteboard(url.rawURL) }
+                    .controlSize(.mini)
+            }
+            ForEach(url.queryParameters) { param in
+                HStack(alignment: .top, spacing: 8) {
+                    Text(param.name)
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(minWidth: 90, alignment: .leading)
+                    Text(param.value)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    Button {
+                        copyStringToPasteboard(param.value)
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.mini)
+                    .help("Copy parameter value")
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var contextLinesSection: some View {
+        let primaryIdx = note.contextLines.firstIndex(where: \.isPrimary) ?? 0
+        let beforeCount = primaryIdx
+        let afterCount = max(0, note.contextLines.count - 1 - primaryIdx)
+        let radiusLabel = max(beforeCount, afterCount)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Button {
+                    ui.isContextExpanded.toggle()
+                } label: {
+                    Label(
+                        "Context (±\(radiusLabel) lines · \(note.contextLines.count) total)",
+                        systemImage: ui.isContextExpanded ? "chevron.down" : "chevron.right"
+                    )
+                    .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderless)
+                .pointingHandOnHover()
+
+                Spacer(minLength: 0)
+
+                Button("Copy Context") {
+                    let formatted = note.contextLines.map { line in
+                        let marker = line.isPrimary ? "> " : "  "
+                        let svc = line.serviceLabel.map { " [\($0)]" } ?? ""
+                        return "\(marker)[\(line.formattedTimestamp)]\(svc) [\(line.source.shortBadgeLabel)] [\(line.severity.displayName)] \(line.message)"
+                    }.joined(separator: "\n")
+                    copyStringToPasteboard(formatted)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .pointingHandOnHover()
+            }
+
+            if ui.isContextExpanded {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(note.contextLines) { ctx in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text(ctx.isPrimary ? ">" : " ")
+                                .foregroundStyle(ctx.isPrimary ? Color.accentColor : .secondary)
+                            Text(ctx.formattedTimestamp)
+                                .foregroundStyle(.secondary)
+                            if let svc = ctx.serviceLabel {
+                                Text("[\(svc)]")
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(ctx.message)
+                                .foregroundStyle(ctx.isPrimary ? .primary : .secondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .font(.caption.monospaced())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(ctx.isPrimary ? Color.accentColor.opacity(0.12) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 4))
+                    }
+                }
+                .padding(6)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+    }
+
+    private func toggleID(_ id: String, in set: inout Set<String>) {
+        if set.contains(id) {
+            set.remove(id)
+        } else {
+            set.insert(id)
+        }
+    }
+
     private func highlighted(_ value: String) -> Text {
         Text(LogSearchHighlighter.highlightedString(value, query: query))
+    }
+}
+
+private struct ConsoleJSONTreeInspectorView: View {
+    @MainActor
+    private final class TreeState: ObservableObject {
+        @Published var rootNode: JSONTreeNode?
+        @Published var collapsedPaths: Set<String> = []
+    }
+
+    let rawJSON: String
+    let expandNestedJSON: Bool
+    let query: String
+
+    @StateObject private var treeState = TreeState()
+
+    var body: some View {
+        let taskKey = "\(rawJSON.hashValue)-\(expandNestedJSON)"
+        Group {
+            if let rootNode = treeState.rootNode {
+                ScrollView([.horizontal, .vertical]) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ConsoleJSONTreeNodeRows(
+                            node: rootNode,
+                            depth: 0,
+                            query: query,
+                            collapsedPaths: $treeState.collapsedPaths
+                        )
+                    }
+                    .padding(7)
+                }
+                .frame(minHeight: 120, maxHeight: 340)
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .padding(10)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+        .task(id: taskKey) {
+            let built = await Task.detached(priority: .userInitiated) { [rawJSON, expandNestedJSON] in
+                JSONTreeBuilder.build(from: rawJSON, expandNestedJSON: expandNestedJSON)
+            }.value
+            guard !Task.isCancelled else { return }
+            treeState.rootNode = built
+        }
+    }
+}
+
+private struct ConsoleJSONTreeNodeRows: View {
+    let node: JSONTreeNode
+    let depth: Int
+    let query: String
+    @Binding var collapsedPaths: Set<String>
+
+    var body: some View {
+        let isCollapsed = collapsedPaths.contains(node.jsonPath)
+        HStack(spacing: 6) {
+            if node.isContainer {
+                Button {
+                    if isCollapsed {
+                        collapsedPaths.remove(node.jsonPath)
+                    } else {
+                        collapsedPaths.insert(node.jsonPath)
+                    }
+                } label: {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+                }
+                .buttonStyle(.borderless)
+            } else {
+                Spacer().frame(width: 12)
+            }
+
+            Text(LogSearchHighlighter.highlightedString(node.key, query: query))
+                .font(.caption.monospaced().weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+
+            Text(":")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+
+            Text(LogSearchHighlighter.highlightedString(node.displayValue, query: query))
+                .font(.caption.monospaced())
+                .foregroundStyle(valueColor(for: node.kind))
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            Button("Path") {
+                copyStringToPasteboard(node.jsonPath)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .help("Copy JSONPath: \(node.jsonPath)")
+
+            Button("Value") {
+                copyStringToPasteboard(node.copyValue)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .help("Copy formatted value")
+        }
+        .padding(.leading, CGFloat(depth * 14))
+
+        if node.isContainer && !isCollapsed {
+            ForEach(node.children) { child in
+                ConsoleJSONTreeNodeRows(
+                    node: child,
+                    depth: depth + 1,
+                    query: query,
+                    collapsedPaths: $collapsedPaths
+                )
+            }
+        }
+    }
+
+    private func valueColor(for kind: JSONTreeNodeValueKind) -> Color {
+        switch kind {
+        case .object, .array: return .secondary
+        case .string: return .green
+        case .number: return .orange
+        case .bool, .null: return .purple
+        }
+    }
+}
+
+private struct ConsoleLogNotesDiffView: View {
+    @Bindable var store: RuntimeStore
+
+    var body: some View {
+        let leftNote = store.compareNoteIDs.first.flatMap { id in store.logNotes.first { $0.id == id } }
+        let rightNote = store.compareNoteIDs.dropFirst().first.flatMap { id in store.logNotes.first { $0.id == id } }
+
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                diffSideHeader(label: "Left", note: leftNote)
+                Button {
+                    store.swapComparedNotes()
+                } label: {
+                    Label("Swap", systemImage: "arrow.left.arrow.right")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .pointingHandOnHover()
+
+                diffSideHeader(label: "Right", note: rightNote)
+
+                Spacer(minLength: 8)
+
+                Picker("Diff Mode", selection: $store.noteDiffChangesOnly) {
+                    Text("Changes Only").tag(true)
+                    Text("Full Context").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+
+                Button {
+                    store.copyNoteDiffToClipboard()
+                } label: {
+                    Label("Copy Diff", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.activeNoteDiff == nil)
+
+                Button("Done") {
+                    store.clearNoteComparison()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(10)
+            .background(Color.primary.opacity(0.03))
+
+            Divider()
+
+            if store.isComputingNoteDiff {
+                VStack(spacing: 8) {
+                    ProgressView()
+                    Text("Computing diff...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let diff = store.activeNoteDiff {
+                diffBody(diff)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func diffSideHeader(label: String, note: LogNoteEntry?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label.uppercased())
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.secondary)
+            if let note {
+                let title = note.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let summary = (title?.isEmpty == false ? title : nil)
+                    ?? (note.annotation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : note.annotation)
+                    ?? note.serviceLabel
+                    ?? note.source.displayName
+                Text("\(note.formattedTimestamp) · \(summary)")
+                    .font(.caption.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else {
+                Text("Missing")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    @ViewBuilder
+    private func diffBody(_ diff: LogNoteDiffResult) -> some View {
+        switch diff.payload {
+        case let .semanticJSON(entries, isTruncated):
+            let visible = store.noteDiffChangesOnly
+                ? entries.filter { $0.change != .unchanged }
+                : entries
+            VStack(spacing: 0) {
+                if isTruncated {
+                    RuntimeNotice(
+                        color: .orange,
+                        systemImage: "exclamationmark.triangle",
+                        message: "Large JSON payload diff truncated at \(LogNoteDiffEngine.maxSemanticEntries) nodes."
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                }
+                if visible.isEmpty {
+                    ContentUnavailableView(
+                        "No Semantic Differences",
+                        systemImage: "checkmark.circle",
+                        description: Text("Both JSON payloads are structurally identical (object key ordering ignored).")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(visible) { entry in
+                                semanticDiffRow(entry)
+                            }
+                        }
+                        .padding(12)
+                    }
+                }
+            }
+
+        case let .lineDiff(rows):
+            let visible = store.noteDiffChangesOnly
+                ? rows.filter { $0.kind != .unchanged }
+                : rows
+            if visible.isEmpty {
+                ContentUnavailableView(
+                    "No Line Differences",
+                    systemImage: "checkmark.circle",
+                    description: Text("Both formatted payloads are identical.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView([.horizontal, .vertical]) {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(visible) { row in
+                            lineDiffRowView(row)
+                        }
+                    }
+                    .padding(10)
+                }
+            }
+        }
+    }
+
+    private func semanticDiffRow(_ entry: JSONDiffEntry) -> some View {
+        let badgeColor: Color = {
+            switch entry.change {
+            case .added: return .green
+            case .removed: return .red
+            case .modified: return .orange
+            case .unchanged: return .secondary
+            }
+        }()
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(entry.change.badgeLabel)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(badgeColor.opacity(0.15), in: Capsule())
+                    .foregroundStyle(badgeColor)
+
+                Text(entry.path)
+                    .font(.caption.monospaced().weight(.semibold))
+                    .textSelection(.enabled)
+
+                Spacer(minLength: 0)
+
+                Button("Copy Path") {
+                    copyStringToPasteboard(entry.path)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            if let left = entry.leftValue {
+                Text("- \(left)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+            }
+            if let right = entry.rightValue, entry.change != .unchanged {
+                Text("+ \(right)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.green)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+            }
+        }
+        .padding(8)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func lineDiffRowView(_ row: LineDiffRow) -> some View {
+        let bgColor: Color = {
+            switch row.kind {
+            case .added: return Color.green.opacity(0.12)
+            case .removed: return Color.red.opacity(0.12)
+            case .unchanged: return .clear
+            }
+        }()
+        let symbol: String = {
+            switch row.kind {
+            case .added: return "+"
+            case .removed: return "-"
+            case .unchanged: return " "
+            }
+        }()
+        let leftNum = row.leftLineNumber.map(String.init) ?? ""
+        let rightNum = row.rightLineNumber.map(String.init) ?? ""
+
+        return HStack(spacing: 8) {
+            Text(leftNum)
+                .frame(width: 34, alignment: .trailing)
+                .foregroundStyle(.secondary)
+            Text(rightNum)
+                .frame(width: 34, alignment: .trailing)
+                .foregroundStyle(.secondary)
+            Text(symbol)
+                .foregroundStyle(row.kind == .added ? .green : (row.kind == .removed ? .red : .secondary))
+            Text(row.text)
+                .textSelection(.enabled)
+                .fixedSize()
+            Spacer(minLength: 0)
+        }
+        .font(.caption.monospaced())
+        .padding(.horizontal, 6)
+        .padding(.vertical, 1)
+        .background(bgColor)
     }
 }
 
@@ -2578,19 +3932,34 @@ private struct ConsoleLogNoteCodeBlock: View {
     let formatted: String
     let tokens: [StructuredToken]
     let query: String
+    var isHeightExpanded: Bool = false
     @StateObject private var highlight = Highlight()
 
     var body: some View {
-        let lines = formatted.utf8.lazy.filter { $0 == 10 }.prefix(13).count + 1
+        let lineCount = formatted.utf8.lazy.filter { $0 == 10 }.count + 1
+        let visibleLines = isHeightExpanded ? lineCount : min(lineCount, 14)
         let visibleText = highlight.value?.query == query ? highlight.value?.text : nil
-        ScrollView([.horizontal, .vertical]) {
-            Text(visibleText ?? AttributedString(formatted))
-                .font(.callout.monospaced())
-                .textSelection(.enabled)
-                .fixedSize()
-                .padding(7)
+
+        Group {
+            if isHeightExpanded {
+                ScrollView(.horizontal) {
+                    Text(visibleText ?? AttributedString(formatted))
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
+                        .fixedSize()
+                        .padding(7)
+                }
+            } else {
+                ScrollView([.horizontal, .vertical]) {
+                    Text(visibleText ?? AttributedString(formatted))
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
+                        .fixedSize()
+                        .padding(7)
+                }
+                .frame(height: CGFloat(visibleLines * 17 + 16))
+            }
         }
-        .frame(height: CGFloat(lines * 17 + 16))
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
         .task(id: query) {
@@ -3137,6 +4506,9 @@ struct ConsoleLogRowView: View, Equatable {
             let count = store.selectedLogEntryIDs.count
             Button(overrideSeq == nil && count > 1 ? "Send \(count) Selected to Notes" : "Send to Notes") {
                 store.sendLogEntriesToNotes(entrySequenceOverride: overrideSeq)
+            }
+            Button("Send with Context (±5 lines)") {
+                store.sendLogEntryWithContextToNotes(entrySequence: entry.sequence)
             }
 
             Menu("Send to AI...") {

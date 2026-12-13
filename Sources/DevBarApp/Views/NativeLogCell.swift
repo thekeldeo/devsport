@@ -339,6 +339,9 @@ final class NativeLogCell: NSView {
         let notesTitle = override == nil && count > 1 ? "Send \(count) Selected to Notes" : "Send to Notes"
         menu.addItem(.separator())
         menu.addItem(RowMenuItem(notesTitle) { store.sendLogEntriesToNotes(entrySequenceOverride: override) })
+        menu.addItem(RowMenuItem("Send with Context (±5 lines)") {
+            store.sendLogEntryWithContextToNotes(entrySequence: entry.sequence)
+        })
         let submenu = NSMenu()
         submenu.addItem(RowMenuItem("Copy for AI") { store.exportDisplayedLogs(entrySequenceOverride: override) })
         for agent in store.installedAICLIs {

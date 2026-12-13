@@ -109,3 +109,103 @@ private struct InMemoryPreferencesStore: PreferencesPersisting {
     #expect(spy.openedWorkspaces.first?.path == "/Users/dev/docker/local-infra")
     #expect(spy.openedWorkspaces.first?.bundleID == "com.todesktop.230313mzl4w4u92")
 }
+
+@Test func externalToolServiceBuildsFileAtLineOpenSpecsAcrossIDEs() {
+    let cursor = ExternalToolApp(name: "Cursor", bundleIdentifier: "com.todesktop.230313mzl4w4u92", appBundlePath: "/Applications/Cursor.app", kind: .ide)
+    let vscode = ExternalToolApp(name: "Visual Studio Code", bundleIdentifier: "com.microsoft.VSCode", appBundlePath: "/Applications/Visual Studio Code.app", kind: .ide)
+    let zed = ExternalToolApp(name: "Zed", bundleIdentifier: "dev.zed.Zed", appBundlePath: "/Applications/Zed.app", kind: .ide)
+    let sublime = ExternalToolApp(name: "Sublime Text", bundleIdentifier: "com.sublimetext.4", appBundlePath: "/Applications/Sublime Text.app", kind: .ide)
+    let xcode = ExternalToolApp(name: "Xcode", bundleIdentifier: "com.apple.dt.Xcode", appBundlePath: "/Applications/Xcode.app", kind: .ide)
+    let idea = ExternalToolApp(name: "IntelliJ IDEA", bundleIdentifier: "com.jetbrains.intellij", appBundlePath: "/Applications/IntelliJ IDEA.app", kind: .ide)
+
+    let execs: Set<String> = [
+        "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
+        "/Applications/Zed.app/Contents/MacOS/cli",
+        "/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl",
+        "/usr/bin/xed"
+    ]
+
+    let cursorSpec = ExternalToolService.buildFileOpenSpec(
+        filePath: "/repo/src/app.ts",
+        line: 42,
+        column: 7,
+        tool: cursor,
+        isExecutable: { execs.contains($0) }
+    )
+    #expect(cursorSpec == LaunchCommandSpec(
+        executable: "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
+        arguments: ["--goto", "/repo/src/app.ts:42:7"]
+    ))
+
+    // Missing CLI falls back to `open -a`
+    let vscodeFallback = ExternalToolService.buildFileOpenSpec(
+        filePath: "/repo/src/app.ts",
+        line: 42,
+        column: nil,
+        tool: vscode,
+        isExecutable: { execs.contains($0) }
+    )
+    #expect(vscodeFallback == LaunchCommandSpec(
+        executable: "/usr/bin/open",
+        arguments: ["-a", "/Applications/Visual Studio Code.app", "/repo/src/app.ts"]
+    ))
+
+    let zedSpec = ExternalToolService.buildFileOpenSpec(
+        filePath: "/repo/main.rs",
+        line: 10,
+        column: 2,
+        tool: zed,
+        isExecutable: { execs.contains($0) }
+    )
+    #expect(zedSpec == LaunchCommandSpec(
+        executable: "/Applications/Zed.app/Contents/MacOS/cli",
+        arguments: ["/repo/main.rs:10:2"]
+    ))
+
+    let sublimeSpec = ExternalToolService.buildFileOpenSpec(
+        filePath: "/repo/main.py",
+        line: 88,
+        column: nil,
+        tool: sublime,
+        isExecutable: { execs.contains($0) }
+    )
+    #expect(sublimeSpec == LaunchCommandSpec(
+        executable: "/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl",
+        arguments: ["/repo/main.py:88"]
+    ))
+
+    let xcodeSpec = ExternalToolService.buildFileOpenSpec(
+        filePath: "/repo/App.swift",
+        line: 12,
+        column: 5,
+        tool: xcode,
+        isExecutable: { execs.contains($0) }
+    )
+    #expect(xcodeSpec == LaunchCommandSpec(
+        executable: "/usr/bin/xed",
+        arguments: ["--line", "12", "/repo/App.swift"]
+    ))
+
+    let ideaSpec = ExternalToolService.buildFileOpenSpec(
+        filePath: "/repo/Main.java",
+        line: 19,
+        column: nil,
+        tool: idea,
+        isExecutable: { execs.contains($0) }
+    )
+    #expect(ideaSpec == LaunchCommandSpec(
+        executable: "/usr/bin/open",
+        arguments: ["-a", "/Applications/IntelliJ IDEA.app", "--args", "--line", "19", "/repo/Main.java"]
+    ))
+
+    let defaultSpec = ExternalToolService.buildFileOpenSpec(
+        filePath: "/repo/README.md",
+        line: 1,
+        column: nil,
+        tool: nil
+    )
+    #expect(defaultSpec == LaunchCommandSpec(
+        executable: "/usr/bin/open",
+        arguments: ["/repo/README.md"]
+    ))
+}

@@ -472,6 +472,81 @@ public enum ConsoleDetailTab: String, CaseIterable, Equatable, Hashable, Sendabl
     }
 }
 
+public enum LogNoteOriginKind: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case logEntry
+    case scratchpad
+
+    public var displayName: String {
+        switch self {
+        case .logEntry: return "Log"
+        case .scratchpad: return "Scratchpad"
+        }
+    }
+}
+
+public enum LogNotePayloadFilter: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case all
+    case json
+    case sql
+    case plain
+    case scratchpad
+
+    public var displayName: String {
+        switch self {
+        case .all: return "All"
+        case .json: return "JSON"
+        case .sql: return "SQL"
+        case .plain: return "Plain"
+        case .scratchpad: return "Scratchpad"
+        }
+    }
+}
+
+public struct LogNoteContextLine: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public let id: UUID
+    public let formattedTimestamp: String
+    public let serviceLabel: String?
+    public let source: LogSourceKind
+    public let severity: LogSeverity
+    public let message: String
+    public let isPrimary: Bool
+
+    public init(
+        id: UUID = UUID(),
+        formattedTimestamp: String,
+        serviceLabel: String? = nil,
+        source: LogSourceKind,
+        severity: LogSeverity = .default,
+        message: String,
+        isPrimary: Bool = false
+    ) {
+        self.id = id
+        self.formattedTimestamp = formattedTimestamp
+        self.serviceLabel = serviceLabel
+        self.source = source
+        self.severity = severity
+        self.message = message
+        self.isPrimary = isPrimary
+    }
+
+    public init(
+        id: UUID = UUID(),
+        entry: LogEntry,
+        isPrimary: Bool = false,
+        serviceLabel: String? = nil
+    ) {
+        self.init(
+            id: id,
+            formattedTimestamp: entry.formattedTimestamp,
+            serviceLabel: serviceLabel ?? entry.serviceLabel,
+            source: entry.source,
+            severity: entry.severity,
+            message: entry.message,
+            isPrimary: isPrimary
+        )
+    }
+}
+
 public struct FormattedStructuredPayload: Equatable, Hashable, Sendable {
     public var formatted: String
     public var tokens: [StructuredToken]
@@ -512,7 +587,83 @@ public struct LogNoteStructuredContent: Equatable, Hashable, Sendable {
     }
 }
 
-public struct LogNoteEntry: Identifiable, Equatable, Hashable, Sendable {
+public struct LogNotePreparedAnalysis: Equatable, Hashable, Sendable {
+    public var message: String
+    public var workingDirectory: String?
+    public var structured: LogNoteStructuredContent?
+    public var runnableSQL: String?
+    public var embeddedRunnableSQL: [Int: String]
+    public var insights: LogNoteDeveloperInsights
+
+    public init(
+        message: String,
+        workingDirectory: String? = nil,
+        structured: LogNoteStructuredContent? = nil,
+        runnableSQL: String? = nil,
+        embeddedRunnableSQL: [Int: String] = [:],
+        insights: LogNoteDeveloperInsights = .empty
+    ) {
+        self.message = message
+        self.workingDirectory = workingDirectory
+        self.structured = structured
+        self.runnableSQL = runnableSQL
+        self.embeddedRunnableSQL = embeddedRunnableSQL
+        self.insights = insights
+    }
+
+    public static func analyze(
+        note: LogNoteEntry,
+        referenceDate: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> LogNotePreparedAnalysis {
+        let structured = LogNoteStructuredContent.parse(note.message)
+        var runnableSQL: String?
+        var embeddedRunnableSQL: [Int: String] = [:]
+
+        if let structured {
+            switch structured.parsed.kind {
+            case .sql:
+                runnableSQL = SQLParameterBinder.bindInline(
+                    sql: structured.parsed.rawPayload,
+                    inMessage: note.message
+                )?.formattedSQL
+            case .json:
+                for (index, field) in structured.parsed.embeddedSQLFields.enumerated() {
+                    if let bound = SQLParameterBinder.bind(
+                        sql: field.rawPayload,
+                        inJSONMessage: structured.parsed.rawPayload,
+                        keyPath: field.keyPath
+                    ) ?? SQLParameterBinder.bindInline(
+                        sql: field.rawPayload,
+                        inMessage: note.message
+                    ) {
+                        embeddedRunnableSQL[index] = bound.formattedSQL
+                    }
+                }
+            }
+        }
+
+        let insights = LogNoteValueDecoder.analyze(
+            message: note.message,
+            workingDirectory: note.workingDirectory,
+            referenceDate: referenceDate,
+            timeZone: timeZone
+        )
+
+        return LogNotePreparedAnalysis(
+            message: note.message,
+            workingDirectory: note.workingDirectory,
+            structured: structured,
+            runnableSQL: runnableSQL,
+            embeddedRunnableSQL: embeddedRunnableSQL,
+            insights: insights
+        )
+    }
+}
+
+public struct LogNoteEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public static let presetTags = ["Bug", "Slow", "Before", "After", "Auth", "SQL"]
+
     public let id: UUID
     public let capturedAt: Date
     public let entryTimestamp: Date
@@ -521,15 +672,44 @@ public struct LogNoteEntry: Identifiable, Equatable, Hashable, Sendable {
     public let severity: LogSeverity
     public let subsystem: String?
     public let category: String?
-    public let message: String
+    public var message: String
     public let targetID: String?
     public let serviceLabel: String?
     public let serviceColorIndex: Int?
     public var annotation: String
     public var expandNestedJSON: Bool
+    public var origin: LogNoteOriginKind
+    public var title: String?
+    public var tags: [String]
+    public var isCollapsed: Bool
+    public var contextLines: [LogNoteContextLine]
+    public var workingDirectory: String?
     public let sourceSessionID: UUID?
     public let sourceClearEpoch: UInt64
     public let sourceSequence: UInt64?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case capturedAt
+        case entryTimestamp
+        case formattedTimestamp
+        case source
+        case severity
+        case subsystem
+        case category
+        case message
+        case targetID
+        case serviceLabel
+        case serviceColorIndex
+        case annotation
+        case expandNestedJSON
+        case origin
+        case title
+        case tags
+        case isCollapsed
+        case contextLines
+        case workingDirectory
+    }
 
     public init(
         id: UUID = UUID(),
@@ -546,6 +726,12 @@ public struct LogNoteEntry: Identifiable, Equatable, Hashable, Sendable {
         serviceColorIndex: Int? = nil,
         annotation: String = "",
         expandNestedJSON: Bool = true,
+        origin: LogNoteOriginKind = .logEntry,
+        title: String? = nil,
+        tags: [String] = [],
+        isCollapsed: Bool = false,
+        contextLines: [LogNoteContextLine] = [],
+        workingDirectory: String? = nil,
         sourceSessionID: UUID? = nil,
         sourceClearEpoch: UInt64 = 0,
         sourceSequence: UInt64? = nil
@@ -564,6 +750,12 @@ public struct LogNoteEntry: Identifiable, Equatable, Hashable, Sendable {
         self.serviceColorIndex = serviceColorIndex
         self.annotation = annotation
         self.expandNestedJSON = expandNestedJSON
+        self.origin = origin
+        self.title = title
+        self.tags = Self.normalizedTags(tags)
+        self.isCollapsed = isCollapsed
+        self.contextLines = contextLines
+        self.workingDirectory = workingDirectory
         self.sourceSessionID = sourceSessionID
         self.sourceClearEpoch = sourceClearEpoch
         self.sourceSequence = sourceSequence
@@ -577,6 +769,12 @@ public struct LogNoteEntry: Identifiable, Equatable, Hashable, Sendable {
         serviceColorIndex: Int? = nil,
         annotation: String = "",
         expandNestedJSON: Bool = true,
+        origin: LogNoteOriginKind = .logEntry,
+        title: String? = nil,
+        tags: [String] = [],
+        isCollapsed: Bool = false,
+        contextLines: [LogNoteContextLine] = [],
+        workingDirectory: String? = nil,
         sourceSessionID: UUID? = nil,
         sourceClearEpoch: UInt64 = 0
     ) {
@@ -595,9 +793,86 @@ public struct LogNoteEntry: Identifiable, Equatable, Hashable, Sendable {
             serviceColorIndex: serviceColorIndex ?? entry.serviceColorIndex,
             annotation: annotation,
             expandNestedJSON: expandNestedJSON,
+            origin: origin,
+            title: title,
+            tags: tags,
+            isCollapsed: isCollapsed,
+            contextLines: contextLines,
+            workingDirectory: workingDirectory,
             sourceSessionID: sourceSessionID,
             sourceClearEpoch: sourceClearEpoch,
             sourceSequence: entry.sequence
         )
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.capturedAt = try container.decode(Date.self, forKey: .capturedAt)
+        self.entryTimestamp = try container.decode(Date.self, forKey: .entryTimestamp)
+        self.formattedTimestamp = try container.decodeIfPresent(String.self, forKey: .formattedTimestamp)
+            ?? LogTimestampFormatter.format(self.entryTimestamp)
+        self.source = try container.decode(LogSourceKind.self, forKey: .source)
+        self.severity = try container.decodeIfPresent(LogSeverity.self, forKey: .severity) ?? .default
+        self.subsystem = try container.decodeIfPresent(String.self, forKey: .subsystem)
+        self.category = try container.decodeIfPresent(String.self, forKey: .category)
+        self.message = try container.decode(String.self, forKey: .message)
+        self.targetID = try container.decodeIfPresent(String.self, forKey: .targetID)
+        self.serviceLabel = try container.decodeIfPresent(String.self, forKey: .serviceLabel)
+        self.serviceColorIndex = try container.decodeIfPresent(Int.self, forKey: .serviceColorIndex)
+        self.annotation = try container.decodeIfPresent(String.self, forKey: .annotation) ?? ""
+        self.expandNestedJSON = try container.decodeIfPresent(Bool.self, forKey: .expandNestedJSON) ?? true
+        self.origin = try container.decodeIfPresent(LogNoteOriginKind.self, forKey: .origin) ?? .logEntry
+        self.title = try container.decodeIfPresent(String.self, forKey: .title)
+        self.tags = Self.normalizedTags(try container.decodeIfPresent([String].self, forKey: .tags) ?? [])
+        self.isCollapsed = try container.decodeIfPresent(Bool.self, forKey: .isCollapsed) ?? false
+        self.contextLines = try container.decodeIfPresent([LogNoteContextLine].self, forKey: .contextLines) ?? []
+        self.workingDirectory = try container.decodeIfPresent(String.self, forKey: .workingDirectory)
+        // Transient live-session pointers are intentionally omitted from persistence.
+        self.sourceSessionID = nil
+        self.sourceClearEpoch = 0
+        self.sourceSequence = nil
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(capturedAt, forKey: .capturedAt)
+        try container.encode(entryTimestamp, forKey: .entryTimestamp)
+        try container.encode(formattedTimestamp, forKey: .formattedTimestamp)
+        try container.encode(source, forKey: .source)
+        try container.encode(severity, forKey: .severity)
+        try container.encodeIfPresent(subsystem, forKey: .subsystem)
+        try container.encodeIfPresent(category, forKey: .category)
+        try container.encode(message, forKey: .message)
+        try container.encodeIfPresent(targetID, forKey: .targetID)
+        try container.encodeIfPresent(serviceLabel, forKey: .serviceLabel)
+        try container.encodeIfPresent(serviceColorIndex, forKey: .serviceColorIndex)
+        try container.encode(annotation, forKey: .annotation)
+        try container.encode(expandNestedJSON, forKey: .expandNestedJSON)
+        try container.encode(origin, forKey: .origin)
+        try container.encodeIfPresent(title, forKey: .title)
+        try container.encode(tags, forKey: .tags)
+        try container.encode(isCollapsed, forKey: .isCollapsed)
+        try container.encode(contextLines, forKey: .contextLines)
+        try container.encodeIfPresent(workingDirectory, forKey: .workingDirectory)
+    }
+
+    public static func normalizedTag(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public static func normalizedTags(_ rawTags: [String]) -> [String] {
+        var result: [String] = []
+        var seenLower = Set<String>()
+        for raw in rawTags {
+            guard let tag = normalizedTag(raw) else { continue }
+            let key = tag.lowercased()
+            if seenLower.insert(key).inserted {
+                result.append(tag)
+            }
+        }
+        return result
     }
 }

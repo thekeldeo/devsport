@@ -40,7 +40,19 @@ public struct LaunchCommandSpec: Equatable, Sendable {
 public protocol ExternalToolLaunching: Sendable {
     func discoverInstalledTools() -> [ExternalToolApp]
     func openWorkspace(directoryPath: String, with tool: ExternalToolApp, command: String?) throws
+    func openFile(filePath: String, line: Int?, column: Int?, with tool: ExternalToolApp?) throws
     func revealInFinder(directoryPath: String) throws
+}
+
+public extension ExternalToolLaunching {
+    func openFile(filePath: String, line: Int?, column: Int?, with tool: ExternalToolApp?) throws {
+        let resolved = CanonicalPath.resolve(filePath)
+        if let tool {
+            try openWorkspace(directoryPath: resolved, with: tool, command: nil)
+        } else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: resolved))
+        }
+    }
 }
 
 public struct ExternalToolService: ExternalToolLaunching {
@@ -213,6 +225,103 @@ public struct ExternalToolService: ExternalToolLaunching {
             executable: "/usr/bin/open",
             arguments: [normalizedDir]
         )
+    }
+
+    public static func buildFileOpenSpec(
+        filePath: String,
+        line: Int? = nil,
+        column: Int? = nil,
+        tool: ExternalToolApp?,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> LaunchCommandSpec {
+        let normalizedPath = CanonicalPath.resolve(filePath)
+        guard let tool else {
+            return LaunchCommandSpec(executable: "/usr/bin/open", arguments: [normalizedPath])
+        }
+
+        let locationTarget: String = {
+            guard let line, line > 0 else { return normalizedPath }
+            if let column, column > 0 {
+                return "\(normalizedPath):\(line):\(column)"
+            }
+            return "\(normalizedPath):\(line)"
+        }()
+
+        let vscodeFamilyCLI: [String: String] = [
+            "com.microsoft.VSCode": "code",
+            "com.todesktop.230313mzl4w4u92": "cursor",
+            "com.exafunction.windsurf": "windsurf",
+            "com.google.antigravity": "antigravity"
+        ]
+
+        if let cliName = vscodeFamilyCLI[tool.bundleIdentifier] {
+            let cliPath = (tool.appBundlePath as NSString)
+                .appendingPathComponent("Contents/Resources/app/bin/\(cliName)")
+            if isExecutable(cliPath) {
+                return LaunchCommandSpec(executable: cliPath, arguments: ["--goto", locationTarget])
+            }
+            return LaunchCommandSpec(executable: "/usr/bin/open", arguments: ["-a", tool.appBundlePath, normalizedPath])
+        }
+
+        if tool.bundleIdentifier == "dev.zed.Zed" {
+            let cliPath = (tool.appBundlePath as NSString).appendingPathComponent("Contents/MacOS/cli")
+            if isExecutable(cliPath) {
+                return LaunchCommandSpec(executable: cliPath, arguments: [locationTarget])
+            }
+            return LaunchCommandSpec(executable: "/usr/bin/open", arguments: ["-a", tool.appBundlePath, normalizedPath])
+        }
+
+        if tool.bundleIdentifier == "com.sublimetext.4" {
+            let cliPath = (tool.appBundlePath as NSString).appendingPathComponent("Contents/SharedSupport/bin/subl")
+            if isExecutable(cliPath) {
+                return LaunchCommandSpec(executable: cliPath, arguments: [locationTarget])
+            }
+            return LaunchCommandSpec(executable: "/usr/bin/open", arguments: ["-a", tool.appBundlePath, normalizedPath])
+        }
+
+        if tool.bundleIdentifier == "com.apple.dt.Xcode" {
+            if let line, line > 0, isExecutable("/usr/bin/xed") {
+                return LaunchCommandSpec(executable: "/usr/bin/xed", arguments: ["--line", "\(line)", normalizedPath])
+            }
+            return LaunchCommandSpec(executable: "/usr/bin/open", arguments: ["-a", tool.appBundlePath, normalizedPath])
+        }
+
+        if tool.bundleIdentifier.hasPrefix("com.jetbrains."), let line, line > 0 {
+            return LaunchCommandSpec(
+                executable: "/usr/bin/open",
+                arguments: ["-a", tool.appBundlePath, "--args", "--line", "\(line)", normalizedPath]
+            )
+        }
+
+        return LaunchCommandSpec(executable: "/usr/bin/open", arguments: ["-a", tool.appBundlePath, normalizedPath])
+    }
+
+    public func openFile(filePath: String, line: Int?, column: Int?, with tool: ExternalToolApp?) throws {
+        let resolvedPath = CanonicalPath.resolve(filePath)
+        guard let tool else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: resolvedPath))
+            return
+        }
+
+        let spec = Self.buildFileOpenSpec(filePath: resolvedPath, line: line, column: column, tool: tool)
+        if spec.executable == "/usr/bin/open",
+           spec.arguments == ["-a", tool.appBundlePath, resolvedPath] {
+            let appURL = URL(fileURLWithPath: tool.appBundlePath)
+            let fileURL = URL(fileURLWithPath: resolvedPath)
+            if FileManager.default.fileExists(atPath: appURL.path) {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: config, completionHandler: nil)
+                return
+            }
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: spec.executable)
+        proc.arguments = spec.arguments
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        try proc.run()
     }
 
     public func openWorkspace(directoryPath: String, with tool: ExternalToolApp, command: String? = nil) throws {
