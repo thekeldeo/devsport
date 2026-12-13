@@ -512,7 +512,7 @@ public final class RuntimeStore {
             portProbe: portProbe,
             supervisor: resolvedSupervisor,
             // The legacy list still diffs retained history on every update.
-            flushInterval: ProcessInfo.processInfo.environment["DEVBAR_LOG_VIEW"] == "swift" ? 0.1 : 0.033
+            flushInterval: DevBarBuildInfo.logViewMode() == "swift" ? 0.1 : 0.033
         )
         self.toolLauncher = toolLauncher
         self.loginItemManager = loginItemManager

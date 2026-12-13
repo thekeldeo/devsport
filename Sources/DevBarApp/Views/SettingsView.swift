@@ -54,7 +54,7 @@ struct SettingsView: View {
 
     private var workspacesTab: some View {
         Section("Watched Workspace Folders") {
-            Text("DevBar watches these folders for Git repositories, worktrees and Docker Compose stacks.")
+            Text("Porthole watches these folders for Git repositories, worktrees and Docker Compose stacks.")
                 .foregroundStyle(.secondary)
             if store.preferences.watchedWorkspaceRoots.isEmpty {
                 Text("No workspace folders configured yet.")
@@ -105,7 +105,7 @@ struct SettingsView: View {
             Button("Rescan Applications") { store.refreshInstalledTools() }
         }
         Section("Startup") {
-            Toggle("Launch DevBar at login", isOn: launchAtLoginBinding)
+            Toggle("Launch Porthole at login", isOn: launchAtLoginBinding)
         }
     }
 

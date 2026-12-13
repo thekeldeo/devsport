@@ -3,7 +3,7 @@ import SwiftUI
 import DevBarCore
 
 struct LogViewport: NSViewRepresentable {
-    static let enabled = ProcessInfo.processInfo.environment["DEVBAR_LOG_VIEW"] != "swift"
+    static let enabled = DevBarBuildInfo.logViewMode() != "swift"
     let store: RuntimeStore
     let sessionID: UUID?
     let entries: LogRows

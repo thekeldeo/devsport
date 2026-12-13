@@ -1112,7 +1112,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     var copiedAI = ""
     let markdown = store.copyLogsForAI(clipboardWriter: { copiedAI = $0 })
     #expect(copiedAI == markdown)
-    #expect(markdown.contains("# DevBar Log Context"))
+    #expect(markdown.contains("# Porthole Log Context"))
     #expect(markdown.contains("Selected Rows (2)"))
 
     let launchResult = store.launchAIAgent(

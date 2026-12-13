@@ -166,7 +166,7 @@ public enum AILogExportService {
         timeFormatter.dateFormat = "HH:mm:ss.SSS"
 
         var lines: [String] = [
-            "# DevBar Log Context",
+            "# Porthole Log Context",
             "",
             "- Exported At: \(isoFormatter.string(from: context.exportedAt))",
             ""
@@ -245,7 +245,7 @@ public enum AILogExportService {
         isoFormatter.formatOptions = [.withInternetDateTime]
 
         var lines: [String] = [
-            "# DevBar Console Notes",
+            "# Porthole Console Notes",
             "",
             "- Exported At: \(isoFormatter.string(from: context.exportedAt))",
             "- Notes Count: \(context.notes.count)"
@@ -387,7 +387,7 @@ public enum AILogExportService {
         _ markdown: String,
         in directory: URL = FileManager.default.temporaryDirectory
     ) throws -> URL {
-        let filename = "devbar-ai-logs-\(UUID().uuidString).md"
+        let filename = "porthole-ai-logs-\(UUID().uuidString).md"
         let fileURL = directory.appendingPathComponent(filename)
         try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes(

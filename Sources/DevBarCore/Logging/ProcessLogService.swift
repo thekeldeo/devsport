@@ -571,7 +571,7 @@ public actor ProcessLogService {
                     && inspection.stderr.regularFilePath.map { CanonicalPath.resolve($0) != CanonicalPath.resolve(path) } != false
             }
             if paths.isEmpty && trackedSupervisedByTargetID[descriptor.targetID] == nil && attachedTTYPath == nil {
-                appendStatusMessage("Stdout unavailable. Launch this command under DevBar supervision to capture it.",
+                appendStatusMessage("Stdout unavailable. Launch this command under Porthole supervision to capture it.",
                                     descriptor: isSingleTarget ? nil : descriptor)
             }
         }

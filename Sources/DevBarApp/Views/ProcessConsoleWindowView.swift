@@ -276,7 +276,7 @@ struct ProcessConsoleWindowView: View {
                 ContentUnavailableView(
                     "Process Stopped",
                     systemImage: "play.circle",
-                    description: Text("Click Start to launch this process under DevBar supervision and stream its output here.")
+                    description: Text("Click Start to launch this process under Porthole supervision and stream its output here.")
                 )
             } else {
                 VStack(alignment: .leading, spacing: 0) {

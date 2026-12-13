@@ -41,6 +41,8 @@ public enum ProcessTreeResolver {
         "zed",
         "xcode",
         "devbarapp",
+        "porthole",
+        "portholeapp",
         "mprocs",
         "overmind",
         "foreman",

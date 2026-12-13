@@ -35,7 +35,7 @@ struct DevBarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        Window("DevBar Console", id: "console") {
+        Window("Porthole Console", id: "console") {
             ProcessConsoleWindowView(store: appDelegate.store)
         }
         .defaultSize(width: 1120, height: 720)
@@ -44,10 +44,11 @@ struct DevBarApp: App {
             MenuBarPopoverView(store: appDelegate.store)
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: "network")
+                Image(nsImage: PortholeMark.menuBarTemplateImage)
                 if appDelegate.store.activeDevPortCount > 0 {
                     Text("\(appDelegate.store.activeDevPortCount)")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
                 }
             }
         }

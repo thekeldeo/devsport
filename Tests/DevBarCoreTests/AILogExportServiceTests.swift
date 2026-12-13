@@ -189,7 +189,7 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
         return
     }
     #expect(reason.contains("Warp"))
-    #expect(clipboardText?.contains("# DevBar Log Context") == true)
+    #expect(clipboardText?.contains("# Porthole Log Context") == true)
 }
 
 @Test func frozenCopyAndAIContextRetainOriginalSelectionDuringRollover() async {
@@ -243,7 +243,7 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
     )
     let markdown = AILogExportService.formatNotesMarkdownBundle(context)
 
-    #expect(markdown.contains("# DevBar Console Notes"))
+    #expect(markdown.contains("# Porthole Console Notes"))
     #expect(markdown.contains("Notes Count: 2"))
     #expect(markdown.contains("Active Filters: Search: \"SELECT\" | Tag: Bug"))
     #expect(markdown.contains("## Note 1: api"))
@@ -289,6 +289,7 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
     #expect(launcher.openedWorkspaces.first?.directoryPath == "/Users/dev/api-repo")
     #expect(copied == nil)
 
+    #expect(URL(fileURLWithPath: filePath).lastPathComponent.hasPrefix("porthole-ai-logs-"))
     let attrs = try FileManager.default.attributesOfItem(atPath: filePath)
     #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
 }
