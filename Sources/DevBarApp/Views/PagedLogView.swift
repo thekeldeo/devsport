@@ -207,6 +207,7 @@ final class PagedLogView: NSScrollView {
         guard !refreshPending else { return }
         refreshPending = true
         Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(16))
             guard let self else { return }
             self.refreshPending = false
             self.update(anchor: self.anchor)

@@ -2637,17 +2637,21 @@ private struct ConsoleLogStreamView: View {
         let searchIndex = store.displayedLogIndex
         let showServiceBadge = store.logMetadata.targets.count > 1
 
-        if LogViewport.enabled && !entries.isEmpty {
-            LogViewport(store: store, sessionID: store.logMetadata.sessionID, entries: entries, showService: showServiceBadge,
-                        query: trimmedQuery, active: searchIndex.activeLocation(at: store.activeSearchMatchIndex),
-                        selection: store.selectedLogEntryIDs, expanded: store.expandedStructuredViewModes,
-                        paused: store.isLogTailPaused, findToken: store.searchScrollRequestToken)
-                .background(Color(nsColor: .textBackgroundColor))
-        } else if LogViewport.enabled {
-            emptyLogStateView
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(16)
-                .background(Color(nsColor: .textBackgroundColor))
+        if LogViewport.enabled {
+            ZStack(alignment: .topLeading) {
+                LogViewport(store: store, sessionID: store.logMetadata.sessionID, entries: entries, showService: showServiceBadge,
+                            query: trimmedQuery, active: searchIndex.activeLocation(at: store.activeSearchMatchIndex),
+                            selection: store.selectedLogEntryIDs, expanded: store.expandedStructuredViewModes,
+                            paused: store.isLogTailPaused, findToken: store.searchScrollRequestToken)
+                    .background(Color(nsColor: .textBackgroundColor))
+
+                if entries.isEmpty {
+                    emptyLogStateView
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(16)
+                        .background(Color(nsColor: .textBackgroundColor))
+                }
+            }
         } else {
             swiftList(entries: store.displayedLogEntries, trimmedQuery: trimmedQuery, searchIndex: searchIndex, showServiceBadge: showServiceBadge)
         }

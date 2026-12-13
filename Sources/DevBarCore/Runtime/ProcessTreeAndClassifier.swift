@@ -213,7 +213,7 @@ public enum ProcessTreeResolver {
             return unquoted == trimmed ? command : unquoted
         }
 
-        let scriptBase = URL(fileURLWithPath: second.value).lastPathComponent.lowercased()
+        let scriptBase = lastPathComponent(of: second.value).lowercased()
         guard let canonicalCLI = nodeScriptManagerMap[scriptBase] else {
             return unquoted == trimmed ? command : unquoted
         }
@@ -249,7 +249,7 @@ public enum ProcessTreeResolver {
             return scriptName
         }
 
-        let firstBase = URL(fileURLWithPath: effectiveTokens[0]).lastPathComponent
+        let firstBase = lastPathComponent(of: effectiveTokens[0])
         if isNodeExecutable(effectiveTokens[0]),
            effectiveTokens.count >= 2,
            let binTool = nodeModulesBinName(from: effectiveTokens[1]) {
@@ -311,39 +311,41 @@ public enum ProcessTreeResolver {
     public static func unwrapShellCommandWrapper(_ command: String) -> String {
         var current = command.trimmingCharacters(in: .whitespacesAndNewlines)
         for _ in 0..<4 {
-            let tokens = tokenize(current)
-            if tokens.count >= 3 {
-                let shellBase = URL(fileURLWithPath: tokens[0]).lastPathComponent
+            if let first = nextToken(in: current, from: current.startIndex) {
+                let shellBase = lastPathComponent(of: first.value)
                     .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
                     .lowercased()
                 if shellInterpreterNames.contains(shellBase) {
-                    var flagIndex = 1
-                    var inlinePayload: String?
-                    while flagIndex < tokens.count {
-                        let tok = tokens[flagIndex]
-                        if tok == "--" {
-                            break
-                        }
-                        if tok.hasPrefix("-"), !tok.hasPrefix("--"), tok.dropFirst().contains("c") {
-                            if flagIndex + 1 < tokens.count {
-                                inlinePayload = tokens[flagIndex + 1]
+                    let tokens = tokenize(current)
+                    if tokens.count >= 3 {
+                        var flagIndex = 1
+                        var inlinePayload: String?
+                        while flagIndex < tokens.count {
+                            let tok = tokens[flagIndex]
+                            if tok == "--" {
+                                break
+                            }
+                            if tok.hasPrefix("-"), !tok.hasPrefix("--"), tok.dropFirst().contains("c") {
+                                if flagIndex + 1 < tokens.count {
+                                    inlinePayload = tokens[flagIndex + 1]
+                                }
+                                break
+                            }
+                            if isShellOptionWithArg(tok) {
+                                flagIndex += 2
+                                continue
+                            }
+                            if tok.hasPrefix("-") {
+                                flagIndex += 1
+                                continue
                             }
                             break
                         }
-                        if isShellOptionWithArg(tok) {
-                            flagIndex += 2
+                        if let payload = inlinePayload?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !payload.isEmpty {
+                            current = stripSupervisorSetupStatements(payload)
                             continue
                         }
-                        if tok.hasPrefix("-") {
-                            flagIndex += 1
-                            continue
-                        }
-                        break
-                    }
-                    if let payload = inlinePayload?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !payload.isEmpty {
-                        current = stripSupervisorSetupStatements(payload)
-                        continue
                     }
                 }
             }
@@ -370,7 +372,7 @@ public enum ProcessTreeResolver {
         guard idx < tokens.count else { return nil }
         let exe = tokens[idx]
         guard exe.hasPrefix("/") else { return nil }
-        let binDir = URL(fileURLWithPath: exe).deletingLastPathComponent().path
+        let binDir = (exe as NSString).deletingLastPathComponent
         let systemBins: Set<String> = ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/"]
         guard !binDir.isEmpty, !systemBins.contains(binDir) else { return nil }
         return binDir
@@ -393,7 +395,7 @@ public enum ProcessTreeResolver {
         }
 
         var effective = tokens
-        let baseExe = URL(fileURLWithPath: effective[0]).lastPathComponent.lowercased()
+        let baseExe = lastPathComponent(of: effective[0]).lowercased()
         guard !baseExe.isEmpty else { return nil }
         effective[0] = baseExe
         return effective.joined(separator: " ")
@@ -404,7 +406,7 @@ public enum ProcessTreeResolver {
               !pkgPath.isEmpty else {
             return nil
         }
-        let pkgDir = URL(fileURLWithPath: pkgPath).deletingLastPathComponent().path
+        let pkgDir = (pkgPath as NSString).deletingLastPathComponent
         if pkgDir.count > 1 && pkgDir.hasSuffix("/") {
             return String(pkgDir.dropLast())
         }
@@ -443,7 +445,7 @@ public enum ProcessTreeResolver {
         guard let command else { return nil }
         let tokens = tokenize(command)
         guard tokens.count >= 2 else { return nil }
-        let manager = URL(fileURLWithPath: tokens[0]).lastPathComponent.lowercased()
+        let manager = lastPathComponent(of: tokens[0]).lowercased()
         guard packageManagerNames.contains(manager), manager != "npx" else { return nil }
         var idx = 1
         while idx < tokens.count {
@@ -569,7 +571,7 @@ public enum ProcessTreeResolver {
         let inner = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !inner.isEmpty, !inner.contains(quote) else { return nil }
         guard let first = nextToken(in: inner, from: inner.startIndex) else { return nil }
-        let base = URL(fileURLWithPath: first.value).lastPathComponent.lowercased()
+        let base = lastPathComponent(of: first.value).lowercased()
         guard packageManagerNames.contains(base) else { return nil }
         return inner
     }
@@ -608,9 +610,9 @@ public enum ProcessTreeResolver {
     private static func isScriptFileToken(_ token: String) -> Bool {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.hasPrefix("-") else { return false }
-        let fileName = URL(fileURLWithPath: trimmed).lastPathComponent.lowercased()
+        let fileName = lastPathComponent(of: trimmed).lowercased()
         guard !fileName.isEmpty, !fileName.hasPrefix(".") else { return false }
-        let ext = URL(fileURLWithPath: fileName).pathExtension
+        let ext = pathExtension(of: fileName)
         return scriptFileExtensions.contains(ext)
     }
 
@@ -624,7 +626,7 @@ public enum ProcessTreeResolver {
 
         // Do not treat interactive/login shells (e.g. "-zsh") as script-file shells.
         guard !first.hasPrefix("-") else { return nil }
-        let base = URL(fileURLWithPath: first).lastPathComponent.lowercased()
+        let base = lastPathComponent(of: first).lowercased()
         guard shellInterpreterNames.contains(base) else { return nil }
 
         var idx = 1
@@ -657,7 +659,7 @@ public enum ProcessTreeResolver {
 
     private static func conciseScriptDisplayName(fromTokens tokens: [String]) -> String? {
         guard let parsed = parseScriptFileInvocation(fromTokens: tokens) else { return nil }
-        let base = URL(fileURLWithPath: parsed.scriptToken).lastPathComponent
+        let base = lastPathComponent(of: parsed.scriptToken)
         guard !base.isEmpty else { return nil }
         if let firstArg = parsed.trailingArgs.first, !firstArg.hasPrefix("-") {
             return "\(base) \(firstArg)"
@@ -682,8 +684,16 @@ public enum ProcessTreeResolver {
             return CanonicalPath.resolve(token)
         }
         if let cwd = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !cwd.isEmpty {
-            let resolved = URL(fileURLWithPath: cwd).appendingPathComponent(token).path
-            return CanonicalPath.resolve(resolved)
+            let joined: String
+            if token == "." {
+                joined = cwd
+            } else if token.hasPrefix("./") {
+                let rest = token.dropFirst(2)
+                joined = cwd.hasSuffix("/") ? "\(cwd)\(rest)" : "\(cwd)/\(rest)"
+            } else {
+                joined = cwd.hasSuffix("/") ? "\(cwd)\(token)" : "\(cwd)/\(token)"
+            }
+            return CanonicalPath.resolve(joined)
         }
         guard resolveRelativeWithoutCwd else {
             return token
@@ -724,7 +734,7 @@ public enum ProcessTreeResolver {
 
     private static func conciseRunnerDisplayName(fromTokens tokens: [String]) -> String? {
         guard let first = tokens.first else { return nil }
-        let manager = URL(fileURLWithPath: first).lastPathComponent.lowercased()
+        let manager = lastPathComponent(of: first).lowercased()
         guard packageManagerNames.contains(manager) else { return nil }
         guard tokens.count > 1 else { return manager }
 
@@ -793,7 +803,7 @@ public enum ProcessTreeResolver {
         guard lower.contains("/node_modules/.bin/") || lower.hasPrefix("node_modules/.bin/") else {
             return nil
         }
-        let base = URL(fileURLWithPath: path).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = lastPathComponent(of: path).trimmingCharacters(in: .whitespacesAndNewlines)
         return base.isEmpty ? nil : base
     }
 
@@ -816,7 +826,7 @@ public enum ProcessTreeResolver {
             return true
         }
         if let execPath = proc.executablePath?.lowercased() {
-            let base = URL(fileURLWithPath: execPath).lastPathComponent
+            let base = lastPathComponent(of: execPath)
             if hardBoundaryNames.contains(base) {
                 return true
             }
@@ -835,7 +845,7 @@ public enum ProcessTreeResolver {
             return true
         }
         if let execPath = proc.executablePath?.lowercased() {
-            let base = URL(fileURLWithPath: execPath).lastPathComponent
+            let base = lastPathComponent(of: execPath)
             if shellNames.contains(base) {
                 return true
             }
@@ -883,7 +893,7 @@ public enum ProcessTreeResolver {
         guard let cmd = proc.commandLine else { return false }
         let tokens = strippingLeadingEnvAssignments(tokenize(cmd))
         guard let first = tokens.first, !first.hasPrefix("-") else { return false }
-        let base = URL(fileURLWithPath: first).lastPathComponent.lowercased()
+        let base = lastPathComponent(of: first).lowercased()
         guard shellInterpreterNames.contains(base) else { return false }
         return parseScriptFileInvocation(fromTokens: tokens) != nil
     }
@@ -939,8 +949,32 @@ public enum ProcessTreeResolver {
         return false
     }
 
+    static func lastPathComponent(of path: String) -> String {
+        guard !path.isEmpty else { return "" }
+        let trimmed: Substring
+        if path.hasSuffix("/"), path.count > 1 {
+            if let lastNonSlash = path.lastIndex(where: { $0 != "/" }) {
+                trimmed = path[...lastNonSlash]
+            } else {
+                return "/"
+            }
+        } else {
+            trimmed = path[...]
+        }
+        if let slash = trimmed.lastIndex(of: "/") {
+            return String(trimmed[trimmed.index(after: slash)...])
+        }
+        return String(trimmed)
+    }
+
+    private static func pathExtension(of fileName: String) -> String {
+        let base = lastPathComponent(of: fileName)
+        guard let dot = base.lastIndex(of: "."), dot > base.startIndex else { return "" }
+        return String(base[base.index(after: dot)...])
+    }
+
     private static func isNodeExecutable(_ token: String) -> Bool {
-        let base = URL(fileURLWithPath: token).lastPathComponent.lowercased()
+        let base = lastPathComponent(of: token).lowercased()
         if base == "node" || base == "nodejs" {
             return true
         }
@@ -960,7 +994,7 @@ public enum ProcessTreeResolver {
               let first = nextToken(in: trimmed, from: trimmed.startIndex) else {
             return false
         }
-        let base = URL(fileURLWithPath: first.value).lastPathComponent.lowercased()
+        let base = lastPathComponent(of: first.value).lowercased()
         return packageManagerNames.contains(base)
     }
 
@@ -973,7 +1007,7 @@ public enum ProcessTreeResolver {
               let first = nextToken(in: trimmed, from: trimmed.startIndex) else {
             return false
         }
-        let base = URL(fileURLWithPath: first.value).lastPathComponent.lowercased()
+        let base = lastPathComponent(of: first.value).lowercased()
         guard packageManagerNames.contains(base) else {
             return false
         }
@@ -1006,7 +1040,7 @@ public enum ProcessTreeResolver {
         }
         if let execPath = env.execPath?.trimmingCharacters(in: .whitespacesAndNewlines),
            !execPath.isEmpty {
-            let base = URL(fileURLWithPath: execPath).lastPathComponent.lowercased()
+            let base = ProcessTreeResolver.lastPathComponent(of: execPath).lowercased()
             // Check "pnpm" before "npm" because "pnpm" contains "npm".
             for manager in ["pnpm", "yarn", "bun", "npm"] {
                 if base.contains(manager) {
@@ -1325,7 +1359,7 @@ public enum PortClassifier {
     ) -> Bool {
         if let execPath = executablePath?.trimmingCharacters(in: .whitespacesAndNewlines),
            !execPath.isEmpty {
-            let base = URL(fileURLWithPath: execPath).lastPathComponent.lowercased()
+            let base = ProcessTreeResolver.lastPathComponent(of: execPath).lowercased()
             if matchesHostDatabaseBinaryName(base) {
                 return true
             }
@@ -1348,7 +1382,7 @@ public enum PortClassifier {
                 if rawTok.contains("=") && !rawTok.hasPrefix("/") && !rawTok.hasPrefix(".") {
                     continue
                 }
-                let base = URL(fileURLWithPath: rawTok).lastPathComponent.lowercased()
+                let base = ProcessTreeResolver.lastPathComponent(of: rawTok).lowercased()
                 if matchesHostDatabaseBinaryName(base) {
                     return true
                 }
@@ -1502,7 +1536,7 @@ public enum PortClassifier {
     ) -> PortTier {
         let lowerName = process.name.lowercased()
         let baseExecName = process.executablePath
-            .map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() } ?? lowerName
+            .map { ($0 as NSString).lastPathComponent.lowercased() } ?? lowerName
 
         if explicitSystemNoiseNames.contains(lowerName) || explicitSystemNoiseNames.contains(baseExecName) {
             return .systemNoise
@@ -1564,7 +1598,7 @@ public enum PortClassifier {
         }
 
         let leafBaseExec = sample.process.executablePath
-            .map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() } ?? sample.process.name.lowercased()
+            .map { ($0 as NSString).lastPathComponent.lowercased() } ?? sample.process.name.lowercased()
         let isExplicitNoise = explicitSystemNoiseNames.contains(sample.process.name.lowercased())
             || explicitSystemNoiseNames.contains(leafBaseExec)
 

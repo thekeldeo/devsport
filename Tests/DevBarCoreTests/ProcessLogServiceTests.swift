@@ -884,3 +884,197 @@ private struct StubProcessTreePortProbe: PortProbing {
     #expect(await !replayService.currentSnapshot().isAttaching)
     await replayService.stop()
 }
+
+@Test func supervisedTargetSwitchSeedsImmediatelyWithoutEmptySnapshotFlashAndReconcilesDelta() async throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-log-seed-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let supervisor = ProcessSupervisor(portProbe: StubLogPortProbe(openFilesByPID: [:]), shellPathOverride: "/bin/sh", shellFlag: "-c")
+    let service = ProcessLogService(
+        portProbe: StubLogPortProbe(openFilesByPID: [:]),
+        unifiedLogStreamer: MockUnifiedLogStreamer(),
+        supervisor: supervisor,
+        flushInterval: 0.01
+    )
+    await service.setIncludeUnifiedLog(false)
+
+    let snapshots = OSAllocatedUnfairLock(initialState: [ProcessLogSessionSnapshot]())
+    await service.setOnUpdate { snapshot in
+        snapshots.withLock { $0.append(snapshot) }
+    }
+
+    let procA = try await supervisor.launchSupervised(
+        command: "printf 'a-1\\na-2\\n'; sleep 30",
+        workingDirectory: tempDir.path,
+        port: nil
+    )
+    let procB = try await supervisor.launchSupervised(
+        command: "printf 'b-1\\nb-2\\nb-3\\n'; sleep 30",
+        workingDirectory: tempDir.path,
+        port: nil
+    )
+    defer {
+        Task { await supervisor.stopAll() }
+    }
+
+    for _ in 0..<40 {
+        let all = await supervisor.allSupervisedProcesses()
+        let aCount = all.first(where: { $0.id == procA.id })?.logBuffer.count ?? 0
+        let bCount = all.first(where: { $0.id == procB.id })?.logBuffer.count ?? 0
+        if aCount == 2 && bCount == 3 { break }
+        try await Task.sleep(for: .milliseconds(25))
+    }
+
+    let currentAll = await supervisor.allSupervisedProcesses()
+    let liveA = try #require(currentAll.first(where: { $0.id == procA.id }))
+    let liveB = try #require(currentAll.first(where: { $0.id == procB.id }))
+    #expect(liveA.logBuffer.count == 2)
+    #expect(liveB.logBuffer.count == 3)
+
+    // 1. Switch to A -> very first snapshot for reqA must already have A's entries and isAttaching == false
+    let reqA = UUID()
+    let descA = ProcessLogTargetDescriptor(
+        target: .hostProcess(pid: try #require(liveA.pid)),
+        targetID: "pid:\(liveA.pid!)",
+        serviceLabel: "svc-a"
+    )
+    await service.selectTargets([descA], supervisedProcesses: [liveA, liveB], requestID: reqA)
+    let emittedA = snapshots.withLock { $0.filter { $0.requestID == reqA } }
+    #expect(!emittedA.isEmpty)
+    #expect(emittedA.first?.entries.map(\.message) == ["a-1", "a-2"])
+    #expect(emittedA.first?.isAttaching == false)
+
+    // 2. Switch to B with a stale providedSupervised snapshot (only b-1) -> seeds b-1 immediately without empty flash,
+    //    then reconciles delta (b-2, b-3) from supervisor with zero duplicates or dropped lines.
+    var staleB = liveB
+    staleB.logBuffer = LogRingBuffer(capacity: SupervisedProcess.defaultLogCapacity, lines: ["b-1"], totalAppendedCount: 1)
+    let reqB = UUID()
+    let descB = ProcessLogTargetDescriptor(
+        target: .hostProcess(pid: try #require(liveB.pid)),
+        targetID: "pid:\(liveB.pid!)",
+        serviceLabel: "svc-b"
+    )
+    await service.selectTargets([descB], supervisedProcesses: [liveA, staleB], requestID: reqB)
+    let emittedB = snapshots.withLock { $0.filter { $0.requestID == reqB } }
+    #expect(!emittedB.isEmpty)
+    #expect(emittedB.first?.entries.map(\.message) == ["b-1"])
+    #expect(emittedB.first?.isAttaching == false)
+    #expect(await service.currentSnapshot().entries.map(\.message) == ["b-1", "b-2", "b-3"])
+
+    // 3. Switch back to A -> first snapshot immediately has A's entries, zero B bleed-through
+    let reqA2 = UUID()
+    await service.selectTargets([descA], supervisedProcesses: [liveA, liveB], requestID: reqA2)
+    let emittedA2 = snapshots.withLock { $0.filter { $0.requestID == reqA2 } }
+    #expect(emittedA2.first?.entries.map(\.message) == ["a-1", "a-2"])
+    #expect(emittedA2.first?.isAttaching == false)
+
+    await supervisor.stopAll()
+    await service.stop()
+}
+
+@Test func externalHostTargetPublishesTTYInspectionAndLiveStreamConcurrentlyWithSlowBackfill() async throws {
+    actor BackfillGate {
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var opened = false
+        private(set) var started = false
+
+        func wait() async {
+            started = true
+            if opened { return }
+            await withCheckedContinuation { continuation = $0 }
+        }
+
+        func open() {
+            opened = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+
+    final class ConcurrentUnifiedStreamer: UnifiedLogStreaming, @unchecked Sendable {
+        let gate = BackfillGate()
+        private let lock = NSLock()
+        private var continuations: [Int32: AsyncStream<UnifiedLogStreamEvent>.Continuation] = [:]
+        var cancelledPIDs: [Int32] = []
+
+        func fetchRecentEntries(pid: Int32, lastWindow: String) async -> (entries: [UnifiedLogEntryPayload], statusNote: String?) {
+            if pid == 901 {
+                await gate.wait()
+            }
+            return ([], nil)
+        }
+
+        func streamLiveEntries(pid: Int32) -> AsyncStream<UnifiedLogStreamEvent> {
+            AsyncStream { cont in
+                self.lock.lock()
+                self.continuations[pid] = cont
+                self.lock.unlock()
+                cont.onTermination = { _ in
+                    self.lock.lock()
+                    self.cancelledPIDs.append(pid)
+                    self.continuations.removeValue(forKey: pid)
+                    self.lock.unlock()
+                }
+            }
+        }
+
+        func hasContinuation(forPID pid: Int32) -> Bool {
+            lock.withLock { continuations[pid] != nil }
+        }
+
+        func emit(_ event: UnifiedLogStreamEvent, forPID pid: Int32) {
+            let cont = lock.withLock { continuations[pid] }
+            cont?.yield(event)
+        }
+    }
+
+    let probe = StubLogPortProbe(openFilesByPID: [
+        901: [ProcessOpenFile(fd: 1, kind: .characterDevice, path: "/dev/ttys012")],
+        902: [ProcessOpenFile(fd: 1, kind: .characterDevice, path: "/dev/ttys013")]
+    ])
+    let unified = ConcurrentUnifiedStreamer()
+    let service = ProcessLogService(
+        portProbe: probe,
+        unifiedLogStreamer: unified,
+        flushInterval: 0.01
+    )
+
+    // selectTarget completes immediately without blocking behind fetchRecentEntries(pid: 901)
+    await service.selectTarget(.hostProcess(pid: 901))
+
+    for _ in 0..<80 {
+        if await unified.gate.started && unified.hasContinuation(forPID: 901) { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+
+    let midAttachSnap = await service.currentSnapshot()
+    #expect(midAttachSnap.attachedTTYPath == "/dev/ttys012")
+    #expect(midAttachSnap.streamInspection?.stdout.ttyPath == "/dev/ttys012")
+    #expect(midAttachSnap.isAttaching)
+    #expect(unified.hasContinuation(forPID: 901))
+
+    // Live events arrive even while historical backfill is still running
+    unified.emit(.entry(UnifiedLogEntryPayload(timestamp: Date(), severity: .info, message: "live-while-backfilling")), forPID: 901)
+    for _ in 0..<50 {
+        if await service.currentSnapshot().entries.map(\.message).contains("live-while-backfilling") { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(await service.currentSnapshot().entries.map(\.message) == ["live-while-backfilling"])
+
+    // Switching targets promptly cancels 901's backfill + live stream
+    await service.selectTarget(.hostProcess(pid: 902))
+    for _ in 0..<50 {
+        let cancelled = unified.cancelledPIDs.contains(901)
+        let snap902 = await service.currentSnapshot()
+        if cancelled && !snap902.isAttaching && snap902.attachedTTYPath == "/dev/ttys013" { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    await unified.gate.open()
+    #expect(unified.cancelledPIDs.contains(901))
+    #expect(await service.currentSnapshot().attachedTTYPath == "/dev/ttys013")
+    #expect(await !service.currentSnapshot().isAttaching)
+
+    await service.stop()
+}

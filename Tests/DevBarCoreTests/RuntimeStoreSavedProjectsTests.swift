@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import DevBarCore
 
@@ -1171,4 +1172,213 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
     let projAfterReuseCheck = try #require(reuseStore.popoverProjection.savedProjects.first { $0.id == project.id })
     #expect(projAfterReuseCheck.runningCount == 0)
     #expect(prefsStore.load().savedProcessAttachmentHints[minioProc.id.uuidString] == nil)
+}
+
+@MainActor
+@Test func runtimeStoreConsoleRuntimeLayoutWithSevenSupervisedSavedProcessesAnd500PlusProcesses() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-saved-layout-scale-\(UUID().uuidString)", isDirectory: true)
+    let appDir = tempBase.appendingPathComponent("acads", isDirectory: true)
+    let externalDir = tempBase.appendingPathComponent("external-web", isDirectory: true)
+    try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let probe = SavedProjectsTestPortProbe()
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let supervisor = ProcessSupervisor(portProbe: probe, shellPathOverride: "/bin/sh", shellFlag: "-c")
+    let store = RuntimeStore(
+        preferencesStore: prefsStore,
+        portProbe: probe,
+        supervisor: supervisor,
+        composeService: DockerComposeService(runner: StubOfflineDockerRunner())
+    )
+
+    let serviceNames = ["gateway", "auth", "courses", "billing", "search", "worker", "web"]
+    let runnableProcesses = serviceNames.map { name in
+        SavedProjectProcess(
+            name: name,
+            command: "echo \(name) >/dev/null; sleep 30",
+            workingDirectory: appDir.path,
+            port: nil
+        )
+    }
+    let project = store.createSavedProject(name: "acads", processes: runnableProcesses)
+    await store.startProject(id: project.id)
+    defer {
+        Task { await supervisor.stopAll() }
+    }
+
+    let supervised = await supervisor.allSupervisedProcesses()
+    #expect(supervised.count == 7)
+
+    var allSamples: [RawProcessSample] = []
+    var listenerSamples: [RawPortSample] = []
+
+    for (index, sup) in supervised.enumerated() {
+        let supPID = try #require(sup.pid)
+        let supPGID = sup.pgid ?? supPID
+        allSamples.append(
+            RawProcessSample(
+                process: RawProcessInfo(
+                    pid: supPID,
+                    ppid: 1,
+                    pgid: supPGID,
+                    uid: getuid(),
+                    name: "sh",
+                    executablePath: "/bin/sh",
+                    workingDirectory: appDir.path,
+                    commandLine: sup.command
+                ),
+                cpuPercent: 0.1
+            )
+        )
+        // Child node process listening on a port under each supervised shell root.
+        let childPID = Int32(50_000 + index)
+        let childInfo = RawProcessInfo(
+            pid: childPID,
+            ppid: supPID,
+            pgid: supPGID,
+            uid: getuid(),
+            name: "node",
+            executablePath: "/usr/local/bin/node",
+            workingDirectory: appDir.path,
+            commandLine: "node server-\(index).js"
+        )
+        allSamples.append(RawProcessSample(process: childInfo, cpuPercent: 1.5))
+        listenerSamples.append(
+            RawPortSample(
+                port: UInt16(4100 + index),
+                process: childInfo,
+                cpuPercent: 1.5
+            )
+        )
+    }
+
+    // Add 1 external listening dev process in externalDir that SHOULD appear in consoleRuntimeLayout.projects
+    let externalInfo = RawProcessInfo(
+        pid: 60_001,
+        ppid: 1,
+        pgid: 60_001,
+        uid: getuid(),
+        name: "node",
+        executablePath: "/usr/local/bin/node",
+        workingDirectory: externalDir.path,
+        commandLine: "pnpm dev"
+    )
+    allSamples.append(RawProcessSample(process: externalInfo, cpuPercent: 2.0))
+    listenerSamples.append(RawPortSample(port: 5173, process: externalInfo, cpuPercent: 2.0))
+
+    // Add 520 unrelated background system processes.
+    for i in 0..<520 {
+        let pid = Int32(70_000 + i)
+        let ppid: Int32 = i % 5 == 0 ? 1 : Int32(70_000 + (i - 1))
+        allSamples.append(
+            RawProcessSample(
+                process: RawProcessInfo(
+                    pid: pid,
+                    ppid: ppid,
+                    pgid: pid,
+                    uid: getuid(),
+                    name: "worker-\(i)",
+                    executablePath: "/usr/bin/worker",
+                    workingDirectory: "/tmp",
+                    commandLine: "worker --id \(i)"
+                ),
+                cpuPercent: 0.0
+            )
+        )
+    }
+
+    probe.allProcessSamples = allSamples
+    probe.listenerSamples = listenerSamples
+
+    store.setConsoleWindowOpen(true)
+    await store.refreshNow()
+
+    let clock = ContinuousClock()
+    var layout: (projects: [RuntimeGroup], other: [RuntimeGroup]) = ([], [])
+    let elapsed = clock.measure {
+        layout = store.consoleRuntimeLayout
+    }
+
+    // All 7 saved project processes and their listening children are excluded from runtime layout,
+    // leaving only the single external project group.
+    #expect(layout.projects.count == 1)
+    #expect(layout.projects.first?.title == "external-web")
+    #expect(layout.projects.first?.processes.map(\.pid) == [60_001])
+    #expect(layout.other.isEmpty)
+    #expect(elapsed < .milliseconds(150))
+
+    await store.stopProject(id: project.id)
+}
+
+@MainActor
+@Test func runtimeStoreLogOnlySupervisorUpdatesDoNotInvalidateSidebarOrConsoleSavedProjects() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-sidebar-isolation-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let probe = SavedProjectsTestPortProbe()
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let supervisor = ProcessSupervisor(portProbe: probe, shellPathOverride: "/bin/sh", shellFlag: "-c")
+    let store = RuntimeStore(
+        preferencesStore: prefsStore,
+        portProbe: probe,
+        supervisor: supervisor,
+        composeService: DockerComposeService(runner: StubOfflineDockerRunner())
+    )
+
+    let cmd = "sleep 0.15; echo tick1; sleep 0.15; echo tick2; sleep 0.15; echo tick3; sleep 30"
+    let proc = SavedProjectProcess(name: "worker", command: cmd, workingDirectory: tempBase.path, port: nil)
+    let project = store.createSavedProject(name: "IsolationProj", processes: [proc])
+
+    await store.startSavedProcess(proc)
+    let sup = try #require(store.supervisedProcesses.first)
+    let supPID = try #require(sup.pid)
+    let hostProc = SystemProcess(pid: supPID, ppid: 1, pgid: sup.pgid ?? supPID, uid: getuid(), name: "sh", commandLine: cmd)
+
+    let observationFired = OSAllocatedUnfairLock(initialState: false)
+    withObservationTracking {
+        _ = store.consoleSavedProjects
+        _ = store.displayState(forHostProcess: hostProc)
+    } onChange: {
+        observationFired.withLock { $0 = true }
+    }
+
+    let initialVersion = store.consoleSidebarVersion
+    let initialComputeCount = store.consoleSavedProjectsComputeCount
+    #expect(initialComputeCount >= 1)
+
+    // Repeated reads hit memoized consoleSavedProjects cache.
+    let cachedProjects = store.consoleSavedProjects
+    #expect(cachedProjects.first?.project.id == project.id)
+    #expect(cachedProjects.first?.processes.first?.isRunning == true)
+    #expect(store.consoleSavedProjectsComputeCount == initialComputeCount)
+
+    // Wait for supervisor's 100ms output publication to append new lines without lifecycle changes.
+    let initialLineCount = store.supervisedProcesses.first?.logLines.count ?? 0
+    for _ in 0..<40 {
+        if (store.supervisedProcesses.first?.logLines.count ?? 0) > initialLineCount + 1 {
+            break
+        }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect((store.supervisedProcesses.first?.logLines.count ?? 0) > initialLineCount)
+    #expect(store.consoleSidebarVersion == initialVersion)
+    #expect(!observationFired.withLock { $0 })
+
+    // Reading consoleSavedProjects after log ticks still hits cache without recomputing.
+    _ = store.consoleSavedProjects
+    #expect(store.consoleSavedProjectsComputeCount == initialComputeCount)
+
+    // Lifecycle change (stopping the process) MUST bump sidebar version, fire observation, and recompute.
+    await store.stopSavedProcess(proc)
+    #expect(store.consoleSidebarVersion > initialVersion)
+    #expect(observationFired.withLock { $0 })
+
+    let afterStop = store.consoleSavedProjects
+    #expect(store.consoleSavedProjectsComputeCount == initialComputeCount + 1)
+    #expect(afterStop.first?.processes.first?.isRunning == false)
 }

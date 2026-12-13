@@ -9,9 +9,11 @@ private final class SpyConsolePortProbe: PortProbing, @unchecked Sendable {
     var openFilesByPID: [Int32: [ProcessOpenFile]] = [:]
     private var scans = 0
     private var listenerScans = 0
+    private var inspectCalls = 0
     private var gate: DispatchSemaphore?
     var scanAllProcessesCallCount: Int { lock.withLock { scans } }
     var scanListenersCallCount: Int { lock.withLock { listenerScans } }
+    var inspectProcessCallCount: Int { lock.withLock { inspectCalls } }
 
     func delayNextInventory() -> DispatchSemaphore {
         let signal = DispatchSemaphore(value: 0)
@@ -33,7 +35,8 @@ private final class SpyConsolePortProbe: PortProbing, @unchecked Sendable {
 
     func inspectProcess(pid: Int32) -> RawProcessInfo? {
         lock.withLock {
-            allProcessSamples.first { $0.process.pid == pid }?.process
+            inspectCalls += 1
+            return allProcessSamples.first { $0.process.pid == pid }?.process
                 ?? listenerSamples.first { $0.process.pid == pid }?.process
         }
     }
@@ -1621,4 +1624,50 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     #expect(store.logNotes.isEmpty)
     #expect(store.structuredLogNote(note.id) == nil)
     #expect(store.displayedLogEntries.last?.message == "another target")
+}
+
+@MainActor
+@Test func runtimeStoreRelaunchCandidateUsesCachedSnapshotWithoutInspectProcessSyscalls() async throws {
+    let probe = SpyConsolePortProbe()
+    let parentProc = RawProcessInfo(
+        pid: 8100,
+        ppid: 1,
+        pgid: 8100,
+        uid: 501,
+        name: "npm",
+        executablePath: "/usr/local/bin/npm",
+        workingDirectory: "/tmp/relaunch-app",
+        commandLine: "npm run dev"
+    )
+    let childProc = RawProcessInfo(
+        pid: 8101,
+        ppid: 8100,
+        pgid: 8100,
+        uid: 501,
+        name: "node",
+        executablePath: "/usr/local/bin/node",
+        workingDirectory: "/tmp/relaunch-app",
+        commandLine: "node server.js"
+    )
+    probe.allProcessSamples = [
+        RawProcessSample(process: parentProc, cpuPercent: 0.2),
+        RawProcessSample(process: childProc, cpuPercent: 1.5)
+    ]
+
+    let store = RuntimeStore(
+        preferencesStore: InMemoryConsolePrefsStore(),
+        portProbe: probe,
+        processLogService: ProcessLogService(portProbe: SpyConsolePortProbe()),
+        currentUIDProvider: { 501 }
+    )
+    store.setConsoleWindowOpen(true)
+    await store.refreshNow()
+
+    store.selectedConsoleTarget = .hostProcess(pid: 8101)
+    let callsBefore = probe.inspectProcessCallCount
+    let candidate = try #require(store.relaunchCandidateForSelectedProcess)
+
+    #expect(candidate.command == "npm run dev")
+    #expect(candidate.workingDirectory == "/tmp/relaunch-app")
+    #expect(probe.inspectProcessCallCount == callsBefore)
 }

@@ -195,31 +195,62 @@ public enum LogStructuredContentParser {
         detectSQLWithRange(in: message)?.content
     }
 
+    private static let maxJSONCandidateAttempts = 24
+    private static let maxJSONCandidateBytes = 256 * 1024
+
     public static func mightContainStructuredContent(_ message: String) -> Bool {
         guard !message.isEmpty else { return false }
-        var hasBraceOrBracket = false
-        message.utf8.withContiguousStorageIfAvailable { bytes in
-            for byte in bytes where byte == 0x7B || byte == 0x5B {
-                hasBraceOrBracket = true
-                return
+        let utf8 = message.utf8
+        var firstOpenBrace: String.UTF8View.Index?
+        var lastCloseBrace: String.UTF8View.Index?
+        var hasCloseBracket = false
+        var hasPlausibleArrayOpen = false
+
+        var idx = utf8.startIndex
+        while idx < utf8.endIndex {
+            let byte = utf8[idx]
+            switch byte {
+            case 0x7B: // {
+                if firstOpenBrace == nil { firstOpenBrace = idx }
+            case 0x7D: // }
+                lastCloseBrace = idx
+            case 0x5D: // ]
+                hasCloseBracket = true
+            case 0x5B: // [
+                if !hasPlausibleArrayOpen && isPlausibleJSONArrayStart(utf8: utf8, at: idx) {
+                    hasPlausibleArrayOpen = true
+                }
+            default:
+                break
             }
-        } ?? {
-            for byte in message.utf8 where byte == 0x7B || byte == 0x5B {
-                hasBraceOrBracket = true
-                return
-            }
-        }()
-        if hasBraceOrBracket { return true }
-        return sqlStartKeywords.contains { message.range(of: $0, options: .caseInsensitive) != nil }
+            idx = utf8.index(after: idx)
+        }
+
+        if let open = firstOpenBrace, let close = lastCloseBrace, open < close {
+            return true
+        }
+        if hasPlausibleArrayOpen && hasCloseBracket {
+            return true
+        }
+        return containsSQLStartKeyword(message)
     }
 
     public static func detectBadgeInfo(in message: String) -> StructuredLogBadgeInfo? {
-        guard !message.isEmpty else { return nil }
+        guard !message.isEmpty, mightContainStructuredContent(message) else { return nil }
 
         let jsonRange = findFirstValidJSON(in: message)
-        let sqlStart = findFirstValidSQLStart(in: message)
+        let sqlStart: String.Index?
+        if let jsonRange {
+            if jsonRange.startIndex == message.startIndex {
+                sqlStart = nil
+            } else {
+                sqlStart = findFirstValidSQLStart(in: String(message[..<jsonRange.startIndex]))
+            }
+        } else {
+            sqlStart = findFirstValidSQLStart(in: message)
+        }
 
-        if let jsonRange, let sqlStart, sqlStart < jsonRange.startIndex {
+        if sqlStart != nil {
             return StructuredLogBadgeInfo(primaryKind: .sql)
         }
         if let jsonRange {
@@ -231,9 +262,6 @@ public enum LogStructuredContentParser {
                 hasEmbeddedSQL: hasSQL,
                 hasEmbeddedJSON: hasJSON
             )
-        }
-        if sqlStart != nil {
-            return StructuredLogBadgeInfo(primaryKind: .sql)
         }
         return nil
     }
@@ -261,23 +289,110 @@ public enum LogStructuredContentParser {
     ) -> (startIndex: String.Index, raw: String, object: Any)? {
         guard (message.contains("{") && message.contains("}")) || (message.contains("[") && message.contains("]")) else { return nil }
 
-        var idx = message.startIndex
-        while idx < message.endIndex {
+        let utf8 = message.utf8
+        var failedAttempts = 0
+        var idx = utf8.startIndex
+        while idx < utf8.endIndex {
             if Task.isCancelled { return nil }
-            let ch = message[idx]
-            if ch == "{" || ch == "[" {
-                if let endIdx = scanBalancedJSONEnd(in: message, from: idx) {
-                    let raw = String(message[idx..<endIdx])
-                    if let data = raw.data(using: .utf8),
-                       let object = try? JSONSerialization.jsonObject(with: data, options: []),
-                       JSONSerialization.isValidJSONObject(object) {
-                        return (idx, raw, object)
+            let byte = utf8[idx]
+            if byte == 0x7B || byte == 0x5B { // '{' or '['
+                let plausible = byte == 0x7B
+                    ? isPlausibleJSONObjectStart(utf8: utf8, at: idx)
+                    : isPlausibleJSONArrayStart(utf8: utf8, at: idx)
+                if plausible {
+                    if let endIdx = scanBalancedJSONEnd(in: message, from: idx, maxBytes: maxJSONCandidateBytes) {
+                        let raw = String(message[idx..<endIdx])
+                        if let data = raw.data(using: .utf8),
+                           let object = try? JSONSerialization.jsonObject(with: data, options: []),
+                           JSONSerialization.isValidJSONObject(object) {
+                            return (idx, raw, object)
+                        }
+                    }
+                    failedAttempts += 1
+                    if failedAttempts >= maxJSONCandidateAttempts {
+                        return nil
                     }
                 }
             }
-            idx = message.index(after: idx)
+            idx = utf8.index(after: idx)
         }
         return nil
+    }
+
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
+    }
+
+    private static func isPlausibleJSONObjectStart(utf8: String.UTF8View, at braceIdx: String.UTF8View.Index) -> Bool {
+        var i = utf8.index(after: braceIdx)
+        while i < utf8.endIndex && isASCIIWhitespace(utf8[i]) {
+            i = utf8.index(after: i)
+        }
+        guard i < utf8.endIndex else { return false }
+        let b = utf8[i]
+        return b == 0x22 || b == 0x7D // '"' or '}'
+    }
+
+    private static func isPlausibleJSONArrayStart(utf8: String.UTF8View, at bracketIdx: String.UTF8View.Index) -> Bool {
+        var i = utf8.index(after: bracketIdx)
+        while i < utf8.endIndex && isASCIIWhitespace(utf8[i]) {
+            i = utf8.index(after: i)
+        }
+        guard i < utf8.endIndex else { return false }
+        let b = utf8[i]
+        switch b {
+        case 0x7B, 0x5B, 0x22, 0x5D: // '{', '[', '"', ']'
+            return true
+        case 0x74: // 't' -> true
+            return matchesLiteralToken(utf8: utf8, from: i, bytes: [0x74, 0x72, 0x75, 0x65])
+        case 0x66: // 'f' -> false
+            return matchesLiteralToken(utf8: utf8, from: i, bytes: [0x66, 0x61, 0x6C, 0x73, 0x65])
+        case 0x6E: // 'n' -> null
+            return matchesLiteralToken(utf8: utf8, from: i, bytes: [0x6E, 0x75, 0x6C, 0x6C])
+        case 0x2D, 0x30...0x39: // '-' or '0'...'9'
+            if b == 0x2D {
+                i = utf8.index(after: i)
+                guard i < utf8.endIndex, (0x30...0x39).contains(utf8[i]) else { return false }
+            }
+            while i < utf8.endIndex && (0x30...0x39).contains(utf8[i]) {
+                i = utf8.index(after: i)
+            }
+            if i < utf8.endIndex && utf8[i] == 0x2E { // '.'
+                i = utf8.index(after: i)
+                guard i < utf8.endIndex, (0x30...0x39).contains(utf8[i]) else { return false }
+                while i < utf8.endIndex && (0x30...0x39).contains(utf8[i]) {
+                    i = utf8.index(after: i)
+                }
+            }
+            if i < utf8.endIndex && (utf8[i] == 0x65 || utf8[i] == 0x45) { // 'e' / 'E'
+                i = utf8.index(after: i)
+                if i < utf8.endIndex && (utf8[i] == 0x2B || utf8[i] == 0x2D) { // '+' / '-'
+                    i = utf8.index(after: i)
+                }
+                guard i < utf8.endIndex, (0x30...0x39).contains(utf8[i]) else { return false }
+                while i < utf8.endIndex && (0x30...0x39).contains(utf8[i]) {
+                    i = utf8.index(after: i)
+                }
+            }
+            while i < utf8.endIndex && isASCIIWhitespace(utf8[i]) {
+                i = utf8.index(after: i)
+            }
+            guard i < utf8.endIndex else { return false }
+            return utf8[i] == 0x2C || utf8[i] == 0x5D // ',' or ']'
+        default:
+            return false
+        }
+    }
+
+    private static func matchesLiteralToken(utf8: String.UTF8View, from start: String.UTF8View.Index, bytes: [UInt8]) -> Bool {
+        var i = start
+        for expected in bytes {
+            guard i < utf8.endIndex, utf8[i] == expected else { return false }
+            i = utf8.index(after: i)
+        }
+        guard i < utf8.endIndex else { return false }
+        let next = utf8[i]
+        return isASCIIWhitespace(next) || next == 0x2C || next == 0x5D // ws, ',', or ']'
     }
 
     private static func detectJSONWithRange(
@@ -416,38 +531,44 @@ public enum LogStructuredContentParser {
         return value
     }
 
-    private static func scanBalancedJSONEnd(in text: String, from start: String.Index) -> String.Index? {
+    private static func scanBalancedJSONEnd(in text: String, from start: String.Index, maxBytes: Int = Int.max) -> String.Index? {
+        let utf8 = text.utf8
         var depth = 0
         var inString = false
         var escaped = false
         var idx = start
+        var scannedBytes = 0
 
-        while idx < text.endIndex {
-            let ch = text[idx]
+        while idx < utf8.endIndex {
+            scannedBytes += 1
+            if scannedBytes > maxBytes {
+                return nil
+            }
+            let byte = utf8[idx]
             if inString {
                 if escaped {
                     escaped = false
-                } else if ch == "\\" {
+                } else if byte == 0x5C { // '\\'
                     escaped = true
-                } else if ch == "\"" {
+                } else if byte == 0x22 { // '"'
                     inString = false
                 }
             } else {
-                if ch == "\"" {
+                if byte == 0x22 { // '"'
                     inString = true
-                } else if ch == "{" || ch == "[" {
+                } else if byte == 0x7B || byte == 0x5B { // '{' or '['
                     depth += 1
-                } else if ch == "}" || ch == "]" {
+                } else if byte == 0x7D || byte == 0x5D { // '}' or ']'
                     depth -= 1
                     if depth == 0 {
-                        return text.index(after: idx)
+                        return utf8.index(after: idx)
                     }
                     if depth < 0 {
                         return nil
                     }
                 }
             }
-            idx = text.index(after: idx)
+            idx = utf8.index(after: idx)
         }
         return nil
     }
@@ -556,9 +677,83 @@ public enum LogStructuredContentParser {
 
     // MARK: - SQL Detection & Formatting
 
+    private static func containsSQLStartKeyword(_ message: String) -> Bool {
+        let result = message.utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+            containsSQLStartKeyword(in: bytes)
+        }
+        if let result { return result }
+        let copy = Array(message.utf8)
+        return copy.withUnsafeBufferPointer { containsSQLStartKeyword(in: $0) }
+    }
+
+    private static func containsSQLStartKeyword(in bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        let count = bytes.count
+        var i = 0
+        while i < count {
+            let b = bytes[i]
+            let lower = b | 0x20
+            if lower == 0x73 || lower == 0x69 || lower == 0x75 || lower == 0x64 || lower == 0x77 || lower == 0x63 || lower == 0x61 {
+                let prevIsWord = i > 0 && isASCIIWordByte(bytes[i - 1])
+                if !prevIsWord {
+                    let rem = count - i
+                    if rem >= 4 {
+                        if matchKeyword(bytes, at: i, word: (0x77, 0x69, 0x74, 0x68)) // with
+                            || matchKeyword(bytes, at: i, word: (0x64, 0x72, 0x6F, 0x70)) { // drop
+                            return true
+                        }
+                    }
+                    if rem >= 5 && matchKeyword5(bytes, at: i, word: (0x61, 0x6C, 0x74, 0x65, 0x72)) { // alter
+                        return true
+                    }
+                    if rem >= 6 {
+                        if matchKeyword6(bytes, at: i, word: (0x73, 0x65, 0x6C, 0x65, 0x63, 0x74)) // select
+                            || matchKeyword6(bytes, at: i, word: (0x69, 0x6E, 0x73, 0x65, 0x72, 0x74)) // insert
+                            || matchKeyword6(bytes, at: i, word: (0x75, 0x70, 0x64, 0x61, 0x74, 0x65)) // update
+                            || matchKeyword6(bytes, at: i, word: (0x64, 0x65, 0x6C, 0x65, 0x74, 0x65)) // delete
+                            || matchKeyword6(bytes, at: i, word: (0x63, 0x72, 0x65, 0x61, 0x74, 0x65)) { // create
+                            return true
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private static func isASCIIWordByte(_ b: UInt8) -> Bool {
+        (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x5F
+    }
+
+    private static func matchKeyword(_ bytes: UnsafeBufferPointer<UInt8>, at i: Int, word: (UInt8, UInt8, UInt8, UInt8)) -> Bool {
+        guard (bytes[i] | 0x20) == word.0,
+              (bytes[i + 1] | 0x20) == word.1,
+              (bytes[i + 2] | 0x20) == word.2,
+              (bytes[i + 3] | 0x20) == word.3 else { return false }
+        return i + 4 == bytes.count || !isASCIIWordByte(bytes[i + 4])
+    }
+
+    private static func matchKeyword5(_ bytes: UnsafeBufferPointer<UInt8>, at i: Int, word: (UInt8, UInt8, UInt8, UInt8, UInt8)) -> Bool {
+        guard (bytes[i] | 0x20) == word.0,
+              (bytes[i + 1] | 0x20) == word.1,
+              (bytes[i + 2] | 0x20) == word.2,
+              (bytes[i + 3] | 0x20) == word.3,
+              (bytes[i + 4] | 0x20) == word.4 else { return false }
+        return i + 5 == bytes.count || !isASCIIWordByte(bytes[i + 5])
+    }
+
+    private static func matchKeyword6(_ bytes: UnsafeBufferPointer<UInt8>, at i: Int, word: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8)) -> Bool {
+        guard (bytes[i] | 0x20) == word.0,
+              (bytes[i + 1] | 0x20) == word.1,
+              (bytes[i + 2] | 0x20) == word.2,
+              (bytes[i + 3] | 0x20) == word.3,
+              (bytes[i + 4] | 0x20) == word.4,
+              (bytes[i + 5] | 0x20) == word.5 else { return false }
+        return i + 6 == bytes.count || !isASCIIWordByte(bytes[i + 6])
+    }
+
     private static func findFirstValidSQLStart(in message: String) -> String.Index? {
-        let upper = message.uppercased()
-        guard sqlStartKeywords.contains(where: { upper.contains($0) }) else {
+        guard containsSQLStartKeyword(message) else {
             return nil
         }
 

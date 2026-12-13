@@ -213,13 +213,18 @@ public actor ProcessLogService {
         sessionToken = UUID()
         let token = sessionToken
 
+        var preMatchedByTargetID: [String: SupervisedProcess] = [:]
         let targets = targets.map { original in
             var descriptor = original
-            if case let .hostProcess(pid) = original.target, !original.stdoutOnly {
-                let command = matchSupervisedProcess(forPID: pid, in: supervisedProcesses)?.command
-                if ProcessTreeResolver.usesNodeStdout(command) {
-                    descriptor.stdoutOnly = true
-                } else if let info = portProbe.inspectProcess(pid: pid) {
+            if case let .hostProcess(pid) = original.target {
+                let matched = matchSupervisedProcess(forPID: pid, in: supervisedProcesses)
+                if let matched {
+                    preMatchedByTargetID[original.targetID] = matched
+                    if !descriptor.stdoutOnly && ProcessTreeResolver.usesNodeStdout(matched.command) {
+                        descriptor.stdoutOnly = true
+                    }
+                }
+                if !descriptor.stdoutOnly, let info = portProbe.inspectProcess(pid: pid) {
                     descriptor.stdoutOnly = [info.name, info.executablePath, info.commandLine]
                         .contains(where: ProcessTreeResolver.usesNodeStdout)
                 }
@@ -251,6 +256,7 @@ public actor ProcessLogService {
 
         isStreaming = hasLiveTargets
 
+        var initialEntries: [LogEntry] = []
         if !retainedEntries.isEmpty {
             let strictIDs = Set(targets.filter(\.stdoutOnly).map(\.targetID))
             let mappedRetained = retainedEntries.compactMap { entry -> LogEntry? in
@@ -271,16 +277,33 @@ public actor ProcessLogService {
                     serviceColorIndex: entry.serviceColorIndex
                 )
             }
-            if !mappedRetained.isEmpty {
-                isAttaching = false
-                enqueueEntries(mappedRetained, flushImmediately: true)
-            } else {
-                isAttaching = hasLiveTargets
-                if isAttaching {
-                    pendingAttachTargetIDs = Set(targets.compactMap { $0.target != nil ? $0.targetID : nil })
-                }
-                publishSnapshot()
+            initialEntries.append(contentsOf: mappedRetained)
+        }
+
+        let isSingleTarget = targets.count == 1
+        for descriptor in targets {
+            guard case .hostProcess = descriptor.target,
+                  let proc = preMatchedByTargetID[descriptor.targetID],
+                  trackedSupervisedByTargetID[descriptor.targetID] == nil else {
+                continue
             }
+            trackedSupervisedByTargetID[descriptor.targetID] = (
+                supervisedID: proc.id,
+                startedAt: proc.startedAt,
+                totalAppended: proc.logBuffer.totalAppendedCount
+            )
+            if isSingleTarget {
+                attachedTTYPath = nil
+            }
+            appendActiveSource(.supervised, atStart: true)
+            let seeded = makeSupervisedEntries(from: proc.logBuffer, descriptor: descriptor)
+            initialEntries.append(contentsOf: seeded)
+        }
+
+        if !initialEntries.isEmpty {
+            isAttaching = false
+            pendingAttachTargetIDs.removeAll(keepingCapacity: false)
+            enqueueEntries(initialEntries, flushImmediately: true)
         } else {
             isAttaching = hasLiveTargets
             if isAttaching {
@@ -289,7 +312,6 @@ public actor ProcessLogService {
             publishSnapshot()
         }
 
-        let isSingleTarget = targets.count == 1
         var hostDescriptors: [(pid: Int32, descriptor: ProcessLogTargetDescriptor)] = []
 
         for descriptor in targets {
@@ -317,17 +339,20 @@ public actor ProcessLogService {
                 descriptor: first.descriptor,
                 token: token,
                 providedSupervised: supervisedProcesses,
+                preMatched: preMatchedByTargetID[first.descriptor.targetID],
                 isSingleTarget: isSingleTarget
             )
         } else if hostDescriptors.count > 1 {
             await withTaskGroup(of: Void.self) { group in
                 for item in hostDescriptors {
+                    let preMatched = preMatchedByTargetID[item.descriptor.targetID]
                     group.addTask {
                         await self.startHostProcessStreams(
                             pid: item.pid,
                             descriptor: item.descriptor,
                             token: token,
                             providedSupervised: supervisedProcesses,
+                            preMatched: preMatched,
                             isSingleTarget: false
                         )
                     }
@@ -379,14 +404,7 @@ public actor ProcessLogService {
                     attachedTTYPath = nil
                 }
                 appendActiveSource(.supervised, atStart: true)
-                let seeded = proc.logLines.map { line in
-                    makeEntry(
-                        source: .supervised,
-                        severity: .default,
-                        message: line,
-                        descriptor: descriptor
-                    )
-                }
+                let seeded = makeSupervisedEntries(from: proc.logBuffer, descriptor: descriptor)
                 if !seeded.isEmpty {
                     enqueueEntries(seeded, flushImmediately: true)
                 } else {
@@ -405,23 +423,16 @@ public actor ProcessLogService {
             }
             let currentTotal = proc.logBuffer.totalAppendedCount
             if currentTotal > currentTracked.totalAppended {
-                let delta = Int(min(UInt64(proc.logLines.count), currentTotal - currentTracked.totalAppended))
+                let newEntries = makeSupervisedEntries(
+                    from: proc.logBuffer,
+                    startingAt: currentTracked.totalAppended,
+                    descriptor: descriptor
+                )
                 trackedSupervisedByTargetID[descriptor.targetID] = (
                     supervisedID: currentTracked.supervisedID, startedAt: currentTracked.startedAt,
                     totalAppended: currentTotal
                 )
-                if delta > 0 {
-                    let newLines = Array(proc.logLines.suffix(delta))
-                    let newEntries = newLines.map { line in
-                        makeEntry(
-                            source: .supervised,
-                            severity: .default,
-                            message: line,
-                            descriptor: descriptor
-                        )
-                    }
-                    enqueueEntries(newEntries)
-                }
+                enqueueEntries(newEntries)
             }
         }
     }
@@ -474,18 +485,41 @@ public actor ProcessLogService {
         descriptor: ProcessLogTargetDescriptor,
         token: UUID,
         providedSupervised: [SupervisedProcess],
+        preMatched: SupervisedProcess? = nil,
         isSingleTarget: Bool
     ) async {
         guard sessionToken == token, !Task.isCancelled else { return }
-        var matchedSupervised = matchSupervisedProcess(forPID: pid, in: providedSupervised)
+        var matchedSupervised = preMatched ?? matchSupervisedProcess(forPID: pid, in: providedSupervised)
         if let supervisor {
-            let supervisorProcs = await supervisor.allSupervisedProcesses()
-            guard self.sessionToken == token, !Task.isCancelled else { return }
-            matchedSupervised = matchSupervisedProcess(forPID: pid, in: supervisorProcs) ?? matchedSupervised
+            if let tracked = trackedSupervisedByTargetID[descriptor.targetID],
+               let current = await supervisor.supervisedProcess(id: tracked.supervisedID),
+               current.startedAt == tracked.startedAt {
+                guard self.sessionToken == token, !Task.isCancelled else { return }
+                matchedSupervised = current
+                if current.logBuffer.totalAppendedCount > tracked.totalAppended {
+                    let delta = makeSupervisedEntries(
+                        from: current.logBuffer,
+                        startingAt: tracked.totalAppended,
+                        descriptor: descriptor
+                    )
+                    trackedSupervisedByTargetID[descriptor.targetID] = (
+                        supervisedID: tracked.supervisedID,
+                        startedAt: tracked.startedAt,
+                        totalAppended: current.logBuffer.totalAppendedCount
+                    )
+                    if !delta.isEmpty {
+                        enqueueEntries(delta, flushImmediately: true)
+                    }
+                }
+            } else {
+                let supervisorProcs = await supervisor.allSupervisedProcesses()
+                guard self.sessionToken == token, !Task.isCancelled else { return }
+                matchedSupervised = matchSupervisedProcess(forPID: pid, in: supervisorProcs) ?? matchedSupervised
+            }
         }
 
         var resolvedDescriptor = descriptor
-        if let proc = matchedSupervised, ProcessTreeResolver.usesNodeStdout(proc.command) {
+        if let proc = matchedSupervised, !resolvedDescriptor.stdoutOnly, ProcessTreeResolver.usesNodeStdout(proc.command) {
             resolvedDescriptor.stdoutOnly = true
             if let index = currentTargets.firstIndex(where: { $0.id == resolvedDescriptor.id }) {
                 currentTargets[index] = resolvedDescriptor
@@ -501,19 +535,15 @@ public actor ProcessLogService {
             if isSingleTarget {
                 attachedTTYPath = nil
             }
-            appendActiveSource(.supervised)
-            let seeded = proc.logLines.map { line in
-                makeEntry(
-                    source: .supervised,
-                    severity: .default,
-                    message: line,
-                    descriptor: descriptor
-                )
-            }
+            appendActiveSource(.supervised, atStart: true)
+            let seeded = makeSupervisedEntries(from: proc.logBuffer, descriptor: descriptor)
             if !seeded.isEmpty {
                 enqueueEntries(seeded, flushImmediately: true)
                 if descriptor.stdoutOnly { return }
             }
+        } else if matchedSupervised != nil && descriptor.stdoutOnly {
+            completeTargetAttach(descriptor.targetID, token: token, publishIfUnchanged: isAttaching)
+            return
         }
         // Establish the replay watermark before suspending for unrelated descriptor work.
         let probe = self.portProbe
@@ -569,33 +599,37 @@ public actor ProcessLogService {
             return
         }
         appendActiveSource(.unifiedLog)
+        publishSnapshot()
         let streamer = self.unifiedLogStreamer
         let unifiedTask = Task { [weak self] in
-            let recent = await streamer.fetchRecentEntries(pid: pid, lastWindow: "2m")
-            if Task.isCancelled { return }
-            await self?.handleUnifiedBackfill(
-                recent.entries,
-                statusNote: recent.statusNote,
-                descriptor: descriptor,
-                isSingleTarget: isSingleTarget,
-                token: token
-            )
-            await self?.completeTargetAttach(descriptor.targetID, token: token)
-
-            await streamer.consumeLive(pid: pid) { [weak self] events in
-                guard !Task.isCancelled else { return }
-                await self?.handleUnifiedLiveEvents(
-                    events,
-                    pid: pid,
-                    descriptor: descriptor,
-                    isSingleTarget: isSingleTarget,
-                    token: token
-                )
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    let recent = await streamer.fetchRecentEntries(pid: pid, lastWindow: "2m")
+                    if Task.isCancelled { return }
+                    await self?.handleUnifiedBackfill(
+                        recent.entries,
+                        statusNote: recent.statusNote,
+                        descriptor: descriptor,
+                        isSingleTarget: isSingleTarget,
+                        token: token
+                    )
+                    await self?.completeTargetAttach(descriptor.targetID, token: token)
+                }
+                group.addTask {
+                    await streamer.consumeLive(pid: pid) { [weak self] events in
+                        guard !Task.isCancelled else { return }
+                        await self?.handleUnifiedLiveEvents(
+                            events,
+                            pid: pid,
+                            descriptor: descriptor,
+                            isSingleTarget: isSingleTarget,
+                            token: token
+                        )
+                    }
+                }
             }
         }
         activeTasks.append(unifiedTask)
-
-        publishSnapshot()
     }
 
     private func startDockerContainerStream(
@@ -784,8 +818,36 @@ public actor ProcessLogService {
 
     // MARK: - Ring Buffer & Batching
 
+    private func makeSupervisedEntries(
+        from buffer: LogRingBuffer,
+        startingAt minID: UInt64 = 0,
+        descriptor: ProcessLogTargetDescriptor
+    ) -> [LogEntry] {
+        let retained = buffer.retainedIDs
+        let startID = max(retained.lowerBound, minID)
+        guard startID < retained.upperBound else { return [] }
+        let now = Date()
+        let formattedNow = LogTimestampFormatter.format(now)
+        var batch: [LogEntry] = []
+        batch.reserveCapacity(Int(retained.upperBound - startID))
+        for lineID in startID..<retained.upperBound {
+            batch.append(
+                makeEntry(
+                    timestamp: now,
+                    formattedTimestamp: formattedNow,
+                    source: .supervised,
+                    severity: .default,
+                    message: buffer[lineID: lineID],
+                    descriptor: descriptor
+                )
+            )
+        }
+        return batch
+    }
+
     private func makeEntry(
         timestamp: Date = Date(),
+        formattedTimestamp: String? = nil,
         source: LogSourceKind,
         severity: LogSeverity,
         subsystem: String? = nil,
@@ -795,6 +857,7 @@ public actor ProcessLogService {
     ) -> LogEntry {
         makeEntry(
             timestamp: timestamp,
+            formattedTimestamp: formattedTimestamp,
             source: source,
             severity: severity,
             subsystem: subsystem,
@@ -808,6 +871,7 @@ public actor ProcessLogService {
 
     private func makeEntry(
         timestamp: Date = Date(),
+        formattedTimestamp: String? = nil,
         source: LogSourceKind,
         severity: LogSeverity,
         subsystem: String? = nil,
@@ -822,6 +886,7 @@ public actor ProcessLogService {
         return LogEntry(
             sequence: seq,
             timestamp: timestamp,
+            formattedTimestamp: formattedTimestamp,
             source: source,
             severity: severity,
             subsystem: subsystem,
@@ -890,10 +955,11 @@ public actor ProcessLogService {
                 for row in prepared.dropFirst(skip) { entries.append(row) }
             case let .output(lines, descriptor, timestamp, first):
                 var sequence = first &+ UInt64(skip)
+                let formattedTimestamp = LogTimestampFormatter.format(timestamp)
                 for line in lines.dropFirst(skip) {
-                    entries.append(LogEntry(sequence: sequence, timestamp: timestamp, source: .supervised,
-                                           message: line, targetID: descriptor.targetID,
-                                           serviceLabel: descriptor.serviceLabel, serviceColorIndex: descriptor.colorIndex))
+                    entries.append(LogEntry(sequence: sequence, timestamp: timestamp, formattedTimestamp: formattedTimestamp,
+                                            source: .supervised, message: line, targetID: descriptor.targetID,
+                                            serviceLabel: descriptor.serviceLabel, serviceColorIndex: descriptor.colorIndex))
                     sequence &+= 1
                 }
             }

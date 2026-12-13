@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-CONFIG="${1:-debug}"
+CONFIG="${1:-release}"
 
 swift build --build-system native --disable-sandbox --package-path "$ROOT_DIR" -c "$CONFIG"
 BIN_DIR="$(swift build --build-system native --disable-sandbox --package-path "$ROOT_DIR" -c "$CONFIG" --show-bin-path)"

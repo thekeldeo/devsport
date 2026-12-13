@@ -165,6 +165,7 @@ public struct LogEntry: Identifiable, Equatable, Hashable, Sendable {
     public init(
         sequence: UInt64,
         timestamp: Date = Date(),
+        formattedTimestamp: String? = nil,
         source: LogSourceKind,
         severity: LogSeverity = .default,
         subsystem: String? = nil,
@@ -176,7 +177,7 @@ public struct LogEntry: Identifiable, Equatable, Hashable, Sendable {
     ) {
         self.sequence = sequence
         self.timestamp = timestamp
-        self.formattedTimestamp = LogTimestampFormatter.format(timestamp)
+        self.formattedTimestamp = formattedTimestamp ?? LogTimestampFormatter.format(timestamp)
         self.source = source
         self.severity = severity
         self.subsystem = subsystem

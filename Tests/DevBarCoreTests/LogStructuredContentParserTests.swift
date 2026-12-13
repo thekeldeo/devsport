@@ -205,3 +205,57 @@ import Testing
 
     #expect(LogNoteStructuredContent.parse("Server listening on http://127.0.0.1:3000") == nil)
 }
+
+@Test func structuredContentParserFiltersBracketedTimestampsTagsAndDetectsValidArrays() {
+    let ignoredPrefixes = [
+        "[13/Dec/2026:12:00:00 +0000] GET /api/health 200",
+        "[nodemon] starting `node server.js`",
+        "[2026-12-09] [info] server listening on :3000",
+        "[10:16:24.373] [stdout] [Default] ready",
+        "unmatched { opening brace only",
+        "reversed } before { brace"
+    ]
+    for line in ignoredPrefixes {
+        #expect(!LogStructuredContentParser.mightContainStructuredContent(line), "Expected false for: \(line)")
+        #expect(LogStructuredContentParser.detectBadgeInfo(in: line) == nil)
+    }
+
+    let validArrayLines = [
+        "[1, 2]",
+        #"["a"]"#,
+        #"[{"k":1}]"#,
+        "[]",
+        "[true]",
+        "[false, null]",
+        "prefix [ 42 ]"
+    ]
+    for line in validArrayLines {
+        #expect(LogStructuredContentParser.mightContainStructuredContent(line), "Expected true for: \(line)")
+        #expect(LogStructuredContentParser.detectBadgeInfo(in: line)?.primaryKind == .json, "Expected JSON badge for: \(line)")
+    }
+
+    // Leading JSON at startIndex with SQL inside string reports primaryKind == .json and hasEmbeddedSQL == true
+    let leadingJSON = #"{"query":"SELECT id, name FROM users WHERE active = true"}"#
+    let leadingBadge = LogStructuredContentParser.detectBadgeInfo(in: leadingJSON)
+    #expect(leadingBadge?.primaryKind == .json)
+    #expect(leadingBadge?.hasEmbeddedSQL == true)
+
+    // SQL preceding an embedded JSON payload still detects .sql as primaryKind
+    let sqlBeforeJSON = #"DEBUG SELECT id FROM users WHERE active = true meta={"ok":true}"#
+    let sqlBadge = LogStructuredContentParser.detectBadgeInfo(in: sqlBeforeJSON)
+    #expect(sqlBadge?.primaryKind == .sql)
+}
+
+@Test func structuredContentParserBoundsLargeNestedNonJSONJSObjectDumps() {
+    let nestedUnquoted = String(repeating: "{ a: ", count: 2000) + "1" + String(repeating: " }", count: 2000)
+    let quotedInvalidRepeated = String(repeating: #"{ "k": undefined, "#, count: 500) + String(repeating: " }", count: 500)
+    let oversizedValidLookingPrefix = "{ \"payload\": \"" + String(repeating: "x", count: 300_000) + "\" }"
+
+    let clock = ContinuousClock()
+    let elapsed = clock.measure {
+        #expect(LogStructuredContentParser.detectBadgeInfo(in: nestedUnquoted) == nil)
+        #expect(LogStructuredContentParser.detectBadgeInfo(in: quotedInvalidRepeated) == nil)
+        #expect(LogStructuredContentParser.detectBadgeInfo(in: oversizedValidLookingPrefix) == nil)
+    }
+    #expect(elapsed < .milliseconds(100))
+}
