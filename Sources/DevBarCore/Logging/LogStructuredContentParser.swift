@@ -195,6 +195,24 @@ public enum LogStructuredContentParser {
         detectSQLWithRange(in: message)?.content
     }
 
+    public static func mightContainStructuredContent(_ message: String) -> Bool {
+        guard !message.isEmpty else { return false }
+        var hasBraceOrBracket = false
+        message.utf8.withContiguousStorageIfAvailable { bytes in
+            for byte in bytes where byte == 0x7B || byte == 0x5B {
+                hasBraceOrBracket = true
+                return
+            }
+        } ?? {
+            for byte in message.utf8 where byte == 0x7B || byte == 0x5B {
+                hasBraceOrBracket = true
+                return
+            }
+        }()
+        if hasBraceOrBracket { return true }
+        return sqlStartKeywords.contains { message.range(of: $0, options: .caseInsensitive) != nil }
+    }
+
     public static func detectBadgeInfo(in message: String) -> StructuredLogBadgeInfo? {
         guard !message.isEmpty else { return nil }
 

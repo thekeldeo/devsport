@@ -94,11 +94,16 @@ struct WrappingLayout: Layout {
 
     private func fittedSize(of subview: LayoutSubview, within width: CGFloat) -> CGSize {
         let ideal = subview.sizeThatFits(.unspecified)
-        guard ideal.width > width else { return ideal }
+        guard width.isFinite, width > 0, ideal.width > width else { return ideal }
         return subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        if let proposedWidth = proposal.width, proposedWidth <= 0 {
+            let minRowHeight = subviews.map { $0.sizeThatFits(.unspecified).height }.max() ?? 0
+            return CGSize(width: 0, height: minRowHeight)
+        }
         let maxWidth = proposal.width ?? .infinity
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
@@ -120,14 +125,21 @@ struct WrappingLayout: Layout {
         if currentX > 0 {
             totalWidth = max(totalWidth, currentX - horizontalSpacing)
         }
-        let finalHeight = subviews.isEmpty ? 0 : currentY + rowHeight
+        let finalHeight = currentY + rowHeight
+        let resolvedWidth: CGFloat
+        if let proposedWidth = proposal.width, proposedWidth.isFinite {
+            resolvedWidth = proposedWidth
+        } else {
+            resolvedWidth = totalWidth
+        }
         return CGSize(
-            width: proposal.width ?? totalWidth,
+            width: resolvedWidth,
             height: finalHeight
         )
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty, bounds.width > 0 else { return }
         let maxWidth = bounds.width
         var rows: [[(subview: LayoutSubview, size: CGSize)]] = [[]]
         var rowWidths: [CGFloat] = [0]

@@ -24,11 +24,40 @@ private final class MessageField: NSTextField {
 }
 
 final class NativeLogCell: NSView {
+    private static let messageFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+    private static let headerFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
+    private static let spacerFont = NSFont.systemFont(ofSize: 10)
+    private static let measureParagraph: NSMutableParagraphStyle = {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byCharWrapping
+        return paragraph
+    }()
+    private static let measureAttributes: [NSAttributedString.Key: Any] = [
+        .font: messageFont,
+        .paragraphStyle: measureParagraph
+    ]
+    private static let singleLineHeight: CGFloat = ceil(
+        ("Ag" as NSString).boundingRect(
+            with: NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: measureAttributes
+        ).height
+    )
+    private static let monoCharWidth: CGFloat = ("M" as NSString).size(withAttributes: [.font: messageFont]).width
+    private static let maxCollapsedDisplayCharacters = 2_000
+
+    private static func collapsedDisplayText(for message: String) -> String {
+        guard message.count > maxCollapsedDisplayCharacters else { return message }
+        return String(message.prefix(maxCollapsedDisplayCharacters)) + "… (\(message.count) chars)"
+    }
+
     override var isFlipped: Bool { true }
     private let message = MessageField(wrappingLabelWithString: "")
     private let badge = NSButton(title: "", target: nil, action: nil)
     private let sql = NSButton(title: "SQL", target: nil, action: nil)
     private var header: NSAttributedString?
+    private var headerWidth: CGFloat = 0
+    private var displayText: String = ""
     private var hosted: NSHostingView<ConsoleLogRowView>?
     private var value: ConsoleLogRowView?
     private var pending: Task<Void, Never>?
@@ -40,7 +69,7 @@ final class NativeLogCell: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        message.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        message.font = Self.messageFont
         message.isSelectable = true
         message.maximumNumberOfLines = 0
         message.lineBreakMode = .byCharWrapping
@@ -102,10 +131,10 @@ final class NativeLogCell: NSView {
             let title = NSMutableAttributedString()
             func append(_ label: String, _ color: Color) {
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium),
+                    .font: Self.headerFont,
                     .foregroundColor: NSColor(color)]
                 title.append(NSAttributedString(string: label, attributes: attrs))
-                title.append(NSAttributedString(string: "  ", attributes: [.font: NSFont.systemFont(ofSize: 10)]))
+                title.append(NSAttributedString(string: "  ", attributes: [.font: Self.spacerFont]))
             }
             append(entry.formattedTimestamp, .secondary)
             if row.showServiceBadge, let label = entry.serviceLabel {
@@ -118,54 +147,77 @@ final class NativeLogCell: NSView {
                 append("[\(subsystem)\(entry.category.map { ":\($0)" } ?? "")]", .secondary)
             }
             header = title
-            message.stringValue = entry.message
+            headerWidth = ceil(title.size().width)
+            let collapsedText = Self.collapsedDisplayText(for: entry.message)
+            displayText = collapsedText
+            message.stringValue = collapsedText
             message.textColor = NSColor(entry.severity >= .error ? consoleSeverityColor(entry.severity) : .primary)
             setAccessibilityLabel(title.string)
             let decorations = row.store.logDecorations
             let query = row.searchQuery
             let active = row.activeMessageMatch
-            pending = Task { [weak self] in
-                guard let prepared = try? await decorations.prepare(entry, expanded: false), !Task.isCancelled else { return }
-                let ranges = query.isEmpty ? [] : await Task.detached(priority: .userInitiated) {
-                    LogSearchHighlighter.matchRanges(in: entry.message, query: query).map { NSRange($0, in: entry.message) }
-                }.value
-                guard !Task.isCancelled, let self, self.value?.entry.sequence == entry.sequence else { return }
-                if let badge = prepared.badge {
-                    self.info = badge
-                    self.height = 0
-                    self.refresh?()
-                }
-                if !ranges.isEmpty {
-                    let text = NSMutableAttributedString(attributedString: self.message.attributedStringValue)
-                    for (i, range) in ranges.enumerated() {
-                        text.addAttribute(.backgroundColor, value: NSColor(i == active ?
-                            LogSearchHighlighter.defaultActiveBackground : LogSearchHighlighter.defaultMatchBackground), range: range)
+            let mightHaveStructure = LogStructuredContentParser.mightContainStructuredContent(entry.message)
+            if !query.isEmpty || mightHaveStructure {
+                pending = Task { [weak self] in
+                    let prepared = mightHaveStructure ? (try? await decorations.prepare(entry, expanded: false)) : nil
+                    guard !Task.isCancelled else { return }
+                    let ranges = query.isEmpty ? [] : await Task.detached(priority: .userInitiated) {
+                        LogSearchHighlighter.matchRanges(in: collapsedText, query: query).map { NSRange($0, in: collapsedText) }
+                    }.value
+                    guard !Task.isCancelled, let self, self.value?.entry.sequence == entry.sequence else { return }
+                    if let badge = prepared?.badge {
+                        self.info = badge
+                        self.height = 0
+                        self.refresh?()
                     }
-                    self.message.attributedStringValue = text
+                    if !ranges.isEmpty {
+                        let text = NSMutableAttributedString(attributedString: self.message.attributedStringValue)
+                        for (i, range) in ranges.enumerated() {
+                            text.addAttribute(.backgroundColor, value: NSColor(i == active ?
+                                LogSearchHighlighter.defaultActiveBackground : LogSearchHighlighter.defaultMatchBackground), range: range)
+                        }
+                        self.message.attributedStringValue = text
+                    }
                 }
             }
         }
         badge.isHidden = info == nil
         sql.isHidden = info?.hasEmbeddedSQL != true
         let reserved: CGFloat = badge.isHidden ? 0 : (sql.isHidden ? 56 : 104)
-        let headerWidth = min(ceil(header?.size().width ?? 0), max(0, width - reserved - 90))
+        let fullHeaderWidth = headerWidth
+        let inline = width >= fullHeaderWidth + reserved + 12 + LogRowMetrics.minimumInlineMessageWidth
         badge.title = info?.primaryKind.pillLabel ?? ""
-        badge.frame = NSRect(x: headerWidth+5, y: 0, width: 52, height: 20)
-        sql.frame = NSRect(x: headerWidth+58, y: 0, width: 44, height: 20)
-        messageX = 6 + reserved + headerWidth
-        let available = max(30, width - messageX - 6)
-        height = max(20, measure(entry.message, width: available) + 4)
-        message.frame = NSRect(x: messageX, y: 2, width: available, height: height-4)
+        if inline {
+            let headerWidth = fullHeaderWidth
+            badge.frame = NSRect(x: headerWidth + 5, y: 0, width: 52, height: 20)
+            sql.frame = NSRect(x: headerWidth + 58, y: 0, width: 44, height: 20)
+            messageX = 6 + reserved + headerWidth
+            let available = max(30, width - messageX - 6)
+            height = max(20, measure(displayText, width: available) + 4)
+            message.frame = NSRect(x: messageX, y: 2, width: available, height: height - 4)
+        } else {
+            let headerWidth = min(fullHeaderWidth, max(0, width - reserved - 10))
+            badge.frame = NSRect(x: headerWidth + 5, y: 0, width: 52, height: 20)
+            sql.frame = NSRect(x: headerWidth + 58, y: 0, width: 44, height: 20)
+            messageX = 5
+            let available = max(30, width - 10)
+            let messageHeight = measure(displayText, width: available)
+            height = 22 + messageHeight + 4
+            message.frame = NSRect(x: messageX, y: 22, width: available, height: messageHeight)
+        }
         needsDisplay = true
         return height
     }
 
     private func measure(_ text: String, width: CGFloat) -> CGFloat {
-        let font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byCharWrapping
-        return ceil((text as NSString).boundingRect(with: NSSize(width: max(1,width-6), height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font, .paragraphStyle: paragraph]).height)
+        if text.isEmpty { return Self.singleLineHeight }
+        let usableWidth = max(1, width - 8)
+        if text.utf8.allSatisfy({ $0 >= 32 && $0 < 127 }) &&
+            CGFloat(text.utf8.count) * Self.monoCharWidth <= usableWidth {
+            return Self.singleLineHeight
+        }
+        return ceil((text as NSString).boundingRect(with: NSSize(width: max(1, width - 6), height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: Self.measureAttributes).height)
     }
 
     override func draw(_ dirtyRect: NSRect) {

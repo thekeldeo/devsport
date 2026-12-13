@@ -2048,7 +2048,7 @@ private struct ConsoleFilterToolbarView: View {
                     } label: {
                         Label("Copy for AI", systemImage: "doc.on.clipboard")
                     }
-                    .disabled(!store.hasDisplayedRows && store.selectedLogTargets.isEmpty)
+                    .disabled(!store.hasDisplayedRows && store.logMetadata.targets.isEmpty)
 
                     Divider()
 
@@ -2115,11 +2115,22 @@ private struct ConsoleLogStreamView: View {
         let showServiceBadge = store.logMetadata.targets.count > 1
 
         if LogViewport.enabled && !entries.isEmpty {
-            LogViewport(store: store, entries: entries, showService: showServiceBadge,
+            LogViewport(store: store, sessionID: store.logMetadata.sessionID, entries: entries, showService: showServiceBadge,
                         query: trimmedQuery, active: searchIndex.activeLocation(at: store.activeSearchMatchIndex),
                         selection: store.selectedLogEntryIDs, expanded: store.expandedStructuredViewModes,
                         paused: store.isLogTailPaused, findToken: store.searchScrollRequestToken)
                 .background(Color(nsColor: .textBackgroundColor))
+        } else if LogViewport.enabled {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(!store.hasLogEntries
+                     ? "Waiting for log entries..."
+                     : "No log entries match the current filters.")
+                    .font(.callout.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(16)
+            .background(Color(nsColor: .textBackgroundColor))
         } else {
             swiftList(entries: store.displayedLogEntries, trimmedQuery: trimmedQuery, searchIndex: searchIndex, showServiceBadge: showServiceBadge)
         }
@@ -2323,16 +2334,20 @@ private struct LogLineLayout: Layout {
         let header = inline ? ideal : metadata.sizeThatFits(ProposedViewSize(width: width, height: nil))
         let x = inline ? header.width + 8 : 0
         let y = inline ? 0 : header.height + 2
-        let messageSize = message.sizeThatFits(ProposedViewSize(width: width - x, height: nil))
+        let messageWidth = max(0, width - x)
+        let messageSize = message.sizeThatFits(ProposedViewSize(width: messageWidth, height: nil))
         return (
             CGRect(origin: .zero, size: header),
-            CGRect(x: x, y: y, width: width - x, height: messageSize.height)
+            CGRect(x: x, y: y, width: messageWidth, height: messageSize.height)
         )
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count >= 2 else { return .zero }
         guard let width = proposal.width, width.isFinite else {
-            return CGSize(width: LogRowMetrics.minimumInlineMessageWidth, height: 0)
+            let meta = subviews[0].sizeThatFits(.unspecified)
+            let msg = subviews[1].sizeThatFits(.unspecified)
+            return CGSize(width: meta.width + 8 + msg.width, height: max(meta.height, msg.height))
         }
         guard width > 0 else { return .zero }
         let row = frames(width: width, subviews: subviews)
@@ -2340,6 +2355,7 @@ private struct LogLineLayout: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count >= 2, bounds.width > 0 else { return }
         let row = frames(width: bounds.width, subviews: subviews)
         subviews[0].place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(row.metadata.size))
         subviews[1].place(at: CGPoint(x: bounds.minX + row.message.minX, y: bounds.minY + row.message.minY),

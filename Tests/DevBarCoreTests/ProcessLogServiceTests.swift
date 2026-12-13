@@ -636,7 +636,11 @@ private struct StubProcessTreePortProbe: PortProbing {
                                     logBuffer: LogRingBuffer(lines: ["mixed"]))
     await service.selectTargets([descriptor], supervisedProcesses: [wrapper])
     await service.notifySupervisedProcesses([wrapper])
-    #expect(await service.currentSnapshot().entries.isEmpty)
+    let wrapperSnapshot = await service.currentSnapshot()
+    #expect(wrapperSnapshot.activeSources == [.supervised])
+    #expect(wrapperSnapshot.entries.map(\.message) == ["mixed"])
+    #expect(wrapperSnapshot.statusMessages.isEmpty)
+    #expect(!unified.hasContinuation(forPID: 70))
     let proc = SupervisedProcess(workspacePath: "/tmp", command: "npm run build", pid: 70, state: .running,
                                  logBuffer: LogRingBuffer(lines: ["build"]))
     await service.selectTargets([descriptor], supervisedProcesses: [proc])

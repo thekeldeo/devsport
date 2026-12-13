@@ -172,10 +172,10 @@ public final class RuntimeStore {
     public private(set) var currentPollInterval: TimeInterval
     public private(set) var refreshCount: Int = 0
 
-    public private(set) var repositories: [WorkspaceRepo] = []
-    public private(set) var hostPorts: [ListeningPort] = []
-    public private(set) var composePorts: [ListeningPort] = []
-    public private(set) var activeComposeStacks: [ComposeStack] = []
+    public private(set) var repositories: [WorkspaceRepo] = [] { didSet { consoleSidebarVersion &+= 1 } }
+    public private(set) var hostPorts: [ListeningPort] = [] { didSet { consoleSidebarVersion &+= 1 } }
+    public private(set) var composePorts: [ListeningPort] = [] { didSet { consoleSidebarVersion &+= 1 } }
+    public private(set) var activeComposeStacks: [ComposeStack] = [] { didSet { consoleSidebarVersion &+= 1 } }
     public private(set) var supervisedProcesses: [SupervisedProcess] = [] {
         didSet {
             // The console sidebar only needs process identity and lifecycle.
@@ -189,9 +189,9 @@ public final class RuntimeStore {
             if sidebarSupervisors != active { sidebarSupervisors = active }
         }
     }
-    private var sidebarSupervisors = [SupervisedProcess]()
-    public private(set) var allProcesses: [SystemProcess] = []
-    public private(set) var isDockerDaemonOnline: Bool = true
+    private var sidebarSupervisors = [SupervisedProcess]() { didSet { consoleSidebarVersion &+= 1 } }
+    public private(set) var allProcesses: [SystemProcess] = [] { didSet { consoleSidebarVersion &+= 1 } }
+    public private(set) var isDockerDaemonOnline: Bool = true { didSet { consoleSidebarVersion &+= 1 } }
     public private(set) var busyStackIDs: Set<String> = []
     public private(set) var busyPortIDs: Set<String> = []
     public private(set) var busySavedProjectIDs: Set<UUID> = []
@@ -246,10 +246,12 @@ public final class RuntimeStore {
             syncLogTargetsIfNeeded(resetUIState: selectedConsoleTarget != oldValue)
         }
     }
-    public var consoleTab: RuntimeTab = .dev
-    public var consoleSearchQuery: String = ""
-    public var consoleSortOrder: ConsoleSortOrder = .firstSeen
-    public var showIgnoredConsoleItems: Bool = false
+    private var consoleSidebarVersion: UInt64 = 0
+    @ObservationIgnored private var cachedConsoleLayout: (version: UInt64, value: (projects: [RuntimeGroup], other: [RuntimeGroup]))?
+    public var consoleTab: RuntimeTab = .dev { didSet { consoleSidebarVersion &+= 1 } }
+    public var consoleSearchQuery: String = "" { didSet { consoleSidebarVersion &+= 1 } }
+    public var consoleSortOrder: ConsoleSortOrder = .firstSeen { didSet { consoleSidebarVersion &+= 1 } }
+    public var showIgnoredConsoleItems: Bool = false { didSet { consoleSidebarVersion &+= 1 } }
     public var consoleDropTargetedProjectID: UUID? = nil
     public var consoleDropTargetedProcessID: UUID? = nil
 
@@ -356,7 +358,7 @@ public final class RuntimeStore {
 
     public var onOpenConsoleWindow: (@MainActor () -> Void)?
 
-    public private(set) var preferences: AppPreferences
+    public private(set) var preferences: AppPreferences { didSet { consoleSidebarVersion &+= 1 } }
     public private(set) var installedTools: [ExternalToolApp] = []
     public private(set) var installedAICLIs: [InstalledAIAgentCLI] = []
 
@@ -422,7 +424,7 @@ public final class RuntimeStore {
             portProbe: portProbe,
             supervisor: resolvedSupervisor,
             // The legacy list still diffs retained history on every update.
-            flushInterval: ProcessInfo.processInfo.environment["DEVBAR_LOG_VIEW"] == "paged" ? 0.033 : 0.1
+            flushInterval: ProcessInfo.processInfo.environment["DEVBAR_LOG_VIEW"] == "swift" ? 0.1 : 0.033
         )
         self.toolLauncher = toolLauncher
         self.loginItemManager = loginItemManager
@@ -2665,6 +2667,10 @@ public final class RuntimeStore {
     }
 
     public var consoleRuntimeLayout: (projects: [RuntimeGroup], other: [RuntimeGroup]) {
+        let version = consoleSidebarVersion
+        if let cached = cachedConsoleLayout, cached.version == version {
+            return cached.value
+        }
         ConsoleTrace.event("LayoutBegin")
         defer { ConsoleTrace.event("LayoutEnd") }
         let ownedPIDs = savedProjectOwnedPIDs()
@@ -2673,30 +2679,36 @@ public final class RuntimeStore {
         let visibleContainers: [ConsoleSidebarContainerItem] = consoleTab == .docker
             ? (showIgnoredConsoleItems ? allConsoleContainers : allConsoleContainers.filter { !isIgnored($0) })
             : []
-        guard !visibleProcesses.isEmpty || !visibleContainers.isEmpty else { return ([], []) }
-        let base = buildRuntimeLayout(
-            processes: visibleProcesses,
-            containers: visibleContainers,
-            includePorts: false
-        )
-        let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let result: (projects: [RuntimeGroup], other: [RuntimeGroup])
+        if visibleProcesses.isEmpty && visibleContainers.isEmpty {
+            result = ([], [])
+        } else {
+            let base = buildRuntimeLayout(
+                processes: visibleProcesses,
+                containers: visibleContainers,
+                includePorts: false
+            )
+            let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        func filterGroup(_ group: RuntimeGroup) -> RuntimeGroup? {
-            var filtered = group
-            if !trimmed.isEmpty {
-                filtered.processes = group.processes.filter { Self.process($0, matchesQuery: trimmed) }
-                filtered.containers = group.containers.filter { Self.container($0, matchesQuery: trimmed) }
+            func filterGroup(_ group: RuntimeGroup) -> RuntimeGroup? {
+                var filtered = group
+                if !trimmed.isEmpty {
+                    filtered.processes = group.processes.filter { Self.process($0, matchesQuery: trimmed) }
+                    filtered.containers = group.containers.filter { Self.container($0, matchesQuery: trimmed) }
+                }
+                guard !filtered.processes.isEmpty || !filtered.containers.isEmpty else {
+                    return nil
+                }
+                return filtered
             }
-            guard !filtered.processes.isEmpty || !filtered.containers.isEmpty else {
-                return nil
-            }
-            return filtered
+
+            result = (
+                projects: base.projects.compactMap(filterGroup),
+                other: base.other.compactMap(filterGroup)
+            )
         }
-
-        return (
-            projects: base.projects.compactMap(filterGroup),
-            other: base.other.compactMap(filterGroup)
-        )
+        cachedConsoleLayout = (version, result)
+        return result
     }
 
     // MARK: - Group Expansion State

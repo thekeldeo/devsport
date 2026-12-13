@@ -22,6 +22,7 @@ private final class SnapshotEntries: Sendable, Equatable {
 public struct ProcessLogSessionSnapshot: Equatable, Sendable {
     // Identifies the selection even when reopening the same PID.
     var requestID: UUID?
+    public var sessionID: UUID? { requestID }
     var clearEpoch: UInt64 = 0
     public var target: ConsoleTarget?
     public var targets: [ProcessLogTargetDescriptor]
@@ -345,7 +346,6 @@ public actor ProcessLogService {
             guard let proc = matched else { continue }
 
             if tracked == nil {
-                guard !descriptor.stdoutOnly || ProcessTreeResolver.usesNodeStdout(proc.command) else { continue }
                 trackedSupervisedByTargetID[descriptor.targetID] = (
                     supervisedID: proc.id, startedAt: proc.startedAt,
                     totalAppended: proc.logBuffer.totalAppendedCount
@@ -456,15 +456,10 @@ public actor ProcessLogService {
         }
 
         var resolvedDescriptor = descriptor
-        if let proc = matchedSupervised {
-            if ProcessTreeResolver.usesNodeStdout(proc.command) {
-                resolvedDescriptor.stdoutOnly = true
-                if let index = currentTargets.firstIndex(where: { $0.id == resolvedDescriptor.id }) {
-                    currentTargets[index] = resolvedDescriptor
-                }
-            } else if resolvedDescriptor.stdoutOnly {
-                // An arbitrary ancestor may already have merged stdout and stderr.
-                matchedSupervised = nil
+        if let proc = matchedSupervised, ProcessTreeResolver.usesNodeStdout(proc.command) {
+            resolvedDescriptor.stdoutOnly = true
+            if let index = currentTargets.firstIndex(where: { $0.id == resolvedDescriptor.id }) {
+                currentTargets[index] = resolvedDescriptor
             }
         }
         let descriptor = resolvedDescriptor
@@ -540,7 +535,7 @@ public actor ProcessLogService {
         }
 
         let hasDirectProcessSource = (matchedSupervised != nil) || !inspection.readableLogFilePaths.isEmpty
-        guard !descriptor.stdoutOnly && (includeUnifiedLog || !hasDirectProcessSource) else {
+        guard !descriptor.stdoutOnly && (includeUnifiedLog || (isSingleTarget && !hasDirectProcessSource)) else {
             publishSnapshot()
             return
         }

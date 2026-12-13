@@ -1,16 +1,28 @@
 import Foundation
+import os
 
 public enum CanonicalPath {
+    private static let cache = OSAllocatedUnfairLock(initialState: [String: String]())
+
     public static func resolve(_ rawPath: String) -> String {
+        if let cached = cache.withLock({ $0[rawPath] }) {
+            return cached
+        }
         let expanded = (rawPath as NSString).expandingTildeInPath
         let resolved = URL(fileURLWithPath: expanded)
             .resolvingSymlinksInPath()
             .standardizedFileURL
             .path
-        if resolved.count > 1 && resolved.hasSuffix("/") {
-            return String(resolved.dropLast())
+        let normalized = (resolved.count > 1 && resolved.hasSuffix("/"))
+            ? String(resolved.dropLast())
+            : resolved
+        cache.withLock { map in
+            if map.count >= 4096 {
+                map.removeAll(keepingCapacity: true)
+            }
+            map[rawPath] = normalized
         }
-        return resolved
+        return normalized
     }
 }
 

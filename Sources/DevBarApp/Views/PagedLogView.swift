@@ -6,7 +6,7 @@ import SwiftUI
 /// by logical position so removing the retained prefix never shifts survivors.
 struct LogHeightMap {
     private static let width = 128
-    private static let estimate: CGFloat = 48
+    private static let estimate: CGFloat = 24
     private struct Page {
         var corrections: [Int: CGFloat] = [:]
         var sum: CGFloat = 0
@@ -30,8 +30,13 @@ struct LogHeightMap {
     mutating func measure(_ row: Int, height: CGFloat) {
         let slot = row + origin
         let page = slot / Self.width
-        var value = pages[page] ?? Page()
         let extra = height - Self.estimate
+        if let existing = pages[page]?.corrections[slot] {
+            if existing == extra { return }
+        } else if extra == 0 {
+            return
+        }
+        var value = pages[page] ?? Page()
         value.sum += extra - (value.corrections.updateValue(extra, forKey: slot) ?? 0)
         pages[page] = value
     }
@@ -77,6 +82,7 @@ final class PagedLogView: NSScrollView {
     override var acceptsFirstResponder: Bool { true }
 
     var anchor: (id: UInt64, offset: CGFloat) {
+        guard !rows.isEmpty else { return (0, 0) }
         let index = heights.row(at: contentView.bounds.minY)
         return (rows[index].sequence, contentView.bounds.minY - heights.y(index))
     }
@@ -122,20 +128,64 @@ final class PagedLogView: NSScrollView {
 
     @objc private func moved() {
         guard !updating, measuredSize == contentSize else { return }
-        if !state.paused { follows = canvas.frame.height - contentView.bounds.maxY < 2 }
+        if !state.paused {
+            let distanceFromBottom = canvas.frame.height - contentView.bounds.maxY
+            follows = follows ? distanceFromBottom <= 0.5 : distanceFromBottom < 4
+        }
         update(anchor: anchor)
     }
 
     func apply(_ next: LogViewport) {
-        let saved = anchor
         let old = rows
         let new = next.entries
-        let drop = old.lowerBound(new[0].sequence)
-        let overlap = old.count - drop
-        if overlap > 0 && overlap <= new.count && old[drop].sequence == new[0].sequence &&
-            new[overlap-1].sequence == old.last?.sequence && state.query == next.query {
-            heights.roll(drop: drop, count: new.count)
-        } else { heights.reset(count: new.count) }
+        if new.isEmpty {
+            for cell in cells.values {
+                cell.recycle()
+                spare.append(cell)
+            }
+            cells.removeAll(keepingCapacity: true)
+            heights.reset(count: 0)
+            follows = !next.paused
+            lastSeen = nil
+            state = next
+            if canvas.frame.size != contentSize {
+                canvas.setFrameSize(contentSize)
+            }
+            latest.isHidden = true
+            return
+        }
+        if state.sessionID == next.sessionID &&
+            old.count == new.count &&
+            old.first?.sequence == new.first?.sequence &&
+            old.last?.sequence == new.last?.sequence &&
+            state.showService == next.showService &&
+            state.query == next.query &&
+            state.active == next.active &&
+            state.selection == next.selection &&
+            state.expanded == next.expanded &&
+            state.paused == next.paused &&
+            state.findToken == next.findToken {
+            state = next
+            return
+        }
+        let sessionChanged = state.sessionID != next.sessionID
+        let saved: (id: UInt64, offset: CGFloat)? = sessionChanged ? nil : anchor
+        if !sessionChanged && !old.isEmpty {
+            let drop = old.lowerBound(new[0].sequence)
+            let overlap = old.count - drop
+            if overlap > 0 && overlap <= new.count && old[drop].sequence == new[0].sequence &&
+                new[overlap - 1].sequence == old.last?.sequence && state.query == next.query {
+                heights.roll(drop: drop, count: new.count)
+            } else {
+                heights.reset(count: new.count)
+            }
+        } else {
+            heights.reset(count: new.count)
+        }
+        if sessionChanged {
+            follows = !next.paused
+            lastSeen = nil
+        }
         if state.paused && !next.paused { follows = true }
         let find = state.findToken != next.findToken ? next.store.searchScrollTargetSequence : nil
         if find != nil { follows = false }
@@ -220,14 +270,23 @@ final class PagedLogView: NSScrollView {
         }
         var y = heights.y(first)
         for (_, cell, h) in measured {
-            cell.frame = NSRect(x: 6, y: y, width: width-12, height: h)
+            let targetFrame = NSRect(x: 6, y: y, width: width - 12, height: h)
+            if cell.frame != targetFrame {
+                cell.frame = targetFrame
+            }
             y += h + 2
         }
-        canvas.setFrameSize(NSSize(width: width, height: max(height, heights.y(rows.count))))
+        let nextCanvasSize = NSSize(width: width, height: max(height, heights.y(rows.count)))
+        if canvas.frame.size != nextCanvasSize {
+            canvas.setFrameSize(nextCanvasSize)
+        }
         let bottom = max(0, canvas.frame.height - height)
         let wanted = tail ? bottom : heights.y(target) + (find == nil ? offset : -height / 2)
-        contentView.scroll(to: NSPoint(x: 0, y: min(bottom, max(0, wanted))))
-        reflectScrolledClipView(contentView)
+        let clampedWanted = min(bottom, max(0, wanted))
+        if find != nil || abs(contentView.bounds.minY - clampedWanted) > 0.5 {
+            contentView.scroll(to: NSPoint(x: 0, y: clampedWanted))
+            reflectScrolledClipView(contentView)
+        }
         latest.isHidden = tail
         if tail { lastSeen = rows.last?.sequence }
         else {
