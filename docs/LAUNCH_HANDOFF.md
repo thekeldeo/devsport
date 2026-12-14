@@ -100,7 +100,7 @@ Confirm the following files exist and render cleanly in `../porthole-website` be
 ### 3.1 Rename GitHub repository (`thekeldeo/dev-bar` → `thekeldeo/porthole`)
 
 1. In GitHub **Settings → General → Repository name**, rename `dev-bar` to `porthole` (GitHub keeps redirects from `thekeldeo/dev-bar`, while new links in `README.md`, `packaging/homebrew/Casks/porthole.rb`, and `porthole-website` point to `https://github.com/thekeldeo/porthole`).
-2. Set repository website to `https://porthole.app`, description to `Localhost port & live log console for macOS`, and topics (`macos`, `swift`, `swiftui`, `localhost`, `developer-tools`, `docker`, `logs`).
+2. Set repository website to `https://porthole.app`, description to `Localhost Port & Log Console for macOS`, and topics (`macos`, `swift`, `swiftui`, `localhost`, `developer-tools`, `menubar-app`, `claude-code`, `git-worktree`, `docker`, `mprocs`, `logs`).
 3. Update local git remotes if needed:
    ```bash
    git remote set-url origin https://github.com/thekeldeo/porthole.git

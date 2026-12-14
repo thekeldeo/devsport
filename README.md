@@ -6,9 +6,9 @@
 [![Latest Release](https://img.shields.io/github/v/release/thekeldeo/porthole?style=flat-square&label=Latest%20Release)](https://github.com/thekeldeo/porthole/releases)
 [![Homebrew](https://img.shields.io/badge/Homebrew-thekeldeo%2Ftap%2Fporthole-FBB040?style=flat-square&logo=homebrew&logoColor=white)](packaging/homebrew/Casks/porthole.rb)
 
-Porthole is a native macOS app and menu bar utility for local development. See which process owns a port, find the Git worktree or project it belongs to, open its live logs, inspect Docker databases, and save running processes so you can launch them again later.
+**Mission control for localhost on macOS.** Porthole is a native Swift 6 menu bar utility and live log console (~4.4 MB DMG, zero Electron) that groups listening ports by Git worktree, auto-detects 25+ local and Docker/OrbStack databases, formats JSON/SQL/stack traces inline, exports clean Markdown context to AI coding agents, and saves running servers into 1-click `mprocs.yaml` stacks.
 
-Website: [porthole.app](https://porthole.app) · Releases: [github.com/thekeldeo/porthole/releases](https://github.com/thekeldeo/porthole/releases)
+100% local · Zero telemetry · No `sudo` or Full Disk Access · [porthole.app](https://porthole.app) · [Releases](https://github.com/thekeldeo/porthole/releases)
 
 ![Porthole demo — menu bar worktree ports, live console logs, and AI export](docs/media/demo-v0.1.0.gif)
 
@@ -16,28 +16,31 @@ Website: [porthole.app](https://porthole.app) · Releases: [github.com/thekeldeo
 
 ### Homebrew (recommended)
 
+For current staged pre-notarization releases (avoids macOS Gatekeeper quarantine on first launch):
+
+```bash
+brew install --cask --no-quarantine thekeldeo/tap/porthole
+```
+
+Once Apple Developer ID notarization is enabled on releases (and after graduating to official `homebrew/homebrew-cask`), standard installation works without `--no-quarantine`:
+
 ```bash
 brew install --cask thekeldeo/tap/porthole
 ```
 
-> **Note for staged pre-notarization builds:** Before Apple Developer ID notarization is enabled on a release, Homebrew/macOS Gatekeeper may quarantine the first launch. Install with `--no-quarantine`:
->
-> ```bash
-> brew install --cask --no-quarantine thekeldeo/tap/porthole
-> ```
-
 ### Direct DMG Download
 
-1. Download the latest `Porthole.dmg` from [GitHub Releases](https://github.com/thekeldeo/porthole/releases/latest) (or verify checksums against `SHA256SUMS.txt`).
+1. Download the latest `Porthole.dmg` from [GitHub Releases](https://github.com/thekeldeo/porthole/releases/latest) (checksums in `SHA256SUMS.txt`).
 2. Drag **Porthole.app** into **Applications**.
 3. If macOS Gatekeeper warns on an ad-hoc / pre-notarized build, right-click **Porthole.app** → **Open**, or run:
    ```bash
    xattr -dr com.apple.quarantine /Applications/Porthole.app
    ```
+4. Prefer compiling locally? [Build from source](#build-test-and-run) in one command.
 
 ## Screenshots
 
-| Menu bar & Git worktrees | Databases tab (Postgres & Redis) |
+| Menu bar & Git worktrees | Databases tab (25+ engines) |
 | --- | --- |
 | ![Menu bar grouped by Git worktree](docs/media/shot-menubar-worktrees.png) | ![Databases tab showing Postgres and Redis](docs/media/shot-databases-tab.png) |
 
@@ -45,27 +48,31 @@ brew install --cask thekeldeo/tap/porthole
 | --- | --- |
 | ![Porthole Console streaming live logs](docs/media/shot-console-live-logs.png) | ![Notes editor and Copy for AI bundle](docs/media/shot-notes-ai-export.png) |
 
-| Saved Projects & Docker Compose | |
-| --- | --- |
-| ![Saved Projects and Docker Compose stacks](docs/media/shot-saved-projects-docker.png) | |
+**Saved Projects & Docker Compose**
+
+![Saved Projects and Docker Compose stacks](docs/media/shot-saved-projects-docker.png)
 
 ## Save a process from an active port
 
 1. In the Porthole menu bar, find your server under **Dev** and click **Logs** to open it in **Porthole Console**. If the console is already open, search its process list by port number.
-2. Right-click the live process in the console sidebar and choose **Create Project from Selection…**. Select multiple live processes first if you want to save them together.
+2. Right-click the live process in the console sidebar and choose **Create Project from Selection...**. Select multiple live processes first if you want to save them together.
 3. Review the project name and each process's prefilled command, working directory, and port. For example, a Vite server on port 5173 can become a saved process with `npm run dev` as its launch command. Fill in any missing details, then click **Save**.
 
 To save the process in an existing project, use **Add to Project** from the same menu. Saved projects are available in the console and in the menu bar's **Dev** tab. You can start, stop, or restart individual saved processes, or start and stop the whole project together.
 
 ## Features
 
-- **Local ports and worktrees.** See listening TCP ports grouped by repository, Git worktree or branch, or project folder. Open the associated folder in your editor, Terminal, or Finder. Stop or restart a local server from the menu bar.
-- **Docker Compose & databases.** Inspect Compose stacks and their services, browse detected Postgres/Redis instances in the **DB** tab, and open live container logs in the console.
-- **Process console.** Find running macOS processes by PID, name, command, path, or port. Filter the process list and sort by CPU, memory, name, or PID. The menu bar stays available when the console window is closed.
-- **Live logs.** Read output from processes launched by Porthole, Docker containers, readable log files, and macOS Unified Logging. Filter log entries by text, severity, or source, pause auto-scroll, and copy entries.
-- **Log inspection and export.** Expand JSON and SQL in log entries and copy selected lines, errors, or raw messages. Use **Copy for AI** to share log context or open it with an installed Claude Code, Codex, Gemini CLI, or OpenCode.
-- **Reusable projects.** Create a project from scratch or from live processes. Edit the saved launch commands, working directories, and ports in the project editor. Import or export project configurations as `mprocs.yaml`.
-- **Settings.** Choose watched workspace folders, set your preferred editor and terminal, toggle Porthole attribution on exported files, and start Porthole at login.
+- **Local ports and Git worktrees.** See listening TCP ports grouped by repository, Git worktree or branch, or project folder. Open the associated folder in your editor, Terminal, or Finder, and stop or restart local servers from the menu bar.
+- **Docker Compose & 25+ databases.** Inspect Compose stacks and their services, browse auto-detected host, Docker, and OrbStack databases (`PostgreSQL`, `MySQL`, `MariaDB`, `Redis`, `Valkey`, `MongoDB`, `ClickHouse`, `Qdrant`, `Meilisearch`, `DuckDB`, and more) in the **DB** tab, and stream container logs in the console.
+- **Process console & resource sorting.** Find running macOS processes by PID, name, command, path, or port. Filter the sidebar and sort by CPU, memory, name, or PID to spot forgotten background servers. The menu bar stays active when the console window is closed.
+- **Live logs.** Read output from supervised processes, Docker containers, readable log files, and macOS Unified Logging. Filter by text, severity, or source, pause auto-scroll, and copy entries.
+- **Inline formatting & Copy for AI.** Expand and highlight JSON, SQL, Prisma/TypeORM/Mongoose/Sequelize queries, and stack traces inline. Use **Copy for AI** or **Export to AI…** to copy clean Markdown context or open it directly in Claude Code, Codex, Gemini CLI, or OpenCode.
+- **Reusable projects (`mprocs.yaml`).** Create a project from scratch or from live processes, edit launch commands and ports in the project editor, and import or export `mprocs.yaml` configs for 1-click **Start All** stacks.
+- **Settings.** Choose watched workspace folders, set your preferred IDE and terminal, toggle optional Porthole attribution on exported files, and start Porthole at login.
+
+### Privacy & permissions
+
+Porthole runs 100% locally with zero telemetry or outbound network requests. It inspects user-owned listening TCP sockets, working directories, command lines, and CPU/RAM using standard macOS `libproc` (`proc_pidinfo`) and `sysctl` APIs—requiring **no `sudo`**, **no kernel extensions**, and **no Full Disk Access**. AppleEvents permission is requested only if you launch commands in `Terminal` or `iTerm2` via **Open in Terminal** or **Export to AI…**.
 
 ### Notes editor
 
