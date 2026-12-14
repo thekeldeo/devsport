@@ -10,7 +10,7 @@ fi
 INPUT="$1"
 VERSION="${2:-0.1.0}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-OUT_DIR="$ROOT_DIR/website/public/media"
+OUT_DIR="${3:-$ROOT_DIR/../porthole-website/public/media}"
 
 if ! command -v ffmpeg >/dev/null 2>&1; then
   echo "ffmpeg is required. Install it with: brew install ffmpeg" >&2
