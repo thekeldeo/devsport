@@ -36,8 +36,8 @@ struct ProcessConsoleWindowView: View {
             noteSession.close(in: store.documents)
             store.setConsoleWindowOpen(false)
         }
-        .sheet(item: $store.activeSavedProjectDraft) { _ in
-            SavedProjectEditorView(store: store)
+        .sheet(item: $store.activeSavedProjectDraft) { initialDraft in
+            SavedProjectEditorView(store: store, initialDraft: initialDraft)
         }
     }
 
@@ -136,6 +136,7 @@ struct ProcessConsoleWindowView: View {
         state: SavedProjectProcessRuntimeState
     ) -> some View {
         let proc = state.process
+        let displayName = project.displayLabel(for: proc)
         let displayState = store.displayState(forSavedProcess: state)
         let isBusy = store.busySavedProcessIDs.contains(proc.id)
         let retainedLines = state.supervisedProcess?.logLines ?? []
@@ -154,7 +155,7 @@ struct ProcessConsoleWindowView: View {
                             size: 20,
                             isDimmed: !state.isRunning && !displayState.isTransitioning
                         )
-                        Text(proc.name)
+                        Text(displayName)
                             .font(.title3.bold())
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -185,13 +186,17 @@ struct ProcessConsoleWindowView: View {
                         if isBusy {
                             RuntimeStatus(state: .starting, showTransitionLabel: true)
                         } else {
-                            Button("Start") {
+                            Button {
                                 Task { await store.startSavedProcess(proc) }
+                            } label: {
+                                Label("Start", systemImage: "play.fill")
                             }
                             .buttonStyle(.borderedProminent)
+                            .tint(.green)
                             .controlSize(.small)
                             .disabled(!canStart)
                             .pointingHandOnHover(canStart)
+                            .help("Start \(project.displayLabel(for: proc))")
                         }
                     }
 
@@ -201,6 +206,7 @@ struct ProcessConsoleWindowView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .pointingHandOnHover()
+                    .help("Edit command, folder, and port for \(proc.name)")
 
                     Button("Edit Project...") {
                         store.openEditProject(id: project.id)
@@ -208,6 +214,7 @@ struct ProcessConsoleWindowView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .pointingHandOnHover()
+                    .help("Edit processes in \(project.name)")
 
                     Menu("Project Actions") {
                         savedProjectFileActions(
@@ -218,14 +225,18 @@ struct ProcessConsoleWindowView: View {
                     .menuStyle(.borderedButton)
                     .controlSize(.small)
                     .pointingHandOnHover()
+                    .help("Export or delete \(project.name)")
 
-                    Button("Remove from Project") {
+                    Button {
                         store.removeSavedProcesses([.savedProcess(projectID: project.id, processID: proc.id)])
+                    } label: {
+                        Label("Remove from Project", systemImage: "trash")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .tint(.red)
                     .pointingHandOnHover()
+                    .help("Remove \(project.displayLabel(for: proc)) from \(project.name)")
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -252,6 +263,7 @@ struct ProcessConsoleWindowView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
                             .pointingHandOnHover()
+                            .help("Reveal working directory in Finder")
 
                             Button("Editor") {
                                 store.openInIDE(workspacePath: proc.workingDirectory)
@@ -259,6 +271,7 @@ struct ProcessConsoleWindowView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
                             .pointingHandOnHover()
+                            .help("Open working directory in your editor")
 
                             Button("Terminal") {
                                 store.openInTerminal(workspacePath: proc.workingDirectory, command: nil)
@@ -266,6 +279,7 @@ struct ProcessConsoleWindowView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
                             .pointingHandOnHover()
+                            .help("Open working directory in Terminal")
                         }
                     }
                 }
@@ -340,31 +354,42 @@ struct ProcessConsoleWindowView: View {
                     }
                 }
 
-                WrappingLayout {
+                WrappingLayout(horizontalSpacing: 8, verticalSpacing: 6) {
                     if !summary.stoppedSavedRefs.isEmpty {
-                        Button("Start") {
+                        Button {
                             Task { await store.startSavedProcesses(summary.stoppedSavedRefs) }
+                        } label: {
+                            Label("Start", systemImage: "play.fill")
                         }
                         .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
+                        .tint(.green)
+                        .controlSize(.small)
                         .pointingHandOnHover()
+                        .help("Start \(summary.stoppedSavedRefs.count) stopped process\(summary.stoppedSavedRefs.count == 1 ? "" : "es")")
                     }
                     if !summary.runningSavedRefs.isEmpty {
-                        Button("Stop") {
+                        Button {
                             Task { await store.stopSavedProcesses(summary.runningSavedRefs) }
+                        } label: {
+                            Label("Stop", systemImage: "stop.fill")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
                         .pointingHandOnHover()
+                        .help("Stop \(summary.runningSavedRefs.count) running process\(summary.runningSavedRefs.count == 1 ? "" : "es")")
                     }
                     if !summary.terminableHostPIDs.isEmpty {
-                        Button("Terminate") {
+                        Button {
                             Task { await store.terminateHostProcesses(summary.terminableHostPIDs) }
+                        } label: {
+                            Label("Terminate", systemImage: "xmark.octagon.fill")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                         .tint(.red)
                         .pointingHandOnHover()
+                        .help("Terminate \(summary.terminableHostPIDs.count) selected live process\(summary.terminableHostPIDs.count == 1 ? "" : "es")")
                     }
                     if !summary.hostProcesses.isEmpty {
                         Button {
@@ -373,8 +398,9 @@ struct ProcessConsoleWindowView: View {
                             Label("Save Project...", systemImage: "folder.badge.plus")
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                         .pointingHandOnHover()
+                        .help("Save selected live processes as a new project")
 
                         if !store.savedProjects.isEmpty {
                             Menu {
@@ -389,6 +415,7 @@ struct ProcessConsoleWindowView: View {
                             .menuStyle(.borderlessButton)
                             .fixedSize()
                             .pointingHandOnHover()
+                            .help("Add selected live processes to an existing project")
                         }
                     }
                     if !summary.savedRefs.isEmpty {
@@ -405,30 +432,36 @@ struct ProcessConsoleWindowView: View {
                             .menuStyle(.borderlessButton)
                             .fixedSize()
                             .pointingHandOnHover()
+                            .help("Move selected processes to another project")
                         }
-                        Button("Remove") {
+                        Button {
                             store.removeSavedProcesses(items)
+                        } label: {
+                            Label("Remove", systemImage: "trash")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                         .tint(.red)
                         .pointingHandOnHover()
+                        .help("Remove \(summary.savedRefs.count) selected process\(summary.savedRefs.count == 1 ? "" : "es") from saved projects")
                     }
                     if summary.hasIgnorableLiveItems {
                         Button("Ignore") {
                             store.ignoreConsoleItems(items)
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                         .pointingHandOnHover()
+                        .help("Hide selected live processes from the sidebar")
                     }
                     if summary.hasIgnoredLiveItems {
                         Button("Un-ignore") {
                             store.unignoreConsoleItems(items)
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                         .pointingHandOnHover()
+                        .help("Restore selected ignored processes to the sidebar")
                     }
                 }
 
@@ -486,12 +519,14 @@ struct ProcessConsoleWindowView: View {
             HStack(spacing: 5) {
                 Circle()
                     .fill(isMuted ? Color.secondary : color)
-                    .frame(width: 7, height: 7)
+                    .frame(width: 8, height: 8)
                 Text(descriptor.serviceLabel)
-                    .font(.callout)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(isMuted ? Color.secondary : color)
                     .strikethrough(isMuted)
                 Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .font(.system(size: 9))
+                    .foregroundStyle(isMuted ? Color.secondary : color.opacity(0.85))
             }
         }
         .buttonStyle(.bordered)
@@ -548,16 +583,20 @@ struct ProcessConsoleWindowView: View {
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                             .pointingHandOnHover()
+                            .help("Relaunch this process under supervision to capture its output")
                         }
 
                         if let proc, proc.uid == getuid() || getuid() == 0 {
-                            Button("Terminate") {
+                            Button {
                                 Task { await store.terminateSelectedProcess() }
+                            } label: {
+                                Label("Terminate", systemImage: "xmark.octagon.fill")
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                             .tint(.red)
                             .pointingHandOnHover()
+                            .help("Terminate this process")
                         }
                     }
                 }
@@ -584,6 +623,7 @@ struct ProcessConsoleWindowView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                         .pointingHandOnHover()
+                        .help("Reveal working directory in Finder")
 
                         Button("Editor") {
                             store.openInIDE(workspacePath: cwd)
@@ -591,6 +631,7 @@ struct ProcessConsoleWindowView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                         .pointingHandOnHover()
+                        .help("Open working directory in your editor")
 
                         Button("Terminal") {
                             store.openInTerminal(workspacePath: cwd, command: nil)
@@ -598,6 +639,7 @@ struct ProcessConsoleWindowView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                         .pointingHandOnHover()
+                        .help("Open working directory in Terminal")
                     }
 
                     activeSourceBadges
@@ -803,12 +845,14 @@ func copyStringToPasteboard(_ text: String) {
 
 func consoleServiceToneColor(for index: Int) -> Color {
     let palette: [Color] = [
-        Color.accentColor,
-        Color.teal,
-        Color.green,
-        Color.orange,
-        Color.purple,
-        Color.secondary
+        Color(nsColor: .systemCyan),
+        Color(nsColor: .systemOrange),
+        Color(nsColor: .systemPink),
+        Color(nsColor: .systemGreen),
+        Color(nsColor: .systemPurple),
+        Color(nsColor: .systemYellow),
+        Color(nsColor: .systemBlue),
+        Color(nsColor: .systemRed)
     ]
     return palette[abs(index) % palette.count]
 }
@@ -1330,6 +1374,7 @@ private struct ConsoleSidebarView: View {
         showFolderLabel: Bool
     ) -> some View {
         let proc = state.process
+        let displayName = project.displayLabel(for: proc)
         let displayState = store.displayState(forSavedProcess: state)
         let isSelected = store.selectedConsoleItems.contains(.savedProcess(projectID: project.id, processID: proc.id))
         let displayPort = state.livePort?.displayPort ?? proc.port.map { ":\($0)" }
@@ -1368,7 +1413,7 @@ private struct ConsoleSidebarView: View {
                     isDimmed: !state.isRunning && !displayState.isTransitioning
                 )
 
-                Text(proc.name)
+                Text(displayName)
                     .font(.body.weight(.medium))
                     .lineLimit(1)
 
@@ -2204,16 +2249,6 @@ private struct ConsoleFilterToolbarView: View {
             }
 
             WrappingLayout {
-                Picker("Source", selection: $store.logSourceFilter) {
-                    Text("All Sources").tag(LogSourceFilter.all)
-                    ForEach(store.logMetadata.activeSources, id: \.self) { source in
-                        Text(source.displayName).tag(LogSourceFilter.specific(source))
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 130)
-                .pointingHandOnHover()
-
                 Picker("Severity", selection: $store.minimumLogSeverity) {
                     ForEach(LogSeverity.allCases, id: \.self) { sev in
                         Text(sev == .debug ? "All (Debug+)" : "\(sev.displayName)+").tag(sev)
@@ -2222,14 +2257,13 @@ private struct ConsoleFilterToolbarView: View {
                 .labelsHidden()
                 .frame(width: 118)
                 .pointingHandOnHover()
+                .help("Filter logs by minimum severity level")
 
-                if !store.logMetadata.targets.isEmpty && store.logMetadata.targets.allSatisfy(\.stdoutOnly) {
-                    Text("Stdout only")
-                } else {
+                if store.logMetadata.activeSources.contains(.unifiedLog) {
                     Toggle("Process only", isOn: $store.processLogsOnly)
                         .toggleStyle(.checkbox)
                         .pointingHandOnHover()
-                        .help("Prefer process output over system logs. Node and npm always use stdout only.")
+                        .help("Hide system unified logs and show only process output")
                 }
 
                 Button {
@@ -2277,6 +2311,7 @@ private struct ConsoleFilterToolbarView: View {
                 .fixedSize()
                 .disabled(!store.hasDisplayedRows)
                 .pointingHandOnHover(store.hasDisplayedRows)
+                .help("Copy log entries to clipboard")
 
                 let canSendToNotes = store.consoleDetailTab == .logs && !store.selectedLogEntryIDs.isEmpty
                 Button {
@@ -2289,6 +2324,7 @@ private struct ConsoleFilterToolbarView: View {
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 .disabled(!canSendToNotes)
                 .pointingHandOnHover(canSendToNotes)
+                .help("Send selected log entries to Notes (⇧⌘N)")
 
                 Menu {
                     Button("Send to Notes") {
@@ -2342,6 +2378,7 @@ private struct ConsoleFilterToolbarView: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
                 .pointingHandOnHover()
+                .help("Export or open logs in an AI CLI")
 
                 Button {
                     store.clearConsoleLogs()
@@ -2353,6 +2390,7 @@ private struct ConsoleFilterToolbarView: View {
                 .controlSize(.small)
                 .disabled(!store.hasLogEntries)
                 .pointingHandOnHover(store.hasLogEntries)
+                .help("Clear displayed logs")
             }
         }
     }
@@ -2727,19 +2765,21 @@ struct ConsoleLogRowView: View, Equatable {
             if showServiceBadge, let serviceLabel = entry.serviceLabel {
                 let svcColor = consoleServiceToneColor(for: entry.serviceColorIndex ?? 0)
                 Text("[\(serviceLabel)]")
-                    .font(.caption.monospaced().weight(.semibold))
+                    .font(.caption.monospaced().weight(.bold))
                     .foregroundStyle(svcColor)
                     .lineLimit(1)
-                    .frame(maxWidth: 110, alignment: .leading)
+                    .frame(maxWidth: 220, alignment: .leading)
                     .help(serviceLabel)
             }
 
-            Text(entry.source.shortBadgeLabel)
-                .font(.caption.monospaced())
-                .foregroundStyle(consoleSourceTone(entry.source))
-                .lineLimit(1)
-                .frame(maxWidth: 120, alignment: .leading)
-                .help(entry.source.displayName)
+            if entry.source != .supervised {
+                Text(entry.source.shortBadgeLabel)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(consoleSourceTone(entry.source))
+                    .lineLimit(1)
+                    .frame(maxWidth: 120, alignment: .leading)
+                    .help(entry.source.displayName)
+            }
 
             Text(entry.severity.displayName)
                 .font(.caption.monospaced().weight(.semibold))

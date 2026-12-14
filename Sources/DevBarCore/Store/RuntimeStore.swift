@@ -4803,7 +4803,9 @@ public final class RuntimeStore {
     ) {
         let sortedItems = selectedConsoleItems.sorted { $0.id < $1.id }
         var targets: [ProcessLogTargetDescriptor] = []
+        var targetFolders: [String?] = []
         var replay: [(ProcessLogTargetDescriptor, SupervisedProcess)] = []
+        var replayTargetIndices: [(replayIndex: Int, targetIndex: Int)] = []
         var seenTargetIDs = Set<String>()
 
         for item in sortedItems {
@@ -4814,6 +4816,12 @@ public final class RuntimeStore {
                 guard seenTargetIDs.insert(target.id).inserted else { continue }
                 let process = resolveHostProcess(pid: pid)
                 let label = process?.name ?? "PID \(pid)"
+                let folder: String? = process?.workingDirectory.flatMap { dir in
+                    let trimmed = dir.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return nil }
+                    let last = URL(fileURLWithPath: trimmed).lastPathComponent
+                    return (last.isEmpty || last == "/") ? nil : last
+                }
                 targets.append(
                     ProcessLogTargetDescriptor(
                         target: target,
@@ -4824,6 +4832,7 @@ public final class RuntimeStore {
                             .contains(where: ProcessTreeResolver.usesNodeStdout)
                     )
                 )
+                targetFolders.append(folder)
 
             case let .container(containerID, projectName, serviceName):
                 let target = ConsoleTarget.container(
@@ -4840,38 +4849,64 @@ public final class RuntimeStore {
                         colorIndex: colorIndex
                     )
                 )
+                targetFolders.append(nil)
 
             case let .savedProcess(projectID, processID):
                 guard let project = preferences.savedProjects.first(where: { $0.id == projectID }),
                       let proc = project.processes.first(where: { $0.id == processID }) else {
                     continue
                 }
+                let displayLabel = project.displayLabel(for: proc)
                 if let resolvedTarget = resolveConsoleTarget(for: item) {
                     guard seenTargetIDs.insert(resolvedTarget.id).inserted else { continue }
                     targets.append(
                         ProcessLogTargetDescriptor(
                             target: resolvedTarget,
                             targetID: resolvedTarget.id,
-                            serviceLabel: proc.name,
+                            serviceLabel: displayLabel,
                             colorIndex: colorIndex,
                             stdoutOnly: ProcessTreeResolver.usesNodeStdout(proc.command)
                         )
                     )
+                    targetFolders.append(proc.folderName)
                 } else if let sup = matchingSupervisedProcess(for: proc), sup.logBuffer.count > 0 {
                     guard seenTargetIDs.insert(item.id).inserted else { continue }
                     targets.append(
                         ProcessLogTargetDescriptor(
                             target: nil,
                             targetID: item.id,
-                            serviceLabel: proc.name,
+                            serviceLabel: displayLabel,
                             colorIndex: colorIndex,
                             stdoutOnly: ProcessTreeResolver.usesNodeStdout(proc.command)
                         )
                     )
+                    targetFolders.append(proc.folderName)
+                    replayTargetIndices.append((replay.count, colorIndex))
                     replay.append((targets[colorIndex], sup))
                 }
             }
         }
+
+        // Disambiguate any remaining duplicate service labels across mixed selections using folder names.
+        var labelCounts: [String: Int] = [:]
+        for target in targets {
+            let key = target.serviceLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            labelCounts[key, default: 0] += 1
+        }
+        for index in targets.indices {
+            let label = targets[index].serviceLabel
+            let key = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if (labelCounts[key] ?? 0) > 1,
+               let folder = targetFolders[index],
+               !folder.isEmpty,
+               folder.caseInsensitiveCompare(label) != .orderedSame {
+                targets[index].serviceLabel = "\(folder) · \(label)"
+            }
+        }
+        for (replayIndex, targetIndex) in replayTargetIndices {
+            replay[replayIndex].0 = targets[targetIndex]
+        }
+
         return (targets, replay)
     }
 

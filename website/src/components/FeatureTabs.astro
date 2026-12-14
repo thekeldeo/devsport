@@ -115,6 +115,36 @@ const tabsWithAssets = featureTabs.map((tab) => {
                     </div>
                   )}
 
+                  {tab.id === 'databases-tab' && (
+                    <div class="my-auto mx-auto w-full max-w-[460px] rounded-xl border border-white/12 bg-[#0F141B]/95 p-4 shadow-2xl space-y-2.5 font-mono text-xs">
+                      <div class="flex items-center justify-between border-b border-white/10 pb-2 text-[11px]">
+                        <span class="font-sans font-semibold text-white">Dev · <span class="text-focus">DB</span> · Docker · Other</span>
+                        <span class="text-live tabular">4 databases</span>
+                      </div>
+                      <div class="flex items-center justify-between rounded-lg bg-white/[0.04] px-3 py-2">
+                        <div>
+                          <div class="font-sans font-semibold text-white">postgres-16 <span class="text-focus font-mono text-[10px] ml-1">Docker</span></div>
+                          <div class="text-[10px] text-muted">pgvector/pgvector:pg16</div>
+                        </div>
+                        <span class="rounded bg-live/15 px-2 py-0.5 text-live tabular">:5432</span>
+                      </div>
+                      <div class="flex items-center justify-between rounded-lg bg-white/[0.04] px-3 py-2">
+                        <div>
+                          <div class="font-sans font-semibold text-white">redis-server <span class="text-muted font-mono text-[10px] ml-1">Host</span></div>
+                          <div class="text-[10px] text-muted">/opt/homebrew/bin/redis-server</div>
+                        </div>
+                        <span class="rounded bg-live/15 px-2 py-0.5 text-live tabular">:6379</span>
+                      </div>
+                      <div class="flex items-center justify-between rounded-lg bg-white/[0.04] px-3 py-2">
+                        <div>
+                          <div class="font-sans font-semibold text-white">qdrant <span class="text-focus font-mono text-[10px] ml-1">Docker</span></div>
+                          <div class="text-[10px] text-muted">qdrant/qdrant:latest</div>
+                        </div>
+                        <span class="rounded bg-live/15 px-2 py-0.5 text-live tabular">:6333</span>
+                      </div>
+                    </div>
+                  )}
+
                   {tab.id === 'live-console' && (
                     <div class="my-auto mx-auto w-full max-w-[480px] rounded-xl border border-white/12 bg-[#0F141B]/95 p-4 shadow-2xl space-y-2 font-mono text-[11px]">
                       <div class="flex items-center justify-between text-[10px] text-muted border-b border-white/10 pb-2">

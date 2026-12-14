@@ -71,6 +71,7 @@ private final class MessageField: NSTextField {
 final class NativeLogCell: NSView {
     private static let messageFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
     private static let headerFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
+    private static let serviceLabelFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .bold)
     private static let spacerFont = NSFont.systemFont(ofSize: 10)
     private static let measureParagraph: NSMutableParagraphStyle = {
         let paragraph = NSMutableParagraphStyle()
@@ -180,9 +181,9 @@ final class NativeLogCell: NSView {
             pending?.cancel()
             info = nil
             let title = NSMutableAttributedString()
-            func append(_ label: String, _ color: Color) {
+            func append(_ label: String, _ color: Color, font: NSFont = Self.headerFont) {
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: Self.headerFont,
+                    .font: font,
                     .foregroundColor: NSColor(color)]
                 title.append(NSAttributedString(string: label, attributes: attrs))
                 title.append(NSAttributedString(string: "  ", attributes: [.font: Self.spacerFont]))
@@ -190,9 +191,11 @@ final class NativeLogCell: NSView {
             append(entry.formattedTimestamp, .secondary)
             if row.showServiceBadge, let label = entry.serviceLabel {
                 let color = consoleServiceToneColor(for: entry.serviceColorIndex ?? 0)
-                append("[\(label)]", color)
+                append("[\(label)]", color, font: Self.serviceLabelFont)
             }
-            append(entry.source.shortBadgeLabel, consoleSourceTone(entry.source))
+            if entry.source != .supervised {
+                append(entry.source.shortBadgeLabel, consoleSourceTone(entry.source))
+            }
             append(entry.severity.displayName, consoleSeverityColor(entry.severity))
             if let subsystem = entry.subsystem {
                 append("[\(subsystem)\(entry.category.map { ":\($0)" } ?? "")]", .secondary)

@@ -1,0 +1,103 @@
+---
+const stackProcesses = [
+  { name: 'web', cmd: 'npm run dev', dir: '~/dev/acme-web', port: ':5173', status: 'Running' },
+  { name: 'api', cmd: 'node api-server.mjs', dir: '~/dev/acme-api', port: ':8080', status: 'Running' },
+  { name: 'worker', cmd: 'npm run worker:dev', dir: '~/dev/acme-api', port: 'bg', status: 'Running' },
+];
+---
+
+<section id="projects" class="border-t border-white/[0.07] py-20 sm:py-28 px-4">
+  <div class="mx-auto max-w-[1040px]">
+    <div class="grid grid-cols-1 lg:grid-cols-[1.15fr_1fr] gap-10 lg:gap-12 items-center">
+      <!-- Left Visual: Capture -> Start All Stack Card -->
+      <div class="order-2 lg:order-1 space-y-4">
+        <div class="rounded-2xl border border-white/12 bg-surface/95 p-4 sm:p-5 shadow-[0_24px_60px_rgba(0,0,0,0.5)]">
+          <!-- Header with Start All CTA -->
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3.5 mb-3.5">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="font-bold text-sm text-white">acme-fullstack</span>
+                <span class="rounded-md bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-muted">3 processes</span>
+              </div>
+              <p class="mt-0.5 font-mono text-[10px] text-muted">Saved from live ports · Menu bar &amp; Console</p>
+            </div>
+
+            <div class="flex items-center gap-1.5">
+              <span class="inline-flex items-center gap-1.5 rounded-lg bg-live px-3 py-1.5 text-xs font-bold text-[#07120B] shadow-[0_0_18px_rgba(34,197,94,0.3)]">
+                <svg class="h-3 w-3 fill-current" viewBox="0 0 24 24" aria-hidden="true">
+                  <polygon points="5 3 19 12 5 21 5 3"></polygon>
+                </svg>
+                Start All
+              </span>
+              <span class="inline-flex items-center rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-muted">
+                Stop All
+              </span>
+            </div>
+          </div>
+
+          <!-- Prefilled Process Rows -->
+          <div class="space-y-2 font-mono text-xs">
+            {stackProcesses.map((proc) => (
+              <div class="flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#0F141B]/90 px-3.5 py-2.5">
+                <div class="flex items-center gap-3 min-w-0">
+                  <span class="h-2 w-2 shrink-0 rounded-full bg-live"></span>
+                  <div class="truncate">
+                    <div class="flex items-center gap-2">
+                      <span class="font-sans font-semibold text-white">{proc.name}</span>
+                      <span class="text-[11px] text-focus truncate">{proc.cmd}</span>
+                    </div>
+                    <div class="text-[10px] text-muted truncate">{proc.dir}</div>
+                  </div>
+                </div>
+                <span class="shrink-0 rounded-md bg-live/15 px-2 py-0.5 text-live tabular">{proc.port}</span>
+              </div>
+            ))}
+          </div>
+
+          <!-- Bottom Capture Hint -->
+          <div class="mt-3.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-white/12 bg-[#0F141B]/60 px-3.5 py-2.5 text-[11px]">
+            <span class="text-muted">
+              Right-click live processes → <strong class="text-white">Create Project from Selection…</strong>
+            </span>
+            <span class="font-mono text-[10px] text-focus">mprocs.yaml ⇄</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Narrative -->
+      <div class="order-1 lg:order-2">
+        <div class="inline-flex items-center gap-2 rounded-full border border-live/25 bg-live/10 px-3 py-1 font-mono text-[11px] uppercase tracking-[0.08em] text-live">
+          <svg class="h-3.5 w-3.5 fill-current" viewBox="0 0 24 24" aria-hidden="true">
+            <polygon points="5 3 19 12 5 21 5 3"></polygon>
+          </svg>
+          One-Click Dev Stacks
+        </div>
+
+        <h2 class="mt-4 text-3xl sm:text-4xl font-extrabold tracking-[-0.025em] text-white leading-tight">
+          Save running processes as a project. Start it all in one click.
+        </h2>
+
+        <p class="mt-4 text-[15px] leading-relaxed text-muted">
+          Stop reopening four terminal tabs and retyping <code class="font-mono text-white/90">npm run dev</code> every
+          morning. Select the servers you already have running in Porthole Console, save them as a project with prefilled
+          commands, working directories, and ports—then launch or stop the entire stack together right from your menu bar.
+        </p>
+
+        <ul class="mt-6 space-y-3 text-sm text-white/85">
+          <li class="flex items-start gap-2.5">
+            <span class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-live"></span>
+            <span><strong class="text-white">Zero boilerplate setup:</strong> right-click one or multiple live processes and choose <em>Create Project from Selection…</em> (or <em>Add to Project</em>) with commands and ports prefilled.</span>
+          </li>
+          <li class="flex items-start gap-2.5">
+            <span class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-live"></span>
+            <span><strong class="text-white">Start All from the menu bar:</strong> spin up your entire frontend, API, and background workers together from the <strong>Dev</strong> tab, or restart any single process individually.</span>
+          </li>
+          <li class="flex items-start gap-2.5">
+            <span class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-live"></span>
+            <span><strong class="text-white">Shareable <code class="font-mono text-white">mprocs.yaml</code>:</strong> import existing team configs or export your saved Porthole project in one click.</span>
+          </li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>

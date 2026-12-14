@@ -41,6 +41,7 @@ When finished, clean up with:
 Save 16:10 Retina screenshots into `website/public/images/` with these exact filenames and `FeatureTabs.astro` will render them automatically:
 
 - `website/public/images/shot-menubar-worktrees.png` — Menu bar popover (`Dev` tab with Git worktree grouping)
+- `website/public/images/shot-databases-tab.png` — Menu bar popover (`DB` tab showing local + Docker database ports)
 - `website/public/images/shot-console-live-logs.png` — Porthole Console streaming live logs
 - `website/public/images/shot-notes-ai-export.png` — Notes editor with syntax folding + `Copy for AI`
 - `website/public/images/shot-saved-projects-docker.png` — `Create Project from Selection…` / Docker Compose controls

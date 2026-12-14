@@ -1,0 +1,127 @@
+---
+const engines = [
+  { name: 'PostgreSQL / pgvector', port: ':5432', kind: 'SQL' },
+  { name: 'MySQL / MariaDB', port: ':3306', kind: 'SQL' },
+  { name: 'Redis / Valkey / KeyDB', port: ':6379', kind: 'Cache' },
+  { name: 'MongoDB', port: ':27017', kind: 'Document' },
+  { name: 'ClickHouse', port: ':8123', kind: 'Analytics' },
+  { name: 'Qdrant', port: ':6333', kind: 'Vector' },
+  { name: 'Meilisearch / Typesense', port: ':7700', kind: 'Search' },
+  { name: 'Elasticsearch / OpenSearch', port: ':9200', kind: 'Search' },
+  { name: 'CockroachDB', port: ':26257', kind: 'Distributed' },
+  { name: 'Neo4j', port: ':7687', kind: 'Graph' },
+  { name: 'InfluxDB / TimescaleDB', port: ':8086', kind: 'Time-series' },
+  { name: 'MinIO / DuckDB / SurrealDB', port: 'auto', kind: 'Storage' },
+];
+---
+
+<section id="databases" class="border-t border-white/[0.07] py-20 sm:py-28 px-4">
+  <div class="mx-auto max-w-[1040px]">
+    <div class="grid grid-cols-1 lg:grid-cols-[1fr_1.15fr] gap-10 lg:gap-12 items-center">
+      <!-- Left Narrative -->
+      <div>
+        <div class="inline-flex items-center gap-2 rounded-full border border-focus/25 bg-focus/10 px-3 py-1 font-mono text-[11px] uppercase tracking-[0.08em] text-focus">
+          <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+            <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+            <path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"></path>
+          </svg>
+          Smart Database Tab
+        </div>
+
+        <h2 class="mt-4 text-3xl sm:text-4xl font-extrabold tracking-[-0.025em] text-white leading-tight">
+          Every local and Docker database, recognized automatically.
+        </h2>
+
+        <p class="mt-4 text-[15px] leading-relaxed text-muted">
+          Stop digging through generic <code class="font-mono text-white/90">docker-proxy</code> sockets or scrolling past
+          background data stores to find your frontend server. Porthole automatically detects
+          <strong class="text-white">25+ database engines</strong>—whether installed locally via Homebrew or running inside
+          Docker Desktop, OrbStack, or Lima—and routes them straight into the dedicated <strong class="text-white">DB</strong> tab.
+        </p>
+
+        <ul class="mt-6 space-y-3 text-sm text-white/85">
+          <li class="flex items-start gap-2.5">
+            <span class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-live"></span>
+            <span><strong class="text-white">Zero configuration:</strong> matches host binaries, Compose service names, container images, and standard database ports automatically.</span>
+          </li>
+          <li class="flex items-start gap-2.5">
+            <span class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-live"></span>
+            <span><strong class="text-white">Host + Container unified:</strong> see Homebrew Postgres beside Docker Redis and Qdrant in one clean list, with instant container or process logs.</span>
+          </li>
+          <li class="flex items-start gap-2.5">
+            <span class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-live"></span>
+            <span><strong class="text-white">Cleaner Dev &amp; Docker tabs:</strong> keeps data infrastructure separate from your web apps and APIs so you spot port conflicts immediately.</span>
+          </li>
+        </ul>
+      </div>
+
+      <!-- Right Visual: Live DB Tab + Engine Matrix -->
+      <div class="space-y-4">
+        <!-- Simulated Menu Bar DB Tab Card -->
+        <div class="rounded-2xl border border-white/12 bg-surface/95 p-4 sm:p-5 shadow-[0_24px_60px_rgba(0,0,0,0.5)]">
+          <div class="flex items-center justify-between border-b border-white/10 pb-3 mb-3.5">
+            <div class="inline-flex items-center rounded-lg border border-white/10 bg-[#0F141B] p-0.5 text-[11px] font-medium">
+              <span class="px-2.5 py-1 text-muted">Dev</span>
+              <span class="rounded-md bg-focus/20 border border-focus/35 px-2.5 py-1 text-focus font-semibold">DB</span>
+              <span class="px-2.5 py-1 text-muted">Docker</span>
+              <span class="px-2.5 py-1 text-muted">Other</span>
+            </div>
+            <span class="font-mono text-[11px] text-live tabular">4 database ports</span>
+          </div>
+
+          <div class="space-y-2 font-mono text-xs">
+            <div class="flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#0F141B]/90 px-3.5 py-2.5">
+              <div class="flex items-center gap-3 min-w-0">
+                <span class="h-2 w-2 shrink-0 rounded-full bg-live"></span>
+                <div class="truncate">
+                  <div class="font-sans font-semibold text-white">postgres-16 <span class="ml-1.5 rounded bg-focus/15 px-1.5 py-0.5 font-mono text-[10px] text-focus">Docker</span></div>
+                  <div class="text-[10px] text-muted truncate">acme-stack · pgvector/pgvector:pg16</div>
+                </div>
+              </div>
+              <span class="shrink-0 rounded-md bg-live/15 px-2 py-0.5 text-live tabular">:5432</span>
+            </div>
+
+            <div class="flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#0F141B]/90 px-3.5 py-2.5">
+              <div class="flex items-center gap-3 min-w-0">
+                <span class="h-2 w-2 shrink-0 rounded-full bg-live"></span>
+                <div class="truncate">
+                  <div class="font-sans font-semibold text-white">redis-server <span class="ml-1.5 rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-muted">Host</span></div>
+                  <div class="text-[10px] text-muted truncate">/opt/homebrew/bin/redis-server</div>
+                </div>
+              </div>
+              <span class="shrink-0 rounded-md bg-live/15 px-2 py-0.5 text-live tabular">:6379</span>
+            </div>
+
+            <div class="flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#0F141B]/90 px-3.5 py-2.5">
+              <div class="flex items-center gap-3 min-w-0">
+                <span class="h-2 w-2 shrink-0 rounded-full bg-live"></span>
+                <div class="truncate">
+                  <div class="font-sans font-semibold text-white">qdrant <span class="ml-1.5 rounded bg-focus/15 px-1.5 py-0.5 font-mono text-[10px] text-focus">Docker</span></div>
+                  <div class="text-[10px] text-muted truncate">vector-dev · qdrant/qdrant:latest</div>
+                </div>
+              </div>
+              <span class="shrink-0 rounded-md bg-live/15 px-2 py-0.5 text-live tabular">:6333</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Compact Recognized Engines Chip Cloud -->
+        <div class="rounded-2xl border border-white/[0.08] bg-[#121822]/85 p-4">
+          <div class="mb-2.5 flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+            <span>Auto-recognized engines &amp; ports</span>
+            <span class="text-white/70">25+ built in</span>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            {engines.map((engine) => (
+              <span class="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[11px] text-white/85">
+                <span>{engine.name}</span>
+                <span class="font-mono text-[10px] text-live tabular">{engine.port}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

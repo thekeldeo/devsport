@@ -356,15 +356,17 @@ struct MenuBarPopoverView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(projection.processes) { state in
-                        savedProcessRow(state, projectID: project.id)
+                        savedProcessRow(state, project: project)
                     }
                 }
             }
         }
     }
 
-    private func savedProcessRow(_ state: SavedProjectProcessRuntimeState, projectID: UUID) -> some View {
+    private func savedProcessRow(_ state: SavedProjectProcessRuntimeState, project: SavedProject) -> some View {
+        let projectID = project.id
         let proc = state.process
+        let displayName = project.displayLabel(for: proc)
         let displayState = store.displayState(forSavedProcess: state)
         let isBusy = store.busySavedProcessIDs.contains(proc.id)
         let displayPort = state.livePort?.displayPort ?? proc.port.map { ":\($0)" } ?? "—"
@@ -391,7 +393,7 @@ struct MenuBarPopoverView: View {
                 .frame(width: 52, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(proc.name)
+                Text(displayName)
                     .font(.body.weight(.medium))
                     .lineLimit(1)
                 Text("\(proc.command) • \(abbreviatedDir)")

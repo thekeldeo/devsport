@@ -22,6 +22,28 @@ public struct SavedProjectProcess: Codable, Equatable, Hashable, Identifiable, S
         self.workingDirectory = trimmedDir.isEmpty ? "" : CanonicalPath.resolve(trimmedDir)
         self.port = port
     }
+
+    /// Last path component of ``workingDirectory``, or `nil` when empty or root.
+    public var folderName: String? {
+        let trimmed = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let last = URL(fileURLWithPath: trimmed).lastPathComponent
+        return (last.isEmpty || last == "/") ? nil : last
+    }
+
+    /// Up to the last two path components of ``workingDirectory`` (e.g. `parent/folder`) for disambiguation.
+    public var parentAndFolderName: String? {
+        let trimmed = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: trimmed)
+        let last = url.lastPathComponent
+        guard !last.isEmpty, last != "/" else { return nil }
+        let parent = url.deletingLastPathComponent().lastPathComponent
+        if parent.isEmpty || parent == "/" {
+            return last
+        }
+        return "\(parent)/\(last)"
+    }
 }
 
 /// An in-app `mprocs`-style project grouping one or more process definitions across one or more folders.
@@ -44,6 +66,26 @@ public struct SavedProject: Codable, Equatable, Hashable, Identifiable, Sendable
         self.processes = processes
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    /// Returns ``process.name`` normally, or prepends the process's folder name when multiple
+    /// processes in this project share the same name (e.g. `merchant-dashboard · npm run start`).
+    public func displayLabel(for process: SavedProjectProcess) -> String {
+        let normalizedTarget = process.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let duplicates = processes.filter {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedTarget
+        }
+        guard duplicates.count > 1, let folder = process.folderName else {
+            return process.name
+        }
+        let matchingFolderCount = duplicates.filter {
+            $0.folderName?.caseInsensitiveCompare(folder) == .orderedSame
+        }.count
+        let disambiguator = (matchingFolderCount > 1 ? process.parentAndFolderName : nil) ?? folder
+        guard disambiguator.caseInsensitiveCompare(process.name) != .orderedSame else {
+            return process.name
+        }
+        return "\(disambiguator) · \(process.name)"
     }
 }
 

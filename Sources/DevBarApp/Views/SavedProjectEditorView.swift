@@ -2,58 +2,76 @@ import AppKit
 import DevBarCore
 import SwiftUI
 
+@MainActor
+private final class SavedProjectEditorState: ObservableObject {
+    @Published var draft: SavedProjectEditorDraft
+
+    init(draft: SavedProjectEditorDraft) {
+        self.draft = draft
+    }
+}
+
 struct SavedProjectEditorView: View {
-    @Bindable var store: RuntimeStore
+    let store: RuntimeStore
+    let initialDraft: SavedProjectEditorDraft
+    @StateObject private var editorState: SavedProjectEditorState
     @Environment(\.dismiss) private var dismiss
 
+    init(store: RuntimeStore, initialDraft: SavedProjectEditorDraft) {
+        self.store = store
+        self.initialDraft = initialDraft
+        self._editorState = StateObject(wrappedValue: SavedProjectEditorState(draft: initialDraft))
+    }
+
     var body: some View {
-        if let draft = Binding($store.activeSavedProjectDraft) {
-            let singleTargetIndex = singleProcessTargetIndex(in: draft.wrappedValue)
-            let isSingleMode = singleTargetIndex != nil
+        let singleTargetIndex = singleProcessTargetIndex(in: editorState.draft)
+        let isSingleMode = singleTargetIndex != nil
 
-            VStack(spacing: 12) {
-                Text(headerTitle(for: draft.wrappedValue, isSingleMode: isSingleMode))
-                    .font(.headline)
-                    .padding(.top, 16)
+        VStack(spacing: 12) {
+            Text(headerTitle(for: editorState.draft, isSingleMode: isSingleMode))
+                .font(.headline)
+                .padding(.top, 16)
 
-                if let targetIndex = singleTargetIndex {
-                    singleProcessForm(draft: draft, process: draft.processes[targetIndex])
-                } else {
-                    fullProjectForm(draft: draft)
-                }
+            if let targetIndex = singleTargetIndex {
+                singleProcessForm(draft: $editorState.draft, process: $editorState.draft.processes[targetIndex])
+            } else {
+                fullProjectForm(draft: $editorState.draft)
+            }
 
-                if let error = draft.wrappedValue.validationError {
-                    RuntimeNotice(color: .red, systemImage: "exclamationmark.octagon.fill", message: error)
-                }
+            if let error = editorState.draft.validationError {
+                RuntimeNotice(color: .red, systemImage: "exclamationmark.octagon.fill", message: error)
+            }
 
-                HStack {
-                    if isSingleMode {
-                        Button("Edit Full Project...") {
-                            store.activeSavedProjectDraft?.isSingleProcessMode = false
-                            store.activeSavedProjectDraft?.validationError = nil
-                        }
-                        .pointingHandOnHover()
+            HStack {
+                if isSingleMode {
+                    Button("Edit Full Project...") {
+                        editorState.draft.isSingleProcessMode = false
+                        editorState.draft.validationError = nil
                     }
-
-                    Spacer()
-
-                    Button("Cancel", action: closeEditor)
-                        .keyboardShortcut(.cancelAction)
-                        .pointingHandOnHover()
-
-                    Button("Save") {
-                        if let targetIndex = singleTargetIndex {
-                            saveSingleProcess(targetIndex: targetIndex)
-                        } else {
-                            saveProject()
-                        }
-                    }
-                    .keyboardShortcut(.defaultAction)
                     .pointingHandOnHover()
                 }
-                .padding([.horizontal, .bottom], 16)
+
+                Spacer()
+
+                Button("Cancel", action: closeEditor)
+                    .keyboardShortcut(.cancelAction)
+                    .pointingHandOnHover()
+
+                Button("Save") {
+                    if let targetIndex = singleTargetIndex {
+                        saveSingleProcess(targetIndex: targetIndex)
+                    } else {
+                        saveProject()
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .pointingHandOnHover()
             }
-            .frame(width: 480, height: isSingleMode ? 360 : 500)
+            .padding([.horizontal, .bottom], 16)
+        }
+        .frame(width: 480, height: isSingleMode ? 360 : 500)
+        .onChange(of: initialDraft) { _, newDraft in
+            editorState.draft = newDraft
         }
     }
 
@@ -144,19 +162,19 @@ struct SavedProjectEditorView: View {
     }
 
     private func saveSingleProcess(targetIndex: Int) {
-        guard let draft = store.activeSavedProjectDraft,
-              draft.processes.indices.contains(targetIndex) else {
+        let draft = editorState.draft
+        guard draft.processes.indices.contains(targetIndex) else {
             return
         }
         let procDraft = draft.processes[targetIndex]
         let portStr = procDraft.portText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !portStr.isEmpty && UInt16(portStr) == nil {
-            store.activeSavedProjectDraft?.validationError = "Invalid port '\(portStr)'. Use 1–65535 or leave blank."
+            editorState.draft.validationError = "Invalid port '\(portStr)'. Use 1–65535 or leave blank."
             return
         }
 
         guard let builtProcess = procDraft.toSavedProjectProcess() else {
-            store.activeSavedProjectDraft?.validationError = "Enter a command and working directory."
+            editorState.draft.validationError = "Enter a command and working directory."
             return
         }
 
@@ -177,24 +195,24 @@ struct SavedProjectEditorView: View {
     }
 
     private func saveProject() {
-        guard let draft = store.activeSavedProjectDraft else { return }
+        let draft = editorState.draft
         let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
-            store.activeSavedProjectDraft?.validationError = "Please enter a project name."
+            editorState.draft.validationError = "Please enter a project name."
             return
         }
 
         for procDraft in draft.processes {
             let portStr = procDraft.portText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !portStr.isEmpty && UInt16(portStr) == nil {
-                store.activeSavedProjectDraft?.validationError = "Invalid port '\(portStr)'. Use 1–65535 or leave blank."
+                editorState.draft.validationError = "Invalid port '\(portStr)'. Use 1–65535 or leave blank."
                 return
             }
         }
 
         let builtProcesses = draft.processes.compactMap { $0.toSavedProjectProcess() }
         guard !builtProcesses.isEmpty else {
-            store.activeSavedProjectDraft?.validationError = "Add at least one process with a command and working directory."
+            editorState.draft.validationError = "Add at least one process with a command and working directory."
             return
         }
 

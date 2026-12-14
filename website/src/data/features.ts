@@ -30,6 +30,21 @@ export const featureTabs: FeatureTab[] = [
     imageAlt: 'Porthole menu bar popover showing active ports grouped by Git worktree',
   },
   {
+    id: 'databases-tab',
+    title: 'Databases tab',
+    subtitle: 'Local and Docker databases auto-detected in one dedicated view.',
+    badge: 'AUTO DB RECOGNITION',
+    description:
+      'Porthole automatically recognizes 25+ database engines—PostgreSQL, MySQL, MariaDB, Redis, Valkey, MongoDB, ClickHouse, Qdrant, Meilisearch, MinIO, Elasticsearch, and more—whether running locally via Homebrew or inside Docker, OrbStack, or Lima. Every data store lands in the dedicated DB tab automatically, keeping your Dev servers clean.',
+    highlights: [
+      'Detects host binaries, Docker images, Compose services, and standard DB ports (:5432, :3306, :6379, :27017, :6333…)',
+      'Separates database containers from generic Docker services with zero manual tagging',
+      'Inspect database ports, jump straight to container or host logs, and catch port collisions fast',
+    ],
+    image: '/images/shot-databases-tab.png',
+    imageAlt: 'Porthole Databases tab automatically grouping local and Docker database ports',
+  },
+  {
     id: 'live-console',
     title: 'Live process console',
     subtitle: 'Real-time logs from apps, Docker, files, and Unified Logging.',
@@ -63,19 +78,19 @@ export const featureTabs: FeatureTab[] = [
   },
   {
     id: 'projects-docker',
-    title: 'Saved projects & Docker',
-    subtitle: 'Turn running ports into reusable stacks and control Compose.',
-    badge: 'STACK CONTROL',
+    title: 'Saved projects & Start All',
+    subtitle: 'Turn running ports into a stack and launch everything in one click.',
+    badge: 'ONE-CLICK STACKS',
     description:
-      'Right-click any live process (or multiple processes) in the console sidebar and choose Create Project from Selection to prefill launch commands, working directories, and ports. Import or export mprocs.yaml configs, and inspect or restart Docker Compose stacks right from the menu bar.',
+      'Select one or multiple live processes in the console sidebar and choose Create Project from Selection to prefill launch commands, working directories, and ports automatically. Start or stop the entire project together from the menu bar Dev tab, import or export mprocs.yaml, and control Docker Compose stacks side by side.',
     highlights: [
-      'Create reusable projects directly from live running processes',
-      'Import and export team-friendly mprocs.yaml configurations',
-      'Start, stop, and stream container logs for Docker Compose stacks',
+      'Save running processes into a reusable project with prefilled commands, folders, and ports',
+      'Start All or Stop All from the menu bar Dev tab, or restart individual services',
+      'Import and export mprocs.yaml configs and control Docker Compose stacks together',
     ],
     guideHref: '/guides/git-worktree-local-servers/',
     guideLabel: 'Guide: Managing stacks across Git worktrees',
     image: '/images/shot-saved-projects-docker.png',
-    imageAlt: 'Porthole Create Project from Selection sheet and Docker Compose stack controls',
+    imageAlt: 'Porthole Create Project from Selection sheet and Start All project controls',
   },
 ];

@@ -1382,3 +1382,37 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
     #expect(store.consoleSavedProjectsComputeCount == initialComputeCount + 1)
     #expect(afterStop.first?.processes.first?.isRunning == false)
 }
+
+@Test func savedProjectDisplayLabelDisambiguatesDuplicateNamesWithFolder() {
+    let admin = SavedProjectProcess(
+        name: "admin",
+        command: "npm run start",
+        workingDirectory: "/workspace/mentor/admin",
+        port: 3000
+    )
+    let merchant = SavedProjectProcess(
+        name: "npm run start",
+        command: "npm run start",
+        workingDirectory: "/workspace/mentor/merchant-dashboard",
+        port: 8000
+    )
+    let server = SavedProjectProcess(
+        name: "npm run start",
+        command: "npm run start",
+        workingDirectory: "/workspace/mentor/server",
+        port: 4000
+    )
+    let project = SavedProject(name: "Mentor DMG", processes: [admin, merchant, server])
+
+    #expect(project.displayLabel(for: admin) == "admin")
+    #expect(project.displayLabel(for: merchant) == "merchant-dashboard · npm run start")
+    #expect(project.displayLabel(for: server) == "server · npm run start")
+
+    // When duplicate processes also share the leaf folder name, include parent/folder.
+    let appA = SavedProjectProcess(name: "npm run dev", command: "npm run dev", workingDirectory: "/workspace/app-a/web")
+    let appB = SavedProjectProcess(name: "npm run dev", command: "npm run dev", workingDirectory: "/workspace/app-b/web")
+    let nestedProject = SavedProject(name: "Monorepo", processes: [appA, appB])
+
+    #expect(nestedProject.displayLabel(for: appA) == "app-a/web · npm run dev")
+    #expect(nestedProject.displayLabel(for: appB) == "app-b/web · npm run dev")
+}
