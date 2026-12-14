@@ -4,3 +4,6 @@
 /.swiftpm
 xcuserdata/
 DerivedData/
+website/node_modules/
+website/dist/
+website/.astro/

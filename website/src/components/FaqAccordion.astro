@@ -1,0 +1,69 @@
+---
+import { faqItems } from '../data/faq';
+---
+
+<section id="faq" class="border-t border-white/[0.07] py-20 sm:py-28 px-4">
+  <div class="mx-auto max-w-[740px]">
+    <h2 class="text-center text-3xl sm:text-4xl font-extrabold tracking-[-0.025em] text-white mb-10 sm:mb-12">
+      Questions
+    </h2>
+
+    <div class="divide-y divide-white/[0.08] border-y border-white/[0.08]">
+      {faqItems.map((item, idx) => (
+        <div class="faq-item">
+          <button
+            type="button"
+            class="faq-trigger flex w-full items-center justify-between gap-4 py-5 text-left text-[15px] sm:text-base font-semibold text-white transition-colors hover:text-live cursor-pointer"
+            aria-expanded="false"
+            aria-controls={`faq-answer-${idx}`}
+          >
+            <span>{item.question}</span>
+            <svg
+              class="faq-chevron h-4 w-4 shrink-0 text-muted transition-transform duration-200"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
+
+          <div
+            id={`faq-answer-${idx}`}
+            class="faq-answer hidden pb-5 pr-8 text-sm leading-relaxed text-muted"
+          >
+            <p>{item.answer}</p>
+            {item.linkHref && item.linkLabel && (
+              <a
+                href={item.linkHref}
+                class="mt-2.5 inline-flex items-center gap-1 text-xs font-semibold text-focus underline decoration-focus/40 underline-offset-4 hover:text-white"
+              >
+                {item.linkLabel} →
+              </a>
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
+  </div>
+</section>
+
+<script>
+  const triggers = document.querySelectorAll<HTMLButtonElement>('.faq-trigger');
+  triggers.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const expanded = btn.getAttribute('aria-expanded') === 'true';
+      const panelId = btn.getAttribute('aria-controls');
+      const panel = panelId ? document.getElementById(panelId) : null;
+      const chevron = btn.querySelector('.faq-chevron');
+
+      btn.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+      panel?.classList.toggle('hidden', expanded);
+      chevron?.classList.toggle('rotate-180', !expanded);
+    });
+  });
+</script>

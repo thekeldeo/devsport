@@ -1,0 +1,41 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import Navbar from '../../components/Navbar.astro';
+import Footer from '../../components/Footer.astro';
+---
+
+<BaseLayout
+  title="Sending local server and Docker logs to AI coding agents — Porthole"
+  description="Use Porthole Console Notes and Copy for AI to send clean, structured local logs to Claude Code, Codex, Gemini CLI, and OpenCode."
+>
+  <Navbar />
+  <main class="pt-32 pb-24 px-4">
+    <article class="mx-auto max-w-[740px] space-y-6 text-sm sm:text-[15px] leading-relaxed text-muted">
+      <a href="/guides/" class="inline-flex items-center gap-1.5 text-xs font-mono text-muted hover:text-white transition-colors">
+        ← All Guides
+      </a>
+      <h1 class="text-3xl sm:text-4xl font-extrabold tracking-[-0.03em] text-white leading-tight">
+        Sending local server & Docker logs to Claude Code, Codex, and Gemini CLI
+      </h1>
+      <p>
+        Pasting 500 lines of raw terminal scrollback wastes tokens and buries the actual failure. Porthole lets you
+        filter live logs by text or severity, inspect JSON/SQL inline, and export only the relevant context.
+      </p>
+      <h2 class="pt-4 text-xl font-bold text-white">Collect clues in Notes</h2>
+      <p>
+        Select log lines across any local server or Docker container and press
+        <code class="font-mono text-white">Cmd+Shift+N</code> to append them to the autosaved
+        <strong class="text-white">Notes</strong> editor. Notes highlights JSON, SQL, Prisma, Mongoose, Sequelize,
+        TypeORM, and stack traces locally and stays intact even when you switch processes or clear Logs.
+      </p>
+      <h2 class="pt-4 text-xl font-bold text-white">One-click Copy for AI</h2>
+      <p>
+        Use <strong class="text-white">Copy for AI</strong> in Porthole Console to copy structured Markdown context to
+        your clipboard—or hand it directly to an installed <strong class="text-white">Claude Code</strong>,
+        <strong class="text-white">Codex</strong>, <strong class="text-white">Gemini CLI</strong>, or
+        <strong class="text-white">OpenCode</strong> CLI.
+      </p>
+    </article>
+  </main>
+  <Footer />
+</BaseLayout>

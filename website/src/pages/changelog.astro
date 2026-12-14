@@ -1,0 +1,67 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import Navbar from '../components/Navbar.astro';
+import Footer from '../components/Footer.astro';
+
+const releases = [
+  {
+    version: 'v0.1.0',
+    date: 'December 2026',
+    tag: 'Initial Release',
+    highlights: [
+      'Rebranded to Porthole with custom macOS squircle icon and monochrome menu bar template glyph.',
+      'Menu bar popover with Dev, Databases, Docker, and Other tabs grouped by repository and Git worktree.',
+      'Native Porthole Console window with 60fps live log streaming from supervised processes, Docker containers, readable log files, and macOS Unified Logging.',
+      'Standalone autosaved Notes editor with local syntax highlighting and code folding for JSON, SQL, Prisma, Mongoose, Sequelize, TypeORM, and stack traces.',
+      'Copy for AI log export and direct handoff to Claude Code, Codex, Gemini CLI, and OpenCode.',
+      'Create Project from Selection… workflow and mprocs.yaml import/export.',
+    ],
+  },
+];
+---
+
+<BaseLayout
+  title="Changelog — Porthole for macOS"
+  description="Release notes and version history for Porthole, the native macOS menu bar utility and live log console for localhost."
+>
+  <Navbar />
+  <main class="pt-32 pb-24 px-4">
+    <div class="mx-auto max-w-[740px]">
+      <a href="/" class="inline-flex items-center gap-1.5 text-xs font-mono text-muted hover:text-white transition-colors">
+        ← Back to Porthole
+      </a>
+      <h1 class="mt-4 text-3xl sm:text-5xl font-extrabold tracking-[-0.03em] text-white">
+        Changelog
+      </h1>
+      <p class="mt-3 text-base text-muted">
+        Release notes by version for Porthole on macOS 14+.
+      </p>
+
+      <div class="mt-12 space-y-10">
+        {releases.map((rel) => (
+          <article class="rounded-2xl border border-white/10 bg-surface/80 p-6 sm:p-8">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-4">
+              <div class="flex items-center gap-3">
+                <span class="font-mono text-lg font-bold text-white">{rel.version}</span>
+                <span class="rounded-full bg-live/15 border border-live/25 px-2.5 py-0.5 font-mono text-[11px] text-live">
+                  {rel.tag}
+                </span>
+              </div>
+              <span class="font-mono text-xs text-muted">{rel.date}</span>
+            </div>
+
+            <ul class="mt-5 space-y-3 text-sm leading-relaxed text-muted">
+              {rel.highlights.map((item) => (
+                <li class="flex items-start gap-2.5">
+                  <span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-live"></span>
+                  <span>{item}</span>
+                </li>
+              ))}
+            </ul>
+          </article>
+        ))}
+      </div>
+    </div>
+  </main>
+  <Footer />
+</BaseLayout>

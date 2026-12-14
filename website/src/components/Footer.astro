@@ -1,0 +1,24 @@
+---
+const githubUrl = 'https://github.com/thekeldeo/dev-bar';
+---
+
+<footer class="border-t border-white/[0.08] bg-[#0B1016] py-12 px-4">
+  <div class="mx-auto max-w-[1040px] flex flex-col items-center gap-6">
+    <div class="flex flex-wrap items-center justify-center gap-x-6 gap-y-3 text-xs text-muted">
+      <a href="/#top" class="flex items-center gap-2 text-white font-bold tracking-[-0.02em] mr-2">
+        <img src="/images/logo-56.png" alt="" width="22" height="22" class="h-5.5 w-5.5 rounded-[5px]" />
+        <span class="text-sm">Porthole</span>
+      </a>
+
+      <a href="/guides/" class="hover:text-white transition-colors">Guides</a>
+      <a href="/changelog/" class="hover:text-white transition-colors">Changelog</a>
+      <a href={githubUrl} target="_blank" rel="noopener noreferrer" class="hover:text-white transition-colors">GitHub</a>
+      <a href={`${githubUrl}/issues`} target="_blank" rel="noopener noreferrer" class="hover:text-white transition-colors">Issues</a>
+      <a href={`${githubUrl}/releases`} target="_blank" rel="noopener noreferrer" class="hover:text-white transition-colors">Releases</a>
+    </div>
+
+    <p class="text-xs text-muted/70">
+      Built natively for macOS in Swift 6 · <span class="text-white/80 font-medium">Porthole</span>
+    </p>
+  </div>
+</footer>

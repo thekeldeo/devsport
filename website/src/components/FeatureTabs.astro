@@ -1,0 +1,228 @@
+---
+import fs from 'node:fs';
+import path from 'node:path';
+import { featureTabs } from '../data/features';
+
+const publicDir = path.resolve(process.cwd(), 'public');
+const tabsWithAssets = featureTabs.map((tab) => {
+  const rel = tab.image?.replace(/^\//, '') || '';
+  const hasRealImage = rel ? fs.existsSync(path.join(publicDir, rel)) : false;
+  return { ...tab, hasRealImage };
+});
+---
+
+<section id="features" class="border-t border-white/[0.07] py-20 sm:py-28 px-4">
+  <div class="mx-auto max-w-[1040px]">
+    <div class="text-center max-w-[660px] mx-auto mb-12 sm:mb-16">
+      <p class="font-mono text-[11px] font-medium uppercase tracking-[0.1em] text-live">
+        What it handles
+      </p>
+      <h2 class="mt-3 text-3xl sm:text-4xl font-extrabold tracking-[-0.025em] text-white">
+        Everything running locally, in one place.
+      </h2>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-[340px_1fr] gap-8 lg:gap-10 items-start">
+      <!-- Desktop vertical tablist / Mobile horizontal pill bar -->
+      <div
+        role="tablist"
+        aria-label="Porthole features"
+        class="flex lg:flex-col gap-2 overflow-x-auto pb-2 lg:pb-0 -mx-4 px-4 lg:mx-0 lg:px-0"
+      >
+        {tabsWithAssets.map((tab, i) => (
+          <button
+            type="button"
+            role="tab"
+            id={`tab-${tab.id}`}
+            aria-selected={i === 0 ? 'true' : 'false'}
+            aria-controls={`panel-${tab.id}`}
+            data-feature-tab={tab.id}
+            class:list={[
+              'feature-tab-btn relative shrink-0 lg:shrink text-left rounded-xl px-4 py-2.5 lg:py-4 transition-all cursor-pointer border',
+              i === 0
+                ? 'bg-surface border-white/12 text-white'
+                : 'bg-transparent border-transparent text-muted hover:bg-white/[0.03] hover:text-white',
+            ]}
+          >
+            <span
+              class:list={[
+                'feature-tab-bar hidden lg:block absolute left-0 top-3 bottom-3 w-[3px] rounded-full transition-opacity',
+                i === 0 ? 'bg-live opacity-100' : 'bg-live opacity-0',
+              ]}
+            ></span>
+            <div class="text-sm lg:text-[15px] font-bold tracking-[-0.015em] whitespace-nowrap lg:whitespace-normal">
+              {tab.title}
+            </div>
+            <div class="hidden lg:block mt-1 text-xs leading-relaxed text-muted">
+              {tab.subtitle}
+            </div>
+          </button>
+        ))}
+      </div>
+
+      <!-- Right Panel -->
+      <div>
+        {tabsWithAssets.map((tab, i) => (
+          <div
+            role="tabpanel"
+            id={`panel-${tab.id}`}
+            aria-labelledby={`tab-${tab.id}`}
+            data-feature-panel={tab.id}
+            class:list={[i === 0 ? 'block' : 'hidden']}
+          >
+            <!-- Visual Card -->
+            <div class="overflow-hidden rounded-2xl border border-white/10 bg-surface shadow-[0_18px_50px_rgba(0,0,0,0.4)]">
+              {tab.hasRealImage && tab.image ? (
+                <img
+                  src={tab.image}
+                  alt={tab.imageAlt}
+                  loading="lazy"
+                  class="block w-full aspect-[16/10] object-cover"
+                />
+              ) : (
+                <div class="relative aspect-[16/10] w-full bg-gradient-to-br from-[#1A2433] via-[#131A24] to-[#0E141C] p-5 sm:p-7 flex flex-col justify-between">
+                  <div class="flex items-center justify-between">
+                    <span class="font-mono text-[10px] uppercase tracking-[0.1em] text-live bg-live/12 border border-live/25 px-2.5 py-1 rounded-full">
+                      {tab.badge}
+                    </span>
+                    <div class="flex items-center gap-1.5">
+                      <span class="h-2 w-2 rounded-full bg-white/15"></span>
+                      <span class="h-2 w-2 rounded-full bg-white/15"></span>
+                      <span class="h-2 w-2 rounded-full bg-white/15"></span>
+                    </div>
+                  </div>
+
+                  {tab.id === 'ports-worktrees' && (
+                    <div class="my-auto mx-auto w-full max-w-[440px] rounded-xl border border-white/12 bg-[#0F141B]/95 p-4 shadow-2xl space-y-2.5 font-mono text-xs">
+                      <div class="flex items-center justify-between border-b border-white/10 pb-2 text-[11px]">
+                        <span class="font-sans font-semibold text-white">Dev · Databases · Docker · Other</span>
+                        <span class="text-live tabular">4 ports</span>
+                      </div>
+                      <div class="flex items-center justify-between rounded-lg bg-white/[0.04] px-3 py-2">
+                        <div>
+                          <div class="font-sans font-semibold text-white">acme-web <span class="text-live font-mono text-[10px] ml-1">main</span></div>
+                          <div class="text-[10px] text-muted">vite · ~/dev/acme-web</div>
+                        </div>
+                        <span class="rounded bg-live/15 px-2 py-0.5 text-live tabular">:5173</span>
+                      </div>
+                      <div class="flex items-center justify-between rounded-lg bg-white/[0.04] px-3 py-2">
+                        <div>
+                          <div class="font-sans font-semibold text-white">acme-web <span class="text-focus font-mono text-[10px] ml-1">feat/billing</span></div>
+                          <div class="text-[10px] text-muted">vite · worktree</div>
+                        </div>
+                        <span class="rounded bg-focus/15 px-2 py-0.5 text-focus tabular">:5174</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {tab.id === 'live-console' && (
+                    <div class="my-auto mx-auto w-full max-w-[480px] rounded-xl border border-white/12 bg-[#0F141B]/95 p-4 shadow-2xl space-y-2 font-mono text-[11px]">
+                      <div class="flex items-center justify-between text-[10px] text-muted border-b border-white/10 pb-2">
+                        <span>Sources: Supervised · Docker · Log File · Unified</span>
+                        <span class="text-live">● Live</span>
+                      </div>
+                      <div class="text-white/85"><span class="text-focus">INFO</span>  POST /api/v1/checkout <span class="text-live">200</span> 18ms</div>
+                      <div class="text-white/85"><span class="text-warn">WARN</span>  Slow query (184ms) on usage_events</div>
+                      <div class="rounded bg-red-500/12 border border-red-500/25 px-2.5 py-1.5 text-red-200">
+                        ERR  TypeError: invalid customerId at accounts.ts:48
+                      </div>
+                    </div>
+                  )}
+
+                  {tab.id === 'notes-ai' && (
+                    <div class="my-auto mx-auto w-full max-w-[480px] rounded-xl border border-white/12 bg-[#0F141B]/95 p-4 shadow-2xl space-y-2.5 font-mono text-[11px]">
+                      <div class="flex items-center justify-between border-b border-white/10 pb-2">
+                        <span class="text-muted text-[10px]">Notes · Autosaved · Folded blocks</span>
+                        <span class="rounded bg-live/15 border border-live/30 px-2 py-0.5 text-[10px] text-live">Copy for AI ▾</span>
+                      </div>
+                      <div class="text-white/90"><span class="text-focus">SELECT</span> * <span class="text-focus">FROM</span> users <span class="text-focus">WHERE</span> id = <span class="text-live">42</span>;</div>
+                      <div class="text-white/85">prisma.user.<span class="text-live">findMany</span>({`{ where: { active: true } }`})</div>
+                      <div class="flex flex-wrap gap-1.5 pt-1 text-[10px]">
+                        <span class="rounded-md bg-white/[0.06] px-2 py-0.5 text-white/80">Claude Code</span>
+                        <span class="rounded-md bg-white/[0.06] px-2 py-0.5 text-white/80">Codex</span>
+                        <span class="rounded-md bg-white/[0.06] px-2 py-0.5 text-white/80">Gemini CLI</span>
+                        <span class="rounded-md bg-white/[0.06] px-2 py-0.5 text-white/80">OpenCode</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {tab.id === 'projects-docker' && (
+                    <div class="my-auto mx-auto w-full max-w-[460px] rounded-xl border border-white/12 bg-[#0F141B]/95 p-4 shadow-2xl space-y-2 font-mono text-[11px]">
+                      <div class="flex items-center justify-between border-b border-white/10 pb-2">
+                        <span class="font-sans font-semibold text-white text-xs">mprocs.yaml · Saved Stack</span>
+                        <span class="text-live text-[10px]">Start All ▶</span>
+                      </div>
+                      <div class="flex justify-between text-white/85"><span>web: npm run dev</span><span class="text-live">:5173</span></div>
+                      <div class="flex justify-between text-white/85"><span>api: node api-server.mjs</span><span class="text-live">:8080</span></div>
+                      <div class="flex justify-between text-white/85"><span>compose: postgres + redis</span><span class="text-focus">:5432</span></div>
+                    </div>
+                  )}
+
+                  <div class="text-[11px] text-muted/70 font-mono">
+                    {tab.subtitle}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <!-- Copy & Highlights -->
+            <div class="mt-6">
+              <p class="text-[15px] leading-relaxed text-muted">
+                {tab.description}
+              </p>
+              <ul class="mt-4 space-y-2">
+                {tab.highlights.map((item) => (
+                  <li class="flex items-start gap-2.5 text-sm text-white/85">
+                    <span class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-live"></span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+              {tab.guideHref && tab.guideLabel && (
+                <a
+                  href={tab.guideHref}
+                  class="mt-5 inline-flex items-center gap-1.5 text-xs font-semibold text-focus hover:text-white transition-colors"
+                >
+                  {tab.guideLabel}
+                  <span aria-hidden="true">→</span>
+                </a>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const tabButtons = document.querySelectorAll<HTMLButtonElement>('[data-feature-tab]');
+  const tabPanels = document.querySelectorAll<HTMLElement>('[data-feature-panel]');
+
+  tabButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetId = btn.dataset.featureTab;
+
+      tabButtons.forEach((b) => {
+        const isSelected = b.dataset.featureTab === targetId;
+        b.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+        b.classList.toggle('bg-surface', isSelected);
+        b.classList.toggle('border-white/12', isSelected);
+        b.classList.toggle('text-white', isSelected);
+        b.classList.toggle('bg-transparent', !isSelected);
+        b.classList.toggle('border-transparent', !isSelected);
+        b.classList.toggle('text-muted', !isSelected);
+
+        const bar = b.querySelector('.feature-tab-bar');
+        bar?.classList.toggle('opacity-100', isSelected);
+        bar?.classList.toggle('opacity-0', !isSelected);
+      });
+
+      tabPanels.forEach((panel) => {
+        const isMatch = panel.dataset.featurePanel === targetId;
+        panel.classList.toggle('block', isMatch);
+        panel.classList.toggle('hidden', !isMatch);
+      });
+    });
+  });
+</script>

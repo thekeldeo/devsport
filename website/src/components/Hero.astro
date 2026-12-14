@@ -1,0 +1,134 @@
+---
+import HeroDemo from './HeroDemo.astro';
+
+interface Props {
+  version?: string;
+  dmgUrl?: string;
+  brewCommand?: string;
+}
+
+const {
+  version = 'v0.1.0',
+  dmgUrl = 'https://github.com/thekeldeo/dev-bar/releases/latest/download/Porthole.dmg',
+  brewCommand = 'brew install --cask thekeldeo/tap/porthole',
+} = Astro.props;
+---
+
+<section class="hero-glow relative pt-28 pb-16 sm:pt-36 sm:pb-24 px-4">
+  <div class="mx-auto max-w-[720px] text-center">
+    <!-- App Icon -->
+    <div class="mx-auto mb-6 inline-flex items-center justify-center">
+      <img
+        src="/images/logo-240.png"
+        alt="Porthole macOS App Icon"
+        width="112"
+        height="112"
+        class="h-24 w-24 sm:h-28 sm:w-28 rounded-[26px] shadow-[0_24px_60px_rgba(0,0,0,0.65),0_0_40px_rgba(34,197,94,0.14)]"
+      />
+    </div>
+
+    <!-- Native Trust Pill -->
+    <div class="mb-6 flex justify-center">
+      <a
+        href="/changelog/"
+        class="group inline-flex items-center gap-2 rounded-full border border-white/10 bg-surface/90 px-3.5 py-1.5 text-xs text-muted shadow-sm transition-colors hover:border-white/20 hover:text-white"
+      >
+        <span class="h-1.5 w-1.5 rounded-full bg-live live-dot"></span>
+        <span class="font-mono text-[11px] uppercase tracking-[0.06em] text-white/90">Native Swift 6</span>
+        <span class="text-white/25">·</span>
+        <span>4.3 MB</span>
+        <span class="text-white/25">·</span>
+        <span>Zero Electron</span>
+        <span class="ml-0.5 text-muted transition-transform group-hover:translate-x-0.5">→</span>
+      </a>
+    </div>
+
+    <!-- Headline -->
+    <h1 class="text-4xl sm:text-6xl font-extrabold tracking-[-0.03em] text-white leading-[1.06]">
+      Mission control for localhost.
+    </h1>
+
+    <!-- Subheadline -->
+    <p class="mx-auto mt-5 max-w-[580px] text-base sm:text-lg leading-relaxed text-muted">
+      Porthole is a free, open-source macOS menu bar utility and live log console.
+      Inspect active ports by Git worktree, control Docker Compose, and copy context straight to your AI coding agent.
+    </p>
+
+    <!-- Primary CTA + Homebrew Copy Box -->
+    <div class="mt-8 flex flex-col items-center gap-3.5">
+      <a
+        id="hero-download-cta"
+        href={dmgUrl}
+        class="inline-flex items-center justify-center gap-2.5 rounded-full bg-live px-7 py-3.5 text-[15px] font-bold text-[#07120B] shadow-[0_10px_30px_rgba(34,197,94,0.28)] transition-all duration-150 hover:bg-live-bright hover:shadow-[0_12px_36px_rgba(34,197,94,0.4)] active:scale-[0.98]"
+      >
+        <svg class="h-4 w-4 fill-current" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.67-.81 1.12-1.94 1-3.08-.96.04-2.13.64-2.82 1.45-.61.71-1.15 1.86-1.01 2.97 1.08.08 2.16-.53 2.83-1.34Z" />
+        </svg>
+        Download for Mac
+      </a>
+
+      <div class="flex items-center gap-3 w-full max-w-[340px]">
+        <div class="h-px flex-1 bg-white/10"></div>
+        <span class="text-xs font-medium text-muted/70">or</span>
+        <div class="h-px flex-1 bg-white/10"></div>
+      </div>
+
+      <!-- Homebrew Copy Box -->
+      <div
+        role="group"
+        aria-label="Homebrew install command"
+        class="flex items-center gap-3 rounded-xl border border-white/10 bg-surface px-4 py-2.5 shadow-inner max-w-full"
+      >
+        <code class="font-mono text-xs sm:text-[13px] text-white/90 truncate select-all">
+          <span class="text-live select-none">$ </span>{brewCommand}
+        </code>
+        <button
+          type="button"
+          id="copy-brew-btn"
+          data-command={brewCommand}
+          aria-label="Copy Homebrew command"
+          class="shrink-0 rounded-lg border border-white/10 bg-white/[0.04] p-1.5 text-muted transition-colors hover:border-white/20 hover:bg-white/[0.1] hover:text-white cursor-pointer"
+        >
+          <svg id="copy-icon" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect>
+            <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+          </svg>
+          <svg id="check-icon" class="hidden h-4 w-4 text-live" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="20 6 9 17 4 12"></polyline>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Metadata Trust Line -->
+      <p class="mt-1 font-mono text-xs text-muted/80 tabular">
+        Free · Open Source · <a href="/changelog/" class="underline decoration-white/20 underline-offset-4 hover:text-white transition-colors">{version}</a> · macOS 14+
+      </p>
+    </div>
+  </div>
+
+  <!-- Hero Demo Showcase -->
+  <div class="mx-auto mt-14 sm:mt-16 max-w-[1040px]">
+    <HeroDemo />
+  </div>
+</section>
+
+<script>
+  const copyBtn = document.getElementById('copy-brew-btn');
+  const copyIcon = document.getElementById('copy-icon');
+  const checkIcon = document.getElementById('check-icon');
+
+  copyBtn?.addEventListener('click', async () => {
+    const cmd = copyBtn.getAttribute('data-command') || '';
+    try {
+      await navigator.clipboard.writeText(cmd);
+      copyIcon?.classList.add('hidden');
+      checkIcon?.classList.remove('hidden');
+      setTimeout(() => {
+        copyIcon?.classList.remove('hidden');
+        checkIcon?.classList.add('hidden');
+      }, 1800);
+    } catch {
+      // Clipboard API unavailable
+    }
+  });
+</script>

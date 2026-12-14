@@ -1,0 +1,47 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import Navbar from '../../components/Navbar.astro';
+import Footer from '../../components/Footer.astro';
+---
+
+<BaseLayout
+  title="How to find and stop what is using a port on macOS — Porthole"
+  description="Use lsof in Terminal or Porthole in your macOS menu bar to inspect listening TCP ports, see which repo owns them, and stop or restart local servers."
+>
+  <Navbar />
+  <main class="pt-32 pb-24 px-4">
+    <article class="mx-auto max-w-[740px] space-y-6 text-sm sm:text-[15px] leading-relaxed text-muted">
+      <a href="/guides/" class="inline-flex items-center gap-1.5 text-xs font-mono text-muted hover:text-white transition-colors">
+        ← All Guides
+      </a>
+      <h1 class="text-3xl sm:text-4xl font-extrabold tracking-[-0.03em] text-white leading-tight">
+        How to find and stop what is using a port on macOS
+      </h1>
+      <p>
+        When a dev server fails with <code class="font-mono text-white">EADDRINUSE: address already in use :::3000</code>,
+        you can inspect the owning process directly in Terminal or manage it from your menu bar with Porthole.
+      </p>
+
+      <h2 class="pt-4 text-xl font-bold text-white">1. The manual Terminal way</h2>
+      <pre class="overflow-x-auto rounded-xl border border-white/10 bg-surface p-4 font-mono text-xs text-white/90"><code>{`# Find the PID listening on port 3000
+lsof -nP -iTCP:3000 -sTCP:LISTEN
+
+# Stop it gracefully (replace PID)
+kill <PID>`}</code></pre>
+      <p>
+        The downside of <code class="font-mono text-white">lsof</code> is that it only shows a generic binary name like
+        <code class="font-mono text-white">node</code> or <code class="font-mono text-white">python3</code>—not which
+        Git branch, worktree, or project folder spawned it.
+      </p>
+
+      <h2 class="pt-4 text-xl font-bold text-white">2. The menu bar way with Porthole</h2>
+      <p>
+        Porthole resolves each listening TCP port back to its working directory, parent runner, and Git worktree, then
+        sorts them into <strong class="text-white">Dev</strong>, <strong class="text-white">Databases</strong>,
+        <strong class="text-white">Docker</strong>, and <strong class="text-white">Other</strong> tabs. From one
+        popover you can open the folder in your editor, stream live logs in Porthole Console, or stop and restart the server.
+      </p>
+    </article>
+  </main>
+  <Footer />
+</BaseLayout>

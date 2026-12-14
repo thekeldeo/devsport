@@ -1,0 +1,40 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import Navbar from '../../components/Navbar.astro';
+import Footer from '../../components/Footer.astro';
+---
+
+<BaseLayout
+  title="Managing localhost dev servers across Git worktrees — Porthole"
+  description="How to run parallel feature branches and AI-agent Git worktrees without losing track of localhost ports or launch commands."
+>
+  <Navbar />
+  <main class="pt-32 pb-24 px-4">
+    <article class="mx-auto max-w-[740px] space-y-6 text-sm sm:text-[15px] leading-relaxed text-muted">
+      <a href="/guides/" class="inline-flex items-center gap-1.5 text-xs font-mono text-muted hover:text-white transition-colors">
+        ← All Guides
+      </a>
+      <h1 class="text-3xl sm:text-4xl font-extrabold tracking-[-0.03em] text-white leading-tight">
+        Managing localhost dev servers across multiple Git worktrees
+      </h1>
+      <p>
+        Running two or three Git worktrees at once—one for <code class="font-mono text-white">main</code>, one for a
+        feature branch, and one for an AI coding agent—quickly turns into a maze of anonymous
+        <code class="font-mono text-white">localhost:5173</code>, <code class="font-mono text-white">:5174</code>, and
+        <code class="font-mono text-white">:8080</code> tabs.
+      </p>
+      <h2 class="pt-4 text-xl font-bold text-white">Automatic worktree grouping</h2>
+      <p>
+        Porthole inspects each listening process's working directory, detects the underlying Git repository and worktree
+        branch, and groups sibling ports together in both the menu bar popover and Console sidebar.
+      </p>
+      <h2 class="pt-4 text-xl font-bold text-white">Save live ports as a reusable stack</h2>
+      <p>
+        Select multiple running processes in Porthole Console, right-click, and choose
+        <strong class="text-white">Create Project from Selection…</strong>. Porthole prefills each launch command,
+        working directory, and port—and lets you export the whole setup to <code class="font-mono text-white">mprocs.yaml</code>.
+      </p>
+    </article>
+  </main>
+  <Footer />
+</BaseLayout>
