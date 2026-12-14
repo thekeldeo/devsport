@@ -1,0 +1,59 @@
+## Purpose
+
+Let developers edit mixed diagnostic text in local documents independently of live console output.
+
+## ADDED Requirements
+
+### Requirement: Plain text documents
+Notes SHALL support multiple editable documents with native cut, copy, paste, select all, undo, redo and find.
+
+#### Scenario: First paste
+- **WHEN** a user opens empty Notes and pastes multiline Unicode text
+- **THEN** the editor accepts it immediately with whitespace intact and no format tabs, cards, decoder panels, facets, timeline, Compare or Set Baseline controls
+
+#### Scenario: Switch documents
+- **WHEN** a user creates a second document and returns to the first
+- **THEN** its text, selection, undo history and scroll position remain independent
+
+### Requirement: Independent rendering
+Notes SHALL accept input independently of hidden log rendering and pending syntax work.
+
+#### Scenario: Busy target
+- **WHEN** a user pauses Logs, opens Notes, pastes a large document and types while logs arrive
+- **THEN** input appears before analysis completes, incoming lines cause no editor redraw or hidden log layout, and returning to Logs restores the retained reading position with buffered lines available on resume
+
+### Requirement: Explicit text transfer
+Send to Notes SHALL copy selected log text into a new editable document in source order.
+
+#### Scenario: Clear source
+- **WHEN** the user sends two entries, clears Logs and switches targets
+- **THEN** both messages remain editable in the document without a live connection to the source
+
+### Requirement: Automatic mixed syntax
+Notes SHALL highlight recognized regions independently and leave uncertain text editable as plain text.
+
+#### Scenario: Mixed paste
+- **WHEN** prose surrounds JSON, SQL, Mongoose find calls, Prisma findMany, Sequelize findAll, TypeORM findBy and an error stack
+- **THEN** JSON keys and values, SQL keywords and literals, query methods and operators, error names and frame locations are distinguished inline without changing the source
+
+#### Scenario: Edit during recognition
+- **WHEN** an edit breaks a recognized block before analysis finishes
+- **THEN** stale results cannot replace current styling or move the caret and adjacent valid blocks remain recognizable
+
+### Requirement: Lossless folding
+Notes SHALL offer inline collapse and expansion for nested JSON containers, SQL statements and subqueries, Mongoose and ORM calls, and error stacks.
+
+#### Scenario: Copy collapsed content
+- **WHEN** a user collapses each supported block and copies the whole document
+- **THEN** the clipboard includes all hidden text exactly and expanding restores the original lines
+
+#### Scenario: Find hidden text
+- **WHEN** Find selects a match inside a fold
+- **THEN** the enclosing folds expand to reveal the editable match
+
+### Requirement: Durable notes
+Notes SHALL preserve existing saved entries and autosave document edits locally.
+
+#### Scenario: Upgrade and quit
+- **WHEN** a user opens saved scratch and captured entries, edits one and immediately quits and reopens
+- **THEN** the latest edit survives alongside original titles, annotations, tags, context and untouched messages

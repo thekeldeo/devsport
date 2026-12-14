@@ -127,3 +127,72 @@ import Testing
     try memStore.save([])
     #expect(memStore.load().isEmpty)
 }
+
+@MainActor
+@Test func noteDocumentsUpgradeAndRollbackPreserveMetadata() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let legacy = LogNotesStore(jsonFileURL: dir.appendingPathComponent("v1.json"))
+    let line = LogNoteContextLine(formattedTimestamp: "12:00", serviceLabel: "api", source: .docker,
+                                  severity: .error, message: "problem", isPrimary: true)
+    let first = LogNoteEntry(entryTimestamp: Date(), source: .docker, message: "capture", annotation: "keep",
+                             title: "title", tags: ["review"], contextLines: [line])
+    let second = LogNoteEntry(entryTimestamp: Date(), source: .supervised, message: "scratch", origin: .scratchpad)
+    try legacy.save([first, second])
+    let copy = dir.appendingPathComponent("copy.json")
+    try FileManager.default.copyItem(at: dir.appendingPathComponent("v1.json"), to: copy)
+    let adapter = LogNotesStore(jsonFileURL: copy)
+    let documents = NoteDocuments(storage: adapter)
+    let expected = adapter.load()
+    #expect(documents.entries == expected)
+    #expect(documents.text == "capture\n\nscratch")
+    documents.attach(read: { "edited 🙂" }, replace: { _ in })
+    documents.changed()
+    documents.detach()
+    documents.append("new")
+    documents.flush()
+    let reopened = NoteDocuments(storage: adapter)
+    #expect(reopened.text == "edited 🙂\n\nnew")
+    #expect(reopened.snapshot.count == 1)
+    var rollback = LogNotesStore(jsonFileURL: copy).load()
+    rollback[0].sharedText = nil
+    #expect(rollback == expected)
+    reopened.clearAll()
+    reopened.flush()
+    #expect(adapter.load().isEmpty)
+    #expect(NoteDocuments(storage: adapter).text.isEmpty)
+    #expect(legacy.load().first?.message == "capture")
+}
+
+private final class DelayedNotesStorage: LogNotesPersisting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var writes = 0
+    private var data = [LogNoteEntry]()
+    var attempts: Int { lock.withLock { writes } }
+    func load() -> [LogNoteEntry] { lock.withLock { data } }
+    func save(_ notes: [LogNoteEntry]) throws {
+        let attempt = lock.withLock { writes += 1; return writes }
+        if attempt == 1 { throw CocoaError(.fileWriteUnknown) }
+        if attempt == 2 { Thread.sleep(forTimeInterval: 0.15) }
+        lock.withLock { data = notes }
+    }
+}
+
+@MainActor
+@Test func noteDocumentsRetryAndDrainStaleWrites() async throws {
+    let storage = DelayedNotesStorage()
+    let documents = NoteDocuments(storage: storage)
+    documents.append("first")
+    documents.flush()
+    #expect(documents.saveFailed)
+    documents.append("retry")
+    for _ in 0..<100 where storage.attempts < 2 {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(storage.attempts == 2)
+    documents.append("latest")
+    documents.flush()
+    #expect(!documents.saveFailed)
+    #expect(storage.load().first?.message == "first\n\nretry\n\nlatest")
+    #expect(storage.attempts == 3)
+}

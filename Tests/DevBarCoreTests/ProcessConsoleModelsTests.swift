@@ -252,36 +252,3 @@ import Testing
     #expect(manual.sourceSequence == nil)
     #expect(manual.sourceClearEpoch == 0)
 }
-
-@Test func logNoteTimingFormatterComputesConsecutiveBaselineAndScratchpadDeltas() {
-    let base = Date(timeIntervalSince1970: 1_700_000_000)
-    let log1 = LogNoteEntry(entryTimestamp: base, source: .supervised, message: "one")
-    let scratch = LogNoteEntry(entryTimestamp: base.addingTimeInterval(0.050), source: .supervised, message: "hypothesis", origin: .scratchpad)
-    let log2 = LogNoteEntry(entryTimestamp: base.addingTimeInterval(0.014), source: .supervised, message: "two")
-    let log3 = LogNoteEntry(entryTimestamp: base.addingTimeInterval(1.434), source: .supervised, message: "three")
-    let logEarlier = LogNoteEntry(entryTimestamp: base.addingTimeInterval(1.184), source: .supervised, message: "four")
-
-    let notes = [log1, scratch, log2, log3, logEarlier]
-
-    // Consecutive deltas omit first log note and skip scratchpad note
-    let consecutive = LogNoteTimingFormatter.computeTimings(for: notes, baselineNoteID: nil)
-    #expect(consecutive[log1.id] == nil)
-    #expect(consecutive[scratch.id] == nil)
-    #expect(consecutive[log2.id]?.badgeText == "+14ms")
-    #expect(consecutive[log3.id]?.badgeText == "+1.42s")
-    #expect(consecutive[logEarlier.id]?.badgeText == "-250ms")
-
-    // Baseline pinned to log2
-    let baselineLog2 = LogNoteTimingFormatter.computeTimings(for: notes, baselineNoteID: log2.id)
-    #expect(baselineLog2[log2.id]?.badgeText == "Baseline (0ms)")
-    #expect(baselineLog2[log2.id]?.isBaseline == true)
-    #expect(baselineLog2[log1.id]?.badgeText == "-14ms")
-    #expect(baselineLog2[log3.id]?.badgeText == "+1.42s")
-    #expect(baselineLog2[scratch.id] == nil)
-
-    // Scratchpad explicitly pinned as baseline shows Baseline (0ms) and anchors log notes
-    let baselineScratch = LogNoteTimingFormatter.computeTimings(for: notes, baselineNoteID: scratch.id)
-    #expect(baselineScratch[scratch.id]?.badgeText == "Baseline (0ms)")
-    #expect(baselineScratch[log1.id]?.badgeText == "-50ms")
-    #expect(baselineScratch[log3.id]?.badgeText == "+1.38s")
-}

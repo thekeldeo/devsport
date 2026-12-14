@@ -20,6 +20,34 @@ To save the process in an existing project, use **Add to Project** from the same
 - **Reusable projects.** Create a project from scratch or from live processes. Edit the saved launch commands, working directories, and ports in the project editor. Import or export project configurations as `mprocs.yaml`.
 - **Settings.** Choose watched workspace folders, set your preferred editor and terminal, and start Porthole at login.
 
+### Notes editor
+
+Open **Notes** and paste with **Cmd+V**. Notes uses one autosaved text editor. In Logs, select lines and press **Cmd+Shift+N** to append their messages after a blank line. Switching processes and clearing Logs leave Notes intact.
+
+Previously saved notes appear together in order. Open **More** for export and saved details. Choose **Clear All** and confirm to erase the editor and its saved details. This leaves Logs intact and cannot be undone.
+
+Use **Cmd+F** to find text, **Cmd+Z** to undo, and **Cmd+Shift+Z** to redo. Click the arrow by a line number or press **Cmd+Option+[** to collapse a block and **Cmd+Option+]** to expand it. **Cmd+A** then **Cmd+C** copies the source including folded text.
+
+Paste this sample as a single document to try JSON, SQL, Mongoose, Prisma, Sequelize, TypeORM and a stack trace together.
+
+```text
+{"data": [
+  {"id": 1},
+  {"id": 2}
+]}
+SELECT * FROM (SELECT id FROM users)
+WHERE id = 2;
+User.find({ age: { $gt: 18 } }).populate("team")
+prisma.user.findMany({ where: { active: true } })
+User.findAll({ where: { active: true } })
+repo.findBy({ active: true })
+TypeError: invalid id
+    at read (api.js:12:3)
+    at main (app.js:3:1)
+```
+
+Recognition is local and never executes a query. Highlighting follows the visible lines after typing pauses. Incomplete syntax, unfamiliar query methods and very long lines may remain plain text. Recognition considers a window of up to 65,536 UTF-16 units.
+
 ### Log capture
 
 If a process is already writing to another terminal, use **Relaunch Supervised** to restart it under Porthole and capture its output. For supervised Node and npm commands, Porthole captures stdout and discards stderr. Run the command in a terminal to see stderr diagnostics, or redirect stderr into stdout with `2>&1` in the launch command to capture both in the same stream.

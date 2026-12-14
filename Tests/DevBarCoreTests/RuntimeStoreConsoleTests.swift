@@ -1505,7 +1505,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
 }
 
 @MainActor
-@Test func runtimeStoreConsoleNotesCaptureFilterCopyAndSurviveLogLifecycle() async throws {
+@Test func runtimeStoreConsoleNotesSurviveLogLifecycle() async throws {
     let probe = SpyConsolePortProbe()
     let unified = MockConsoleUnifiedLogStreamer()
     let structured = #"request payload={"nested":"{\"city\":\"Hanoi\"}","sql":"SELECT id FROM users WHERE active = true"}"#
@@ -1541,88 +1541,33 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     }
 
     try await waitUntil { store.displayedLogEntries.count == 3 && unified.hasContinuation(forPID: 4821) }
-    let initialSession = try #require(store.logMetadata.sessionID)
     let structuredRow = try #require(store.displayedLogEntries.first { $0.message == structured })
-    store.sendLogEntriesToNotes(entrySequenceOverride: structuredRow.sequence)
-    let removed = try #require(store.logNotes.first)
-    #expect(removed.message == structured)
-    #expect(removed.sourceSessionID == initialSession)
-    #expect(removed.capturedAt == start)
-    #expect(removed.serviceLabel == store.logMetadata.targets.first?.serviceLabel)
-    #expect(removed.subsystem == "test.subsystem")
-    #expect(store.consoleDetailTab == .logs)
-    #expect(store.expandedStructuredLogEntryIDs.isEmpty)
-    store.sendLogEntriesToNotes(entrySequenceOverride: structuredRow.sequence)
-    #expect(store.logNotes.count == 1)
-    store.deleteLogNote(id: removed.id)
-    #expect(store.logNotes.isEmpty)
-
-    store.selectedLogEntryIDs = Set(store.displayedLogEntries.map(\.sequence))
-    store.sendLogEntriesToNotes()
-    #expect(store.logNotes.map(\.message) == ["first message", structured, "last message"])
-    store.sendLogEntriesToNotes()
-    #expect(store.logNotes.count == 3)
-    let note = try #require(store.logNotes.first { $0.message == structured })
-    #expect(note.id != removed.id)
-    try await waitUntil { store.structuredLogNote(note.id) != nil }
-    let content = try #require(store.structuredLogNote(note.id))
-    let nested = try #require(content.nestedJSON)
-    let sql = try #require(content.parsed.embeddedSQLFields.first)
-    #expect(RuntimeStore.formattedLogNotePayload(note, content: content, raw: false) == nested.formatted)
-    #expect(RuntimeStore.formattedLogNotePayload(note, content: content, raw: true) == content.parsed.rawPayload)
-    #expect(RuntimeStore.formattedLogNotePayload(note, content: content, raw: false, fieldIndex: 0) == sql.formattedPayload)
-    #expect(RuntimeStore.formattedLogNotePayload(note, content: content, raw: true, fieldIndex: 0) == sql.rawPayload)
-    #expect(RuntimeStore.formattedLogNotePayload(note, content: content, raw: false, fieldIndex: 1) == nil)
-    #expect(store.formattedLogNoteLine(note).hasSuffix(structured))
-    let plain = try #require(store.logNotes.first)
-    #expect(RuntimeStore.formattedLogNotePayload(plain, content: nil, raw: true) == "first message")
-
-    let oldSelection = store.selectedConsoleItems
-    let oldRows = store.displayedLogEntries
     store.isLogTailPaused = true
-    store.logSearchMode = .find
-    store.logSearchQuery = "message"
-    store.consoleDetailTab = .notes
-    store.updateLogNoteAnnotation(id: note.id, annotation: "Inspect SQL later")
-    store.toggleLogNoteNestedJSONExpansion(id: note.id)
-    let edited = try #require(store.logNotes.first { $0.id == note.id })
-    #expect(RuntimeStore.formattedLogNotePayload(edited, content: content, raw: false) == content.parsed.formattedPayload)
-    store.notesSearchQuery = "inspect SQL"
-    #expect(store.filteredLogNotes == [edited])
-    store.notesSearchQuery = sql.formattedPayload
-    #expect(store.filteredLogNotes == [edited])
-    store.consoleDetailTab = .logs
-    #expect(store.selectedConsoleItems == oldSelection)
-    #expect(store.logSearchQuery == "message")
+    store.sendLogEntriesToNotes(entrySequenceOverride: structuredRow.sequence)
+    let edited = try #require(store.documents.snapshot.first)
+    #expect(edited.message == structured)
+    #expect(store.consoleDetailTab == .notes)
     #expect(store.isLogTailPaused)
-    try await waitUntil { !store.isLogSearchPending }
-    #expect(store.displayedLogEntries == oldRows)
-
     for i in 4...7 { unified.emit(.entry(event(Double(i), "rollover \(i)")), forPID: 4821) }
     try await waitUntil { store.logSession.entries.last?.message == "rollover 7" }
     #expect(!store.logSession.entries.contains(structuredRow))
-    #expect(store.logNotes.contains(edited))
+    #expect(store.documents.snapshot.contains(edited))
     let previousEpoch = store.logSession.clearEpoch
     store.clearConsoleLogs()
     try await waitUntil { store.logSession.clearEpoch != previousEpoch }
-    #expect(store.logNotes.contains(edited))
+    #expect(store.documents.snapshot.contains(edited))
+    store.consoleDetailTab = .logs
+    store.isLogTailPaused = false
     unified.emit(.entry(event(8, "after Clear")), forPID: 4821)
     try await waitUntil { store.displayedLogEntries.last?.message == "after Clear" }
-    store.sendLogEntriesToNotes(entrySequenceOverride: store.displayedLogEntries.last?.sequence)
-    #expect(store.logNotes.last?.sourceClearEpoch == previousEpoch + 1)
-    #expect(store.logNotes.last?.sourceSessionID == initialSession)
-
-    store.consoleDetailTab = .notes
+    store.sendLogEntryWithContextToNotes(entrySequence: store.displayedLogEntries.last!.sequence)
+    #expect(store.documents.text == structured + "\n\nafter Clear")
     store.openConsole(for: .hostProcess(pid: 4822))
     #expect(store.consoleDetailTab == .logs)
     try await waitUntil { store.displayedLogEntries.last?.message == "another target" }
-    store.sendLogEntriesToNotes(entrySequenceOverride: store.displayedLogEntries.last?.sequence)
-    #expect(store.logNotes.last?.sourceSessionID != initialSession)
-    #expect(store.logNotes.contains(edited))
-    #expect(store.filteredLogNotes == [edited])
-    store.clearLogNotes()
-    #expect(store.logNotes.isEmpty)
-    #expect(store.structuredLogNote(note.id) == nil)
+    #expect(store.documents.text == structured + "\n\nafter Clear")
+    store.documents.clearAll()
+    #expect(store.documents.text.isEmpty)
     #expect(store.displayedLogEntries.last?.message == "another target")
 }
 

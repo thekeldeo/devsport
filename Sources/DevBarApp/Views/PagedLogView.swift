@@ -105,6 +105,9 @@ final class PagedLogView: NSScrollView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func layout() {
+        #if CONSOLE_BENCHMARK
+        ConsoleBenchmark.layouts += 1
+        #endif
         super.layout()
         if measuredSize != contentSize { update(anchor: anchor) }
         latest.frame = NSRect(x: max(0, bounds.width-176), y: isFlipped ? bounds.height-42 : 10, width: 160, height: 30)
@@ -145,6 +148,7 @@ final class PagedLogView: NSScrollView {
     }
 
     func apply(_ next: LogViewport) {
+        guard next.store.consoleDetailTab == .logs else { return }
         let old = rows
         let new = next.entries
         if new.isEmpty {
@@ -215,6 +219,7 @@ final class PagedLogView: NSScrollView {
     }
 
     private func update(anchor: (id: UInt64, offset: CGFloat)? = nil, find: UInt64? = nil) {
+        guard state.store.consoleDetailTab == .logs else { return }
         let width = contentSize.width, height = contentSize.height
         guard !updating, width > 60, height > 0, !rows.isEmpty else { return }
         updating = true

@@ -587,80 +587,6 @@ public struct LogNoteStructuredContent: Equatable, Hashable, Sendable {
     }
 }
 
-public struct LogNotePreparedAnalysis: Equatable, Hashable, Sendable {
-    public var message: String
-    public var workingDirectory: String?
-    public var structured: LogNoteStructuredContent?
-    public var runnableSQL: String?
-    public var embeddedRunnableSQL: [Int: String]
-    public var insights: LogNoteDeveloperInsights
-
-    public init(
-        message: String,
-        workingDirectory: String? = nil,
-        structured: LogNoteStructuredContent? = nil,
-        runnableSQL: String? = nil,
-        embeddedRunnableSQL: [Int: String] = [:],
-        insights: LogNoteDeveloperInsights = .empty
-    ) {
-        self.message = message
-        self.workingDirectory = workingDirectory
-        self.structured = structured
-        self.runnableSQL = runnableSQL
-        self.embeddedRunnableSQL = embeddedRunnableSQL
-        self.insights = insights
-    }
-
-    public static func analyze(
-        note: LogNoteEntry,
-        referenceDate: Date = Date(),
-        timeZone: TimeZone = .current
-    ) -> LogNotePreparedAnalysis {
-        let structured = LogNoteStructuredContent.parse(note.message)
-        var runnableSQL: String?
-        var embeddedRunnableSQL: [Int: String] = [:]
-
-        if let structured {
-            switch structured.parsed.kind {
-            case .sql:
-                runnableSQL = SQLParameterBinder.bindInline(
-                    sql: structured.parsed.rawPayload,
-                    inMessage: note.message
-                )?.formattedSQL
-            case .json:
-                for (index, field) in structured.parsed.embeddedSQLFields.enumerated() {
-                    if let bound = SQLParameterBinder.bind(
-                        sql: field.rawPayload,
-                        inJSONMessage: structured.parsed.rawPayload,
-                        keyPath: field.keyPath
-                    ) ?? SQLParameterBinder.bindInline(
-                        sql: field.rawPayload,
-                        inMessage: note.message
-                    ) {
-                        embeddedRunnableSQL[index] = bound.formattedSQL
-                    }
-                }
-            }
-        }
-
-        let insights = LogNoteValueDecoder.analyze(
-            message: note.message,
-            workingDirectory: note.workingDirectory,
-            referenceDate: referenceDate,
-            timeZone: timeZone
-        )
-
-        return LogNotePreparedAnalysis(
-            message: note.message,
-            workingDirectory: note.workingDirectory,
-            structured: structured,
-            runnableSQL: runnableSQL,
-            embeddedRunnableSQL: embeddedRunnableSQL,
-            insights: insights
-        )
-    }
-}
-
 public struct LogNoteEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
     public static let presetTags = ["Bug", "Slow", "Before", "After", "Auth", "SQL"]
 
@@ -673,6 +599,8 @@ public struct LogNoteEntry: Identifiable, Codable, Equatable, Hashable, Sendable
     public let subsystem: String?
     public let category: String?
     public var message: String
+    // Legacy multi-note files retain each original record alongside the edited buffer.
+    var sharedText: String?
     public let targetID: String?
     public let serviceLabel: String?
     public let serviceColorIndex: Int?
@@ -698,6 +626,7 @@ public struct LogNoteEntry: Identifiable, Codable, Equatable, Hashable, Sendable
         case subsystem
         case category
         case message
+        case sharedText
         case targetID
         case serviceLabel
         case serviceColorIndex
@@ -817,6 +746,7 @@ public struct LogNoteEntry: Identifiable, Codable, Equatable, Hashable, Sendable
         self.subsystem = try container.decodeIfPresent(String.self, forKey: .subsystem)
         self.category = try container.decodeIfPresent(String.self, forKey: .category)
         self.message = try container.decode(String.self, forKey: .message)
+        self.sharedText = try container.decodeIfPresent(String.self, forKey: .sharedText)
         self.targetID = try container.decodeIfPresent(String.self, forKey: .targetID)
         self.serviceLabel = try container.decodeIfPresent(String.self, forKey: .serviceLabel)
         self.serviceColorIndex = try container.decodeIfPresent(Int.self, forKey: .serviceColorIndex)
@@ -845,6 +775,7 @@ public struct LogNoteEntry: Identifiable, Codable, Equatable, Hashable, Sendable
         try container.encodeIfPresent(subsystem, forKey: .subsystem)
         try container.encodeIfPresent(category, forKey: .category)
         try container.encode(message, forKey: .message)
+        try container.encodeIfPresent(sharedText, forKey: .sharedText)
         try container.encodeIfPresent(targetID, forKey: .targetID)
         try container.encodeIfPresent(serviceLabel, forKey: .serviceLabel)
         try container.encodeIfPresent(serviceColorIndex, forKey: .serviceColorIndex)

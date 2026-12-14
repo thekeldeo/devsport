@@ -50,7 +50,7 @@ enum ConsoleBenchmark {
         let mode = CommandLine.arguments[1]
         let busy = CommandLine.arguments.contains("busy")
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".log")
-        let store = RuntimeStore(preferencesStore: FixturePreferences(), portProbe: FixtureProbe(logPath: mode == "file" ? file.path : nil, slowInspection: mode == "seed"),
+        let store = RuntimeStore(preferencesStore: FixturePreferences(), notesStore: LogNotesStore.inMemoryStore(), portProbe: FixtureProbe(logPath: mode == "file" ? file.path : nil, slowInspection: mode == "seed"),
                                  openPollInterval: 30, aiCLIDiscoverer: { [] })
         await store.prepareConsoleBenchmark()
         let supervisor = store.supervisor
@@ -93,6 +93,16 @@ enum ConsoleBenchmark {
             window.display()
             ConsoleTrace.event("SeedDisplay")
             try? await Task.sleep(for: .milliseconds(1100))
+            fflush(nil)
+            exit(0)
+        }
+        if mode == "notes" {
+            store.setConsoleWindowOpen(true)
+            while store.refreshCount == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+            store.selectConsoleTarget(.hostProcess(pid: 100000))
+            show()
+            while store.logSession.entryCount == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+            await notesTrial(store, window, busy)
             fflush(nil)
             exit(0)
         }

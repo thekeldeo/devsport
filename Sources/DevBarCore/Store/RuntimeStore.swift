@@ -421,19 +421,6 @@ public final class RuntimeStore {
     public var aiExportStatusMessage: String? = nil
 
     public var consoleDetailTab: ConsoleDetailTab = .logs
-    public private(set) var logNotes: [LogNoteEntry] = []
-    public var notesSearchQuery = ""
-    public var notesServiceFilter: String? = nil
-    public var notesPayloadFilter: LogNotePayloadFilter = .all
-    public var notesSeverityFilter: LogSeverity? = nil
-    public var notesTagFilter: String? = nil
-    public var compareNoteIDs: [UUID] = []
-    public private(set) var activeNoteDiff: LogNoteDiffResult? = nil
-    public private(set) var isComputingNoteDiff = false
-    public var noteDiffChangesOnly = true
-    public var timingBaselineNoteID: UUID? = nil
-    private var logNoteAnalysisCache = LogNoteAnalysisCache()
-
     public var onOpenConsoleWindow: (@MainActor () -> Void)?
 
     public private(set) var preferences: AppPreferences { didSet { consoleSidebarVersion &+= 1 } }
@@ -442,7 +429,7 @@ public final class RuntimeStore {
 
     public let featureFlags: DevBarFeatureFlags
     public let preferencesStore: any PreferencesPersisting
-    public let notesStore: any LogNotesPersisting
+    public let documents: NoteDocuments
     public let repoIndex: WorkspaceRepoIndex
     public let portProbe: any PortProbing
     public let supervisor: ProcessSupervisor
@@ -459,10 +446,6 @@ public final class RuntimeStore {
     @ObservationIgnored private var clearEpoch: UInt64 = 0
     @ObservationIgnored private var logRequestID: UUID?
     private var logTargetTask: Task<Void, Never>?
-    @ObservationIgnored private var logNotesDebounceTask: Task<Void, Never>?
-    @ObservationIgnored private var logNotesWriteTask: Task<Void, Never>?
-    @ObservationIgnored private var noteDiffTask: Task<Void, Never>?
-    @ObservationIgnored private var hasPendingLogNotesPersistence = false
     private var logServiceCallbackConfigured = false
     private var supervisorCallbackConfigured = false
     private var lastPersistedHistoryDates: [String: Date] = [:]
@@ -498,7 +481,7 @@ public final class RuntimeStore {
         let isTestHost = Bundle.allBundles.contains { $0.bundleURL.pathExtension == "xctest" }
             || CommandLine.arguments.contains("--testing-library")
         let resolvedNotesStore = notesStore ?? (isTestHost ? LogNotesStore.inMemoryStore() : LogNotesStore.defaultFileStore())
-        self.notesStore = resolvedNotesStore
+        self.documents = NoteDocuments(storage: resolvedNotesStore)
         self.repoIndex = repoIndex
         self.portProbe = portProbe
         let resolvedSupervisor = supervisor ?? ProcessSupervisor(portProbe: portProbe)
@@ -527,13 +510,8 @@ public final class RuntimeStore {
         self.lastPersistedHistoryDates = Dictionary(
             uniqueKeysWithValues: loadedPreferences.portHistory.map { ($0.id, $0.lastSeenAt) }
         )
-        let loadedNotes = resolvedNotesStore.load()
-        self.logNotes = loadedNotes
         self.installedTools = toolLauncher.discoverInstalledTools()
         self.installedAICLIs = aiCLIDiscoverer()
-        if !loadedNotes.isEmpty {
-            prepareStructuredLogNotes(loadedNotes)
-        }
     }
 
     // MARK: - Lifecycle & Adaptive Polling
@@ -587,6 +565,7 @@ public final class RuntimeStore {
     }
 
     public func stop() {
+        documents.flush()
         isRunning = false
         isAttachingLogStream = false
         pollLoopTask?.cancel()
@@ -595,12 +574,6 @@ public final class RuntimeStore {
         logTargetTask = nil
         if hasPendingHistoryPersistence {
             persistPreferencesSilently()
-        }
-        if hasPendingLogNotesPersistence {
-            logNotesDebounceTask?.cancel()
-            logNotesDebounceTask = nil
-            hasPendingLogNotesPersistence = false
-            try? notesStore.save(logNotes)
         }
         Task { [repoIndex, composeService, processLogService] in
             await repoIndex.stopWatching()
@@ -5225,519 +5198,28 @@ public final class RuntimeStore {
         let selected = entrySequenceOverride.map { Set([$0]) } ?? selectedLogEntryIDs
         guard !selected.isEmpty else { return }
 
-        let sessionID = logMetadata.sessionID
-        let epoch = logMetadata.clearEpoch
-        var capturedSequences = Set(logNotes.compactMap { note in
-            note.sourceSessionID == sessionID && note.sourceClearEpoch == epoch ? note.sourceSequence : nil
-        })
-        let entries = displayedLogEntries.filter { selected.contains($0.sequence) }.sorted {
-            ($0.timestamp, $0.sequence) < ($1.timestamp, $1.sequence)
-        }
-        let capturedAt = dateProvider()
-        let targets = logMetadata.targets
-        let notes = entries.compactMap { entry -> LogNoteEntry? in
-            guard capturedSequences.insert(entry.sequence).inserted else { return nil }
-            let target = targets.first { $0.targetID == entry.targetID }
-            let cwd = workingDirectoryForTargetID(entry.targetID ?? target?.targetID)
-            return LogNoteEntry(
-                entry: entry,
-                capturedAt: capturedAt,
-                serviceLabel: entry.serviceLabel ?? target?.serviceLabel,
-                serviceColorIndex: entry.serviceColorIndex ?? target?.colorIndex,
-                workingDirectory: cwd,
-                sourceSessionID: sessionID,
-                sourceClearEpoch: epoch
-            )
-        }
-        guard !notes.isEmpty else { return }
-        logNotes.append(contentsOf: notes)
-        prepareStructuredLogNotes(notes)
-        persistLogNotesImmediately()
+        let messages = displayedLogEntries.compactMap { selected.contains($0.sequence) ? $0.message : nil }
+        sendMessages(messages)
     }
 
     public func sendLogEntryWithContextToNotes(entrySequence: UInt64, radius: Int = 5) {
-        guard let anchorIdx = displayedLogEntries.firstIndex(where: { $0.sequence == entrySequence }) else {
-            return
-        }
-        let safeRadius = max(0, radius)
-        let startIdx = max(0, anchorIdx - safeRadius)
-        let endIdx = min(displayedLogEntries.count - 1, anchorIdx + safeRadius)
-        let targets = logMetadata.targets
-
-        let contextLines = displayedLogEntries[startIdx...endIdx].map { entry in
-            let target = targets.first { $0.targetID == entry.targetID }
-            return LogNoteContextLine(
-                entry: entry,
-                isPrimary: entry.sequence == entrySequence,
-                serviceLabel: entry.serviceLabel ?? target?.serviceLabel
-            )
-        }
-
-        let sessionID = logMetadata.sessionID
-        let epoch = logMetadata.clearEpoch
-        if let existingIdx = logNotes.firstIndex(where: {
-            $0.sourceSessionID == sessionID && $0.sourceClearEpoch == epoch && $0.sourceSequence == entrySequence
-        }) {
-            if logNotes[existingIdx].contextLines.isEmpty || logNotes[existingIdx].contextLines.count < contextLines.count {
-                logNotes[existingIdx].contextLines = contextLines
-                persistLogNotesImmediately()
-            }
-            return
-        }
-
-        let anchorEntry = displayedLogEntries[anchorIdx]
-        let target = targets.first { $0.targetID == anchorEntry.targetID }
-        let note = LogNoteEntry(
-            entry: anchorEntry,
-            capturedAt: dateProvider(),
-            serviceLabel: anchorEntry.serviceLabel ?? target?.serviceLabel,
-            serviceColorIndex: anchorEntry.serviceColorIndex ?? target?.colorIndex,
-            contextLines: contextLines,
-            workingDirectory: workingDirectoryForTargetID(anchorEntry.targetID ?? target?.targetID),
-            sourceSessionID: sessionID,
-            sourceClearEpoch: epoch
-        )
-        logNotes.append(note)
-        prepareStructuredLogNotes([note])
-        persistLogNotesImmediately()
+        guard consoleDetailTab == .logs else { return }
+        let rows = displayedLogEntries
+        guard let index = rows.firstIndex(where: { $0.sequence == entrySequence }) else { return }
+        let count = min(rows.count, max(radius, 0))
+        let range = max(0, index - count)...min(rows.count - 1, index + count)
+        sendMessages(rows[range].map(\.message))
     }
 
-    @discardableResult
-    public func createScratchpadNote(
-        title: String? = nil,
-        message: String = "",
-        annotation: String = "",
-        tags: [String] = []
-    ) -> LogNoteEntry {
-        let now = dateProvider()
-        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let note = LogNoteEntry(
-            capturedAt: now,
-            entryTimestamp: now,
-            source: .supervised,
-            severity: .default,
-            message: message,
-            annotation: annotation,
-            origin: .scratchpad,
-            title: trimmedTitle?.isEmpty == true ? nil : trimmedTitle,
-            tags: tags,
-            workingDirectory: defaultNoteWorkingDirectory()
-        )
-        logNotes.append(note)
-        prepareStructuredLogNotes([note])
-        persistLogNotesImmediately()
-        return note
-    }
-
-    @discardableResult
-    public func pasteClipboardAsNote(clipboardString: String? = nil) -> LogNoteEntry? {
-        let raw = clipboardString ?? NSPasteboard.general.string(forType: .string)
-        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
-        }
-        return createScratchpadNote(message: raw)
-    }
-
-    public func updateScratchpadNote(id: UUID, title: String? = nil, message: String? = nil) {
-        guard let index = logNotes.firstIndex(where: { $0.id == id }) else { return }
-        var changed = false
-        if let title {
-            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalized = trimmed.isEmpty ? nil : trimmed
-            if logNotes[index].title != normalized {
-                logNotes[index].title = normalized
-                changed = true
-            }
-        }
-        var messageChanged = false
-        if let message, logNotes[index].origin == .scratchpad, logNotes[index].message != message {
-            logNotes[index].message = message
-            changed = true
-            messageChanged = true
-        }
-        guard changed else { return }
-        if messageChanged {
-            prepareStructuredLogNotes([logNotes[index]])
-            if compareNoteIDs.contains(id) && compareNoteIDs.count == 2 {
-                recomputeNoteDiffIfNeeded()
-            }
-        }
-        scheduleDebouncedLogNotesSave()
-    }
-
-    public func updateLogNoteAnnotation(id: UUID, annotation: String) {
-        guard let index = logNotes.firstIndex(where: { $0.id == id }),
-              logNotes[index].annotation != annotation else { return }
-        logNotes[index].annotation = annotation
-        scheduleDebouncedLogNotesSave()
-    }
-
-    public func toggleLogNoteNestedJSONExpansion(id: UUID) {
-        guard let index = logNotes.firstIndex(where: { $0.id == id }) else { return }
-        logNotes[index].expandNestedJSON.toggle()
-        persistLogNotesImmediately()
-        if compareNoteIDs.contains(id) && compareNoteIDs.count == 2 {
-            recomputeNoteDiffIfNeeded()
-        }
-    }
-
-    public func addLogNoteTag(id: UUID, tag: String) {
-        guard let normalized = LogNoteEntry.normalizedTag(tag),
-              let index = logNotes.firstIndex(where: { $0.id == id }) else { return }
-        let updated = LogNoteEntry.normalizedTags(logNotes[index].tags + [normalized])
-        guard updated != logNotes[index].tags else { return }
-        logNotes[index].tags = updated
-        persistLogNotesImmediately()
-    }
-
-    public func removeLogNoteTag(id: UUID, tag: String) {
-        guard let index = logNotes.firstIndex(where: { $0.id == id }) else { return }
-        let before = logNotes[index].tags
-        logNotes[index].tags.removeAll { $0.caseInsensitiveCompare(tag) == .orderedSame }
-        guard logNotes[index].tags != before else { return }
-        persistLogNotesImmediately()
-    }
-
-    public func toggleLogNoteCollapsed(id: UUID) {
-        guard let index = logNotes.firstIndex(where: { $0.id == id }) else { return }
-        logNotes[index].isCollapsed.toggle()
-        persistLogNotesImmediately()
-    }
-
-    public var areAllLogNotesCollapsed: Bool {
-        !logNotes.isEmpty && logNotes.allSatisfy(\.isCollapsed)
-    }
-
-    public func setAllLogNotesCollapsed(_ collapsed: Bool) {
-        guard !logNotes.isEmpty else { return }
-        var changed = false
-        for index in logNotes.indices where logNotes[index].isCollapsed != collapsed {
-            logNotes[index].isCollapsed = collapsed
-            changed = true
-        }
-        if changed {
-            persistLogNotesImmediately()
-        }
-    }
-
-    public func deleteLogNote(id: UUID) {
-        logNotes.removeAll { $0.id == id }
-        logNoteAnalysisCache.values.removeValue(forKey: id)
-        if timingBaselineNoteID == id {
-            timingBaselineNoteID = nil
-        }
-        pruneComparisonForDeletedNotes(Set([id]))
-        persistLogNotesImmediately()
-    }
-
-    public func clearLogNotes() {
-        logNotes.removeAll()
-        logNoteAnalysisCache.values.removeAll()
-        timingBaselineNoteID = nil
-        clearNoteComparison()
-        persistLogNotesImmediately()
-    }
-
-    public var hasActiveNotesFilters: Bool {
-        !notesSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || notesServiceFilter != nil
-            || notesPayloadFilter != .all
-            || notesSeverityFilter != nil
-            || notesTagFilter != nil
-    }
-
-    public func resetNotesFilters() {
-        notesSearchQuery = ""
-        notesServiceFilter = nil
-        notesPayloadFilter = .all
-        notesSeverityFilter = nil
-        notesTagFilter = nil
-    }
-
-    public var availableNoteServices: [String] {
-        Array(Set(logNotes.compactMap { note -> String? in
-            guard let label = note.serviceLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !label.isEmpty else { return nil }
-            return label
-        })).sorted()
-    }
-
-    public var availableNoteTags: [String] {
-        LogNoteEntry.normalizedTags(logNotes.flatMap(\.tags)).sorted {
-            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
-        }
-    }
-
-    public var filteredLogNotes: [LogNoteEntry] {
-        let query = notesSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        return logNotes.filter { note in
-            if let expectedService = notesServiceFilter, note.serviceLabel != expectedService {
-                return false
-            }
-            if let expectedSeverity = notesSeverityFilter, note.severity != expectedSeverity {
-                return false
-            }
-            if let expectedTag = notesTagFilter,
-               !note.tags.contains(where: { $0.caseInsensitiveCompare(expectedTag) == .orderedSame }) {
-                return false
-            }
-
-            let analysis = logNoteAnalysisCache.values[note.id]
-            let content = analysis?.structured ?? LogNoteStructuredContent.parse(note.message)
-
-            switch notesPayloadFilter {
-            case .all:
-                break
-            case .scratchpad:
-                if note.origin != .scratchpad { return false }
-            case .json:
-                if content?.parsed.kind != .json { return false }
-            case .sql:
-                if content?.parsed.kind != .sql { return false }
-            case .plain:
-                if content != nil { return false }
-            }
-
-            guard !query.isEmpty else { return true }
-
-            let metadata: [String?] = [
-                note.title, note.message, note.serviceLabel, note.source.displayName,
-                note.source.shortBadgeLabel, note.subsystem, note.category, note.annotation,
-                note.severity.displayName, note.formattedTimestamp,
-                content?.parsed.formattedPayload, content?.nestedJSON?.formatted,
-                analysis?.runnableSQL
-            ]
-            if metadata.contains(where: { $0?.localizedCaseInsensitiveContains(query) == true }) {
-                return true
-            }
-            if note.tags.contains(where: { $0.localizedCaseInsensitiveContains(query) }) {
-                return true
-            }
-            if content?.parsed.embeddedSQLFields.contains(where: {
-                $0.formattedPayload.localizedCaseInsensitiveContains(query)
-            }) == true {
-                return true
-            }
-            if note.contextLines.contains(where: {
-                $0.message.localizedCaseInsensitiveContains(query)
-            }) {
-                return true
-            }
-            return false
-        }
-    }
-
-    // MARK: - Notes Comparison
-
-    public func toggleCompareNote(id: UUID) {
-        if let existingIdx = compareNoteIDs.firstIndex(of: id) {
-            compareNoteIDs.remove(at: existingIdx)
-        } else if compareNoteIDs.count < 2 {
-            compareNoteIDs.append(id)
-        } else {
-            compareNoteIDs[1] = id
-        }
-        if compareNoteIDs.count == 2 {
-            recomputeNoteDiffIfNeeded()
-        } else {
-            noteDiffTask?.cancel()
-            activeNoteDiff = nil
-            isComputingNoteDiff = false
-        }
-    }
-
-    public func swapComparedNotes() {
-        guard compareNoteIDs.count == 2 else { return }
-        compareNoteIDs.swapAt(0, 1)
-        recomputeNoteDiffIfNeeded()
-    }
-
-    public func clearNoteComparison() {
-        compareNoteIDs.removeAll()
-        noteDiffTask?.cancel()
-        noteDiffTask = nil
-        activeNoteDiff = nil
-        isComputingNoteDiff = false
-    }
-
-    private func pruneComparisonForDeletedNotes(_ deletedIDs: Set<UUID>) {
-        guard !compareNoteIDs.isEmpty else { return }
-        let before = compareNoteIDs
-        compareNoteIDs.removeAll { deletedIDs.contains($0) }
-        if compareNoteIDs != before {
-            if compareNoteIDs.count == 2 {
-                recomputeNoteDiffIfNeeded()
-            } else {
-                noteDiffTask?.cancel()
-                activeNoteDiff = nil
-                isComputingNoteDiff = false
-            }
-        }
-    }
-
-    public func recomputeNoteDiffIfNeeded() {
-        noteDiffTask?.cancel()
-        guard compareNoteIDs.count == 2,
-              let left = logNotes.first(where: { $0.id == compareNoteIDs[0] }),
-              let right = logNotes.first(where: { $0.id == compareNoteIDs[1] }) else {
-            clearNoteComparison()
-            return
-        }
-        let leftID = left.id
-        let rightID = right.id
-        let leftContent = logNoteAnalysisCache.values[leftID]?.structured
-        let rightContent = logNoteAnalysisCache.values[rightID]?.structured
-        isComputingNoteDiff = true
-
-        noteDiffTask = Task { [weak self] in
-            let diffResult = await Task.detached(priority: .userInitiated) {
-                LogNoteDiffEngine.diff(
-                    left: left,
-                    right: right,
-                    leftContent: leftContent,
-                    rightContent: rightContent
-                )
-            }.value
-            guard !Task.isCancelled, let self else { return }
-            guard self.compareNoteIDs == [leftID, rightID] else { return }
-            self.activeNoteDiff = diffResult
-            self.isComputingNoteDiff = false
-        }
-    }
-
-    public func copyNoteDiffToClipboard(clipboardWriter: ((String) -> Void)? = nil) {
-        guard let diff = activeNoteDiff else { return }
-        let leftNote = logNotes.first { $0.id == diff.leftNoteID }
-        let rightNote = logNotes.first { $0.id == diff.rightNoteID }
-        let leftLabel = leftNote.map { noteDisplayLabel($0) } ?? "Left"
-        let rightLabel = rightNote.map { noteDisplayLabel($0) } ?? "Right"
-        let changesOnly = noteDiffChangesOnly
-        let summary = diff.formattedSummary(leftLabel: leftLabel, rightLabel: rightLabel, changesOnly: changesOnly)
-        if let clipboardWriter {
-            clipboardWriter(summary)
-        } else {
-            copyPrepared { summary }
-        }
-    }
-
-    private func noteDisplayLabel(_ note: LogNoteEntry) -> String {
-        let title = note.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !title.isEmpty { return "\(title) (\(note.formattedTimestamp))" }
-        if let svc = note.serviceLabel, !svc.isEmpty { return "\(svc) (\(note.formattedTimestamp))" }
-        return "\(note.source.displayName) (\(note.formattedTimestamp))"
-    }
-
-    // MARK: - Notes Timing & Jump to Log
-
-    public func toggleTimingBaseline(id: UUID) {
-        guard logNotes.contains(where: { $0.id == id }) else { return }
-        timingBaselineNoteID = (timingBaselineNoteID == id) ? nil : id
-    }
-
-    public func noteTimings(for notes: [LogNoteEntry]) -> [UUID: LogNoteTimingInfo] {
-        LogNoteTimingFormatter.computeTimings(
-            for: notes,
-            baselineNoteID: timingBaselineNoteID,
-            allNotes: logNotes
-        )
-    }
-
-    public func canJumpToLiveLog(_ note: LogNoteEntry) -> Bool {
-        guard note.origin == .logEntry,
-              let seq = note.sourceSequence,
-              let sessionID = note.sourceSessionID,
-              logMetadata.sessionID == sessionID,
-              logMetadata.clearEpoch == note.sourceClearEpoch else {
-            return false
-        }
-        return displayedLogEntries.contains { $0.sequence == seq }
-    }
-
-    public func jumpToLiveLog(for note: LogNoteEntry) {
-        guard canJumpToLiveLog(note), let seq = note.sourceSequence else { return }
-        consoleDetailTab = .logs
-        isLogTailPaused = true
-        selectedLogEntryIDs = [seq]
-        lastSelectedLogEntryID = seq
-        searchScrollTargetSequence = seq
-        searchScrollRequestToken &+= 1
-    }
-
-    // MARK: - Notes Copy, Export & IDE Opening
-
-    public nonisolated func formattedLogNoteLine(_ note: LogNoteEntry) -> String {
-        let service = note.serviceLabel.map { " [\($0)]" } ?? ""
-        return "[\(note.formattedTimestamp)]\(service) [\(note.source.shortBadgeLabel)] [\(note.severity.displayName)] \(note.message)"
-    }
-
-    public func copyLogNoteFullLine(_ note: LogNoteEntry) {
-        copyPrepared { self.formattedLogNoteLine(note) }
-    }
-
-    public func copyAllLogNotes() {
-        let notes = filteredLogNotes
-        guard !notes.isEmpty else { return }
-        copyPrepared { notes.map { self.formattedLogNoteLine($0) }.joined(separator: "\n") }
-    }
-
-    public func copyLogNoteFormatted(_ note: LogNoteEntry) {
-        copyLogNotePayload(note, raw: false)
-    }
-
-    public func copyLogNoteRaw(_ note: LogNoteEntry) {
-        copyLogNotePayload(note, raw: true)
-    }
-
-    public func copyLogNoteSQL(_ note: LogNoteEntry, fieldIndex: Int, raw: Bool = false) {
-        copyLogNotePayload(note, raw: raw, fieldIndex: fieldIndex)
-    }
-
-    public func copyNoteRunnableSQL(_ note: LogNoteEntry, fieldIndex: Int? = nil) {
-        let cached = logNoteAnalysisCache.values[note.id]
-        copyPrepared {
-            let analysis = cached ?? LogNotePreparedAnalysis.analyze(note: note)
-            if let fieldIndex {
-                return analysis.embeddedRunnableSQL[fieldIndex]
-            }
-            return analysis.runnableSQL
-        }
+    private func sendMessages(_ messages: [String]) {
+        guard !messages.isEmpty else { return }
+        documents.append(messages.joined(separator: "\n"))
+        consoleDetailTab = .notes
     }
 
     public func buildAINotesExportContext(noteID: UUID? = nil) -> AINotesExportContext {
-        let exportedNotes: [LogNoteEntry]
-        if let noteID {
-            exportedNotes = logNotes.filter { $0.id == noteID }
-        } else {
-            exportedNotes = filteredLogNotes
-        }
-
-        var structuredMap: [UUID: LogNoteStructuredContent] = [:]
-        var runnableMap: [UUID: String] = [:]
-        var embeddedRunnableMap: [UUID: [Int: String]] = [:]
-
-        for note in exportedNotes {
-            if let analysis = logNoteAnalysisCache.values[note.id] {
-                if let s = analysis.structured { structuredMap[note.id] = s }
-                if let r = analysis.runnableSQL { runnableMap[note.id] = r }
-                if !analysis.embeddedRunnableSQL.isEmpty { embeddedRunnableMap[note.id] = analysis.embeddedRunnableSQL }
-            }
-        }
-
-        return AINotesExportContext(
-            notes: exportedNotes,
-            structuredByNoteID: structuredMap,
-            runnableSQLByNoteID: runnableMap,
-            embeddedRunnableSQLByNoteID: embeddedRunnableMap,
-            filters: AINotesFilterSummary(
-                searchQuery: notesSearchQuery,
-                serviceFilter: notesServiceFilter,
-                payloadFilter: notesPayloadFilter,
-                severityFilter: notesSeverityFilter,
-                tagFilter: notesTagFilter
-            ),
-            fallbackWorkingDirectory: defaultNoteWorkingDirectory(),
-            exportedAt: dateProvider()
-        )
+        AINotesExportContext(notes: documents.snapshot.filter { noteID == nil || $0.id == noteID },
+                             exportedAt: dateProvider())
     }
 
     public func copyNotesAsMarkdown(
@@ -5838,128 +5320,6 @@ public final class RuntimeStore {
             column: location.column,
             with: preferredIDE
         )
-    }
-
-    private func copyLogNotePayload(_ note: LogNoteEntry, raw: Bool, fieldIndex: Int? = nil) {
-        let cached = logNoteAnalysisCache.values[note.id]?.structured
-        copyPrepared {
-            let content = cached ?? LogNoteStructuredContent.parse(note.message)
-            return Self.formattedLogNotePayload(note, content: content, raw: raw, fieldIndex: fieldIndex)
-        }
-    }
-
-    nonisolated static func formattedLogNotePayload(
-        _ note: LogNoteEntry,
-        content: LogNoteStructuredContent?,
-        raw: Bool,
-        fieldIndex: Int? = nil
-    ) -> String? {
-        if let fieldIndex {
-            guard let fields = content?.parsed.embeddedSQLFields, fields.indices.contains(fieldIndex) else {
-                return nil
-            }
-            return raw ? fields[fieldIndex].rawPayload : fields[fieldIndex].formattedPayload
-        }
-        guard let content else { return note.message }
-        if raw { return content.parsed.rawPayload }
-        return (note.expandNestedJSON ? content.nestedJSON?.formatted : nil) ?? content.parsed.formattedPayload
-    }
-
-    public func structuredLogNote(_ id: UUID) -> LogNoteStructuredContent? {
-        logNoteAnalysisCache.values[id]?.structured
-    }
-
-    public func noteAnalysis(_ id: UUID) -> LogNotePreparedAnalysis? {
-        logNoteAnalysisCache.values[id]
-    }
-
-    private func prepareStructuredLogNotes(_ notes: [LogNoteEntry]) {
-        let now = dateProvider()
-        Task { [weak self] in
-            let prepared = await Task.detached(priority: .userInitiated) {
-                LogNoteAnalysisCache.prepare(notes, referenceDate: now)
-            }.value
-            guard let self else { return }
-            let retained = Dictionary(uniqueKeysWithValues: self.logNotes.map { ($0.id, $0) })
-            for (noteID, analysis) in prepared {
-                guard let current = retained[noteID], current.message == analysis.message else { continue }
-                self.logNoteAnalysisCache.values[noteID] = analysis
-            }
-            self.logNoteAnalysisCache.values = self.logNoteAnalysisCache.values.filter { retained[$0.key] != nil }
-        }
-    }
-
-    // MARK: - Notes Persistence Scheduling
-
-    private func scheduleDebouncedLogNotesSave() {
-        hasPendingLogNotesPersistence = true
-        logNotesDebounceTask?.cancel()
-        logNotesDebounceTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(300))
-            } catch {
-                return
-            }
-            guard let self, !Task.isCancelled else { return }
-            self.persistLogNotesImmediately()
-        }
-    }
-
-    private func persistLogNotesImmediately() {
-        logNotesDebounceTask?.cancel()
-        logNotesDebounceTask = nil
-        hasPendingLogNotesPersistence = false
-        let snapshot = logNotes
-        let store = notesStore
-        let priorTask = logNotesWriteTask
-        logNotesWriteTask = Task.detached(priority: .utility) {
-            await priorTask?.value
-            try? store.save(snapshot)
-        }
-    }
-
-    public func flushLogNotesPersistence() async {
-        logNotesDebounceTask?.cancel()
-        logNotesDebounceTask = nil
-        hasPendingLogNotesPersistence = false
-        let priorTask = logNotesWriteTask
-        await priorTask?.value
-        let snapshot = logNotes
-        let store = notesStore
-        await Task.detached(priority: .utility) {
-            try? store.save(snapshot)
-        }.value
-    }
-
-    private func defaultNoteWorkingDirectory() -> String? {
-        if let targetID = logMetadata.targets.first?.targetID,
-           let cwd = workingDirectoryForTargetID(targetID) {
-            return cwd
-        }
-        return selectedLogTargets.first.flatMap { workingDirectoryForTargetID($0.targetID) }
-    }
-
-    private func workingDirectoryForTargetID(_ targetID: String?) -> String? {
-        guard let targetID else { return nil }
-        if targetID.hasPrefix("pid:"), let pid = Int32(targetID.dropFirst(4)) {
-            let proc = resolveHostProcess(pid: pid)
-            let matchingPort = hostPorts.first { $0.pid == pid || $0.rootPID == pid }
-            return matchingPort?.rootWorkingDirectory ?? matchingPort?.workingDirectory ?? proc?.workingDirectory
-        }
-        if targetID.hasPrefix("container:") {
-            let containerID = String(targetID.dropFirst("container:".count))
-            if let container = allConsoleContainers.first(where: { $0.containerID == containerID }) {
-                return container.workingDirectory
-            }
-        }
-        for project in preferences.savedProjects {
-            if let proc = project.processes.first(where: {
-                ConsoleSidebarItem.savedProcess(projectID: project.id, processID: $0.id).id == targetID
-            }) {
-                return proc.workingDirectory
-            }
-        }
-        return nil
     }
 
     public func formattedSingleLogLine(_ entry: LogEntry) -> String {
@@ -6345,16 +5705,6 @@ public final class RuntimeStore {
                 await self.refreshNow()
             }
         }
-    }
-}
-
-private struct LogNoteAnalysisCache {
-    var values: [UUID: LogNotePreparedAnalysis] = [:]
-
-    static func prepare(_ notes: [LogNoteEntry], referenceDate: Date) -> [UUID: LogNotePreparedAnalysis] {
-        Dictionary(uniqueKeysWithValues: notes.map { note in
-            (note.id, LogNotePreparedAnalysis.analyze(note: note, referenceDate: referenceDate))
-        })
     }
 }
 
