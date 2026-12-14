@@ -143,10 +143,13 @@ jobs:
             build/SHA256SUMS.txt
 
       - name: Update custom Homebrew tap (if HOMEBREW_TAP_TOKEN configured)
-        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping custom Homebrew tap update."
+            exit 0
+          fi
           VERSION="${{ steps.version.outputs.version }}"
           SHA256="${{ steps.package.outputs.sha256 }}"
           NOTARIZED="${{ steps.package.outputs.notarized }}"
