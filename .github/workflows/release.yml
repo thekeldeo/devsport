@@ -1,0 +1,185 @@
+name: Release Porthole
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (defaults to Info.plist version)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Test, Sign, & Publish DMG
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            TAG_NAME="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+            TAG_NAME="v${VERSION}"
+          else
+            VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+            TAG_NAME="v${VERSION}"
+          fi
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" Resources/Info.plist
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Run full test suite
+        run: ./scripts/run-tests.sh
+
+      - name: Import Apple Developer ID certificate (if configured)
+        id: signing_setup
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_DEVELOPER_IDENTITY_INPUT: ${{ secrets.APPLE_DEVELOPER_IDENTITY }}
+        run: |
+          if [[ -z "$APPLE_CERTIFICATE_P12_BASE64" || -z "$APPLE_CERTIFICATE_PASSWORD" ]]; then
+            echo "APPLE_CERTIFICATE_P12_BASE64 not configured; workflow will produce a staged ad-hoc DMG."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/porthole-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 16)"
+          P12_PATH="$RUNNER_TEMP/developer-id.p12"
+
+          printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$P12_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          IDENTITY="$APPLE_DEVELOPER_IDENTITY_INPUT"
+          if [[ -z "$IDENTITY" ]]; then
+            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+          fi
+
+          if [[ -z "$IDENTITY" ]]; then
+            echo "ERROR: Imported certificate did not contain a Developer ID Application identity." >&2
+            exit 1
+          fi
+
+          echo "APPLE_DEVELOPER_IDENTITY=${IDENTITY}" >> "$GITHUB_ENV"
+          echo "SIGNING_KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build and sign Porthole.app
+        run: ./scripts/bundle-app.sh release
+
+      - name: Package, notarize, and checksum DMG
+        id: package
+        env:
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_PRIVATE_KEY: ${{ secrets.APPLE_NOTARY_PRIVATE_KEY }}
+        run: |
+          ./scripts/package-dmg.sh
+          VERSION="${{ steps.version.outputs.version }}"
+          DMG_FILE="build/Porthole-v${VERSION}.dmg"
+          if xcrun stapler validate "$DMG_FILE" >/dev/null 2>&1; then
+            echo "notarized=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
+          fi
+          SHA256="$(awk -v file="Porthole-v${VERSION}.dmg" '$2 == file {print $1}' build/SHA256SUMS.txt)"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate status-aware release notes
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          NOTARIZED="${{ steps.package.outputs.notarized }}"
+          {
+            echo "## Porthole v${VERSION}"
+            echo ""
+            if [[ "$NOTARIZED" == "true" ]]; then
+              echo "This release is **Developer ID signed and Apple notarized** for macOS Sonoma (14+) and Sequoia (15+)."
+              echo ""
+              echo "### Install"
+              echo '```bash'
+              echo "brew install --cask thekeldeo/tap/porthole"
+              echo '```'
+            else
+              echo "> **Pre-notarization staged release:** This build is ad-hoc signed while Apple Developer ID notarization is being finalized."
+              echo ">"
+              echo "> If macOS Gatekeeper warns on first launch:"
+              echo "> - **DMG:** Drag \`Porthole.app\` to \`/Applications\`, then Right-click → **Open** (or run \`xattr -dr com.apple.quarantine /Applications/Porthole.app\`)."
+              echo "> - **Homebrew:** \`brew install --cask --no-quarantine thekeldeo/tap/porthole\`"
+              echo ""
+            fi
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat build/SHA256SUMS.txt
+            echo '```'
+          } > build/RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Porthole ${{ steps.version.outputs.tag }}
+          body_path: build/RELEASE_NOTES.md
+          files: |
+            build/Porthole-v${{ steps.version.outputs.version }}.dmg
+            build/Porthole.dmg
+            build/SHA256SUMS.txt
+
+      - name: Update custom Homebrew tap (if HOMEBREW_TAP_TOKEN configured)
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          SHA256="${{ steps.package.outputs.sha256 }}"
+          NOTARIZED="${{ steps.package.outputs.notarized }}"
+          TAP_DIR="$RUNNER_TEMP/homebrew-tap"
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/thekeldeo/homebrew-tap.git" "$TAP_DIR"
+          mkdir -p "$TAP_DIR/Casks"
+          cp packaging/homebrew/Casks/porthole.rb "$TAP_DIR/Casks/porthole.rb"
+
+          ruby -e '
+            path, ver, sha, notarized = ARGV
+            body = File.read(path)
+            body.sub!(/version\s+"[^"]+"/, %(version "#{ver}"))
+            body.sub!(/sha256\s+(:no_check|"[^"]+")/, %(sha256 "#{sha}"))
+            if notarized == "true"
+              body.sub!(/\n\s*# Remove caveats once Developer ID.*\n\s*caveats <<~EOS\n.*?\n\s*EOS\n/m, "\n")
+            end
+            File.write(path, body)
+          ' "$TAP_DIR/Casks/porthole.rb" "$VERSION" "$SHA256" "$NOTARIZED"
+
+          cd "$TAP_DIR"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Casks/porthole.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "porthole ${VERSION}"
+            git push origin HEAD
+          fi
+
+      - name: Clean up signing keychain and temporary secrets
+        if: always()
+        run: |
+          if [[ -n "${SIGNING_KEYCHAIN_PATH:-}" && -f "${SIGNING_KEYCHAIN_PATH}" ]]; then
+            security delete-keychain "${SIGNING_KEYCHAIN_PATH}" || true
+          fi
+          rm -f "$RUNNER_TEMP/developer-id.p12"

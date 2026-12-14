@@ -293,3 +293,69 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
     let attrs = try FileManager.default.attributesOfItem(atPath: filePath)
     #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
 }
+
+@Test func aiLogExportServiceIncludesAttributionImmediatelyAfterH1WhenEnabledAndOmitsWhenDisabled() {
+    let service = AILogServiceMetadata(
+        name: "acme-api",
+        targetIdentifier: "PID 8080",
+        command: "node api-server.mjs",
+        workingDirectory: "/tmp/porthole-demo/acme-web",
+        ports: [8080],
+        branch: "feat/billing"
+    )
+    let entry = LogEntry(
+        sequence: 1,
+        source: .supervised,
+        severity: .error,
+        message: "TypeError: invalid id",
+        targetID: "pid:8080",
+        serviceLabel: "acme-api"
+    )
+
+    // 1. Logs bundle with attribution enabled (default)
+    let enabledLogCtx = AILogExportContext(
+        services: [service],
+        visibleEntries: [entry],
+        includeAttribution: true
+    )
+    let enabledLogMarkdown = AILogExportService.formatMarkdownBundle(enabledLogCtx)
+    let enabledLogLines = enabledLogMarkdown.components(separatedBy: "\n")
+    #expect(enabledLogLines.first == "# Porthole Log Context")
+    #expect(enabledLogLines.count >= 2)
+    #expect(enabledLogLines[1] == "<!-- Captured via Porthole Console (acme-api :8080, branch feat/billing) — https://porthole.app -->")
+    #expect(enabledLogMarkdown.contains("- Branch: `feat/billing`"))
+
+    // 2. Logs bundle with attribution disabled
+    let disabledLogCtx = AILogExportContext(
+        services: [service],
+        visibleEntries: [entry],
+        includeAttribution: false
+    )
+    let disabledLogMarkdown = AILogExportService.formatMarkdownBundle(disabledLogCtx)
+    let disabledLogLines = disabledLogMarkdown.components(separatedBy: "\n")
+    #expect(disabledLogLines.first == "# Porthole Log Context")
+    #expect(disabledLogLines[1] == "")
+    #expect(!disabledLogMarkdown.contains("<!-- Captured via Porthole Console"))
+
+    // 3. Notes bundle with attribution enabled vs disabled
+    let note = LogNoteEntry(
+        entryTimestamp: Date(timeIntervalSince1970: 1_700_000_000),
+        source: .supervised,
+        severity: .error,
+        message: "SELECT * FROM users;"
+    )
+    let enabledNotesMarkdown = AILogExportService.formatNotesMarkdownBundle(
+        AINotesExportContext(notes: [note], includeAttribution: true)
+    )
+    let enabledNotesLines = enabledNotesMarkdown.components(separatedBy: "\n")
+    #expect(enabledNotesLines.first == "# Porthole Console Notes")
+    #expect(enabledNotesLines[1] == "<!-- Captured via Porthole Console Notes — https://porthole.app -->")
+
+    let disabledNotesMarkdown = AILogExportService.formatNotesMarkdownBundle(
+        AINotesExportContext(notes: [note], includeAttribution: false)
+    )
+    let disabledNotesLines = disabledNotesMarkdown.components(separatedBy: "\n")
+    #expect(disabledNotesLines.first == "# Porthole Console Notes")
+    #expect(disabledNotesLines[1] == "")
+    #expect(!disabledNotesMarkdown.contains("<!-- Captured via Porthole Console Notes"))
+}

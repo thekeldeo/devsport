@@ -1,6 +1,53 @@
-# Porthole
+# Porthole — Localhost Port & Log Console for macOS
 
-Porthole is a native macOS app and menu bar utility for local development. See which process owns a port, find the Git worktree or project it belongs to, open its live logs, and save a running process so you can launch it again later.
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-0A84FF?style=flat-square&logo=apple&logoColor=white)](https://github.com/thekeldeo/porthole/releases)
+[![Swift 6](https://img.shields.io/badge/Swift-6-F05138?style=flat-square&logo=swift&logoColor=white)](Package.swift)
+[![MIT License](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
+[![Latest Release](https://img.shields.io/github/v/release/thekeldeo/porthole?style=flat-square&label=Latest%20Release)](https://github.com/thekeldeo/porthole/releases)
+[![Homebrew](https://img.shields.io/badge/Homebrew-thekeldeo%2Ftap%2Fporthole-FBB040?style=flat-square&logo=homebrew&logoColor=white)](packaging/homebrew/Casks/porthole.rb)
+
+Porthole is a native macOS app and menu bar utility for local development. See which process owns a port, find the Git worktree or project it belongs to, open its live logs, inspect Docker databases, and save running processes so you can launch them again later.
+
+Website: [porthole.app](https://porthole.app) · Releases: [github.com/thekeldeo/porthole/releases](https://github.com/thekeldeo/porthole/releases)
+
+![Porthole demo — menu bar worktree ports, live console logs, and AI export](docs/media/demo-v0.1.0.gif)
+
+## Installation
+
+### Homebrew (recommended)
+
+```bash
+brew install --cask thekeldeo/tap/porthole
+```
+
+> **Note for staged pre-notarization builds:** Before Apple Developer ID notarization is enabled on a release, Homebrew/macOS Gatekeeper may quarantine the first launch. Install with `--no-quarantine`:
+>
+> ```bash
+> brew install --cask --no-quarantine thekeldeo/tap/porthole
+> ```
+
+### Direct DMG Download
+
+1. Download the latest `Porthole.dmg` from [GitHub Releases](https://github.com/thekeldeo/porthole/releases/latest) (or verify checksums against `SHA256SUMS.txt`).
+2. Drag **Porthole.app** into **Applications**.
+3. If macOS Gatekeeper warns on an ad-hoc / pre-notarized build, right-click **Porthole.app** → **Open**, or run:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Porthole.app
+   ```
+
+## Screenshots
+
+| Menu bar & Git worktrees | Databases tab (Postgres & Redis) |
+| --- | --- |
+| ![Menu bar grouped by Git worktree](docs/media/shot-menubar-worktrees.png) | ![Databases tab showing Postgres and Redis](docs/media/shot-databases-tab.png) |
+
+| Live Console Logs | Notes & AI Export |
+| --- | --- |
+| ![Porthole Console streaming live logs](docs/media/shot-console-live-logs.png) | ![Notes editor and Copy for AI bundle](docs/media/shot-notes-ai-export.png) |
+
+| Saved Projects & Docker Compose | |
+| --- | --- |
+| ![Saved Projects and Docker Compose stacks](docs/media/shot-saved-projects-docker.png) | |
 
 ## Save a process from an active port
 
@@ -13,12 +60,12 @@ To save the process in an existing project, use **Add to Project** from the same
 ## Features
 
 - **Local ports and worktrees.** See listening TCP ports grouped by repository, Git worktree or branch, or project folder. Open the associated folder in your editor, Terminal, or Finder. Stop or restart a local server from the menu bar.
-- **Docker Compose.** Inspect Compose stacks and their services, manage them from the menu bar, and open live container logs in the console.
+- **Docker Compose & databases.** Inspect Compose stacks and their services, browse detected Postgres/Redis instances in the **DB** tab, and open live container logs in the console.
 - **Process console.** Find running macOS processes by PID, name, command, path, or port. Filter the process list and sort by CPU, memory, name, or PID. The menu bar stays available when the console window is closed.
 - **Live logs.** Read output from processes launched by Porthole, Docker containers, readable log files, and macOS Unified Logging. Filter log entries by text, severity, or source, pause auto-scroll, and copy entries.
 - **Log inspection and export.** Expand JSON and SQL in log entries and copy selected lines, errors, or raw messages. Use **Copy for AI** to share log context or open it with an installed Claude Code, Codex, Gemini CLI, or OpenCode.
 - **Reusable projects.** Create a project from scratch or from live processes. Edit the saved launch commands, working directories, and ports in the project editor. Import or export project configurations as `mprocs.yaml`.
-- **Settings.** Choose watched workspace folders, set your preferred editor and terminal, and start Porthole at login.
+- **Settings.** Choose watched workspace folders, set your preferred editor and terminal, toggle Porthole attribution on exported files, and start Porthole at login.
 
 ### Notes editor
 
@@ -68,11 +115,24 @@ Requires macOS 14 or later and a Swift 6 toolchain.
 # Run the full test suite
 ./scripts/run-tests.sh
 
-# Build the macOS app bundle
-./scripts/bundle-app.sh
+# Build the macOS app bundle (ad-hoc by default, or Developer ID when APPLE_DEVELOPER_IDENTITY is set)
+./scripts/bundle-app.sh release
+
+# Package and optionally notarize DMG release artifacts
+./scripts/package-dmg.sh
 
 # Launch Porthole
 open build/Porthole.app
 ```
 
-See [BRAND.md](BRAND.md) for brand identity, typography, and icon guidelines.
+For local demo testing and media capture:
+
+```bash
+./scripts/demo-sandbox.sh start
+# Capture raw video & 5 screenshots into docs/media/, then:
+./scripts/encode-demo.sh <raw-recording.mov> 0.1.0
+./scripts/verify-launch-media.sh --sync-website
+./scripts/demo-sandbox.sh stop
+```
+
+See [BRAND.md](BRAND.md) for brand identity, typography, and icon guidelines, and [LICENSE](LICENSE) for MIT licensing details.

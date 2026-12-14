@@ -1759,7 +1759,11 @@ public final class RuntimeStore {
         guard let project = preferences.savedProjects.first(where: { $0.id == id }) else {
             return
         }
-        try MprocsConfigCodec.exportProject(project, to: url)
+        try MprocsConfigCodec.exportProject(
+            project,
+            to: url,
+            includeAttribution: preferences.includeExportAttribution
+        )
     }
 
     // MARK: - Saved Project & History Matching + Supervision
@@ -5253,8 +5257,11 @@ public final class RuntimeStore {
     }
 
     public func buildAINotesExportContext(noteID: UUID? = nil) -> AINotesExportContext {
-        AINotesExportContext(notes: documents.snapshot.filter { noteID == nil || $0.id == noteID },
-                             exportedAt: dateProvider())
+        AINotesExportContext(
+            notes: documents.snapshot.filter { noteID == nil || $0.id == noteID },
+            exportedAt: dateProvider(),
+            includeAttribution: preferences.includeExportAttribution
+        )
     }
 
     public func copyNotesAsMarkdown(
@@ -5460,6 +5467,17 @@ public final class RuntimeStore {
         }
     }
 
+    private func gitBranch(forWorkingDirectory cwd: String?, workspaceID: String? = nil) -> String? {
+        if let workspaceID {
+            for repo in repositories {
+                if let wt = repo.worktrees.first(where: { $0.id == workspaceID }) {
+                    return wt.branch
+                }
+            }
+        }
+        return WorkspaceRepoIndex.match(forWorkingDirectory: cwd, in: repositories)?.worktree.branch
+    }
+
     public func buildAILogExportContext(entrySequenceOverride: UInt64? = nil, displayed: Bool = false) -> AILogExportContext {
         let targets = displayed ? logSession.targets : selectedLogTargets
         let applied = displayed ? projected?.request : nil
@@ -5471,22 +5489,27 @@ public final class RuntimeStore {
                     let matchingPort = hostPorts.first(where: { $0.pid == pid || $0.rootPID == pid })
                     let cmd = matchingPort?.rootCommand ?? proc?.commandLine ?? proc?.executablePath
                     let cwd = matchingPort?.rootWorkingDirectory ?? matchingPort?.workingDirectory ?? proc?.workingDirectory
+                    let branch = gitBranch(forWorkingDirectory: cwd, workspaceID: matchingPort?.workspaceID)
                     return AILogServiceMetadata(
                         name: descriptor.serviceLabel,
                         targetIdentifier: "PID \(pid)",
                         command: cmd,
                         workingDirectory: cwd,
-                        ports: proc?.listeningPorts ?? []
+                        ports: proc?.listeningPorts ?? [],
+                        branch: branch
                     )
                 case let .container(containerID, projectName, serviceName):
                     let container = allConsoleContainers.first { $0.containerID == containerID }
                     let stack = activeComposeStacks.first { $0.projectName == projectName }
+                    let cwd = container?.workingDirectory ?? stack?.workingDirectory
+                    let branch = gitBranch(forWorkingDirectory: cwd)
                     return AILogServiceMetadata(
                         name: "\(projectName)/\(serviceName)",
                         targetIdentifier: "Container \(containerID)",
                         command: nil,
-                        workingDirectory: container?.workingDirectory ?? stack?.workingDirectory,
-                        ports: container?.publishedPorts ?? []
+                        workingDirectory: cwd,
+                        ports: container?.publishedPorts ?? [],
+                        branch: branch
                     )
                 }
             } else {
@@ -5506,12 +5529,14 @@ public final class RuntimeStore {
                         break
                     }
                 }
+                let branch = gitBranch(forWorkingDirectory: savedCwd)
                 return AILogServiceMetadata(
                     name: descriptor.serviceLabel,
                     targetIdentifier: "Saved (Retained Logs)",
                     command: savedCmd,
                     workingDirectory: savedCwd,
-                    ports: savedPorts
+                    ports: savedPorts,
+                    branch: branch
                 )
             }
         }
@@ -5533,7 +5558,8 @@ public final class RuntimeStore {
             filters: filterSummary,
             visibleEntries: displayed ? displayedLogEntries : filteredConsoleLogEntries,
             selectedEntryIDs: entrySequenceOverride.map { [$0] } ?? selectedLogEntryIDs,
-            exportedAt: dateProvider()
+            exportedAt: dateProvider(),
+            includeAttribution: preferences.includeExportAttribution
         )
     }
 

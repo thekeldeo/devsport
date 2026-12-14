@@ -1416,3 +1416,39 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
     #expect(nestedProject.displayLabel(for: appA) == "app-a/web · npm run dev")
     #expect(nestedProject.displayLabel(for: appB) == "app-b/web · npm run dev")
 }
+
+@MainActor
+@Test func runtimeStoreExportSavedProjectRespectsIncludeExportAttributionPreference() throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-saved-attr-\(UUID().uuidString)", isDirectory: true)
+    let apiDir = tempBase.appendingPathComponent("api", isDirectory: true)
+    try FileManager.default.createDirectory(at: apiDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let store = RuntimeStore(preferencesStore: prefsStore)
+    let created = store.createSavedProject(
+        name: "Demo",
+        processes: [
+            SavedProjectProcess(name: "api", command: "node api-server.mjs", workingDirectory: apiDir.path, port: 8080)
+        ]
+    )
+
+    // Default (enabled)
+    let defaultURL = tempBase.appendingPathComponent("default-mprocs.yaml")
+    try store.exportSavedProject(id: created.id, toMprocsURL: defaultURL)
+    let defaultYAML = try String(contentsOf: defaultURL, encoding: .utf8)
+    #expect(defaultYAML.hasPrefix("# Generated with Porthole (https://porthole.app) — open in Porthole for 1-click Start All\nprocs:\n"))
+    let importedDefault = try store.importSavedProject(fromMprocsURL: defaultURL, projectName: "Reimported Default")
+    #expect(importedDefault.processes.first?.command == "node api-server.mjs")
+
+    // Opt-out (disabled)
+    store.updatePreferences { $0.includeExportAttribution = false }
+    let optOutURL = tempBase.appendingPathComponent("optout-mprocs.yaml")
+    try store.exportSavedProject(id: created.id, toMprocsURL: optOutURL)
+    let optOutYAML = try String(contentsOf: optOutURL, encoding: .utf8)
+    #expect(optOutYAML.hasPrefix("procs:\n"))
+    #expect(!optOutYAML.contains("Generated with Porthole"))
+    let importedOptOut = try store.importSavedProject(fromMprocsURL: optOutURL, projectName: "Reimported OptOut")
+    #expect(importedOptOut.processes.first?.command == "node api-server.mjs")
+}

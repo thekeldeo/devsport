@@ -386,6 +386,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var showRunningOnly: Bool
     public var ignoredProcessRules: [IgnoredProcessRule]
     public var savedProcessAttachmentHints: [String: SavedProcessAttachmentHint]
+    public var includeExportAttribution: Bool
 
     enum CodingKeys: String, CodingKey {
         case watchedWorkspaceRoots
@@ -401,6 +402,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case showRunningOnly
         case ignoredProcessRules
         case savedProcessAttachmentHints
+        case includeExportAttribution
     }
 
     public init(
@@ -416,7 +418,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         showDockerItems: Bool = false,
         showRunningOnly: Bool = false,
         ignoredProcessRules: [IgnoredProcessRule] = [],
-        savedProcessAttachmentHints: [String: SavedProcessAttachmentHint] = [:]
+        savedProcessAttachmentHints: [String: SavedProcessAttachmentHint] = [:],
+        includeExportAttribution: Bool = true
     ) {
         self.watchedWorkspaceRoots = Self.normalizeUniquePaths(watchedWorkspaceRoots)
         self.preferredIDEBundleID = preferredIDEBundleID
@@ -439,6 +442,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         var seenRuleIDs = Set<String>()
         self.ignoredProcessRules = ignoredProcessRules.filter { seenRuleIDs.insert($0.id).inserted }
         self.savedProcessAttachmentHints = savedProcessAttachmentHints
+        self.includeExportAttribution = includeExportAttribution
     }
 
     public init(from decoder: Decoder) throws {
@@ -456,6 +460,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         let showRunningOnly = try container.decodeIfPresent(Bool.self, forKey: .showRunningOnly) ?? false
         let ignoredProcessRules = try container.decodeIfPresent([IgnoredProcessRule].self, forKey: .ignoredProcessRules) ?? []
         let savedProcessAttachmentHints = try container.decodeIfPresent([String: SavedProcessAttachmentHint].self, forKey: .savedProcessAttachmentHints) ?? [:]
+        let includeExportAttribution = try container.decodeIfPresent(Bool.self, forKey: .includeExportAttribution) ?? true
         self.init(
             watchedWorkspaceRoots: watchedWorkspaceRoots,
             preferredIDEBundleID: preferredIDEBundleID,
@@ -469,7 +474,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
             showDockerItems: showDockerItems,
             showRunningOnly: showRunningOnly,
             ignoredProcessRules: ignoredProcessRules,
-            savedProcessAttachmentHints: savedProcessAttachmentHints
+            savedProcessAttachmentHints: savedProcessAttachmentHints,
+            includeExportAttribution: includeExportAttribution
         )
     }
 

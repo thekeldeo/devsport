@@ -26,6 +26,8 @@
     <string>14.0</string>
     <key>LSUIElement</key>
     <false/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Porthole uses AppleEvents to open Terminal or iTerm2 windows when launching Open in Terminal or AI CLI log sessions.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

@@ -114,3 +114,30 @@ import Testing
         _ = try MprocsConfigCodec.decode(yaml: "mouse_scroll_speed: 3\n", baseDirectory: "/tmp")
     }
 }
+
+@Test func mprocsCodecIncludesOrOmitsAttributionHeaderAndRoundTrips() throws {
+    let project = SavedProject(
+        name: "Attribution Check",
+        processes: [
+            SavedProjectProcess(
+                name: "api",
+                command: "npm run api",
+                workingDirectory: "/tmp/api",
+                port: 8080
+            )
+        ]
+    )
+
+    let withAttribution = MprocsConfigCodec.encode(project, includeAttribution: true)
+    #expect(withAttribution.hasPrefix("# Generated with Porthole (https://porthole.app) — open in Porthole for 1-click Start All\nprocs:\n"))
+    let decodedWith = try MprocsConfigCodec.decode(yaml: withAttribution, baseDirectory: "/tmp", projectName: "Attribution Check")
+    #expect(decodedWith.processes.count == 1)
+    #expect(decodedWith.processes.first?.command == "npm run api")
+
+    let withoutAttribution = MprocsConfigCodec.encode(project, includeAttribution: false)
+    #expect(withoutAttribution.hasPrefix("procs:\n"))
+    #expect(!withoutAttribution.contains("Generated with Porthole"))
+    let decodedWithout = try MprocsConfigCodec.decode(yaml: withoutAttribution, baseDirectory: "/tmp", projectName: "Attribution Check")
+    #expect(decodedWithout.processes.count == 1)
+    #expect(decodedWithout.processes.first?.command == "npm run api")
+}

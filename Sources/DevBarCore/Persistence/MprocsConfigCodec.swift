@@ -185,8 +185,14 @@ public enum MprocsConfigCodec {
         return SavedProject(name: projectName, processes: processes)
     }
 
-    public static func encode(_ project: SavedProject) -> String {
-        var lines: [String] = ["procs:"]
+    public static let attributionHeader = "# Generated with Porthole (https://porthole.app) — open in Porthole for 1-click Start All"
+
+    public static func encode(_ project: SavedProject, includeAttribution: Bool = true) -> String {
+        var lines: [String] = []
+        if includeAttribution {
+            lines.append(attributionHeader)
+        }
+        lines.append("procs:")
         var usedKeys = Set<String>()
 
         for process in project.processes {
@@ -210,8 +216,12 @@ public enum MprocsConfigCodec {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    public static func exportProject(_ project: SavedProject, to fileURL: URL) throws {
-        let yaml = encode(project)
+    public static func exportProject(
+        _ project: SavedProject,
+        to fileURL: URL,
+        includeAttribution: Bool = true
+    ) throws {
+        let yaml = encode(project, includeAttribution: includeAttribution)
         let dir = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try yaml.write(to: fileURL, atomically: true, encoding: .utf8)

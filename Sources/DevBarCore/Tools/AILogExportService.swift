@@ -39,19 +39,22 @@ public struct AILogServiceMetadata: Equatable, Hashable, Sendable {
     public var command: String?
     public var workingDirectory: String?
     public var ports: [UInt16]
+    public var branch: String?
 
     public init(
         name: String,
         targetIdentifier: String,
         command: String? = nil,
         workingDirectory: String? = nil,
-        ports: [UInt16] = []
+        ports: [UInt16] = [],
+        branch: String? = nil
     ) {
         self.name = name
         self.targetIdentifier = targetIdentifier
         self.command = command
         self.workingDirectory = workingDirectory
         self.ports = ports
+        self.branch = branch
     }
 }
 
@@ -83,19 +86,22 @@ public struct AILogExportContext: Equatable, Sendable {
     public var visibleEntries: [LogEntry]
     public var selectedEntryIDs: Set<UInt64>
     public var exportedAt: Date
+    public var includeAttribution: Bool
 
     public init(
         services: [AILogServiceMetadata],
         filters: AILogFilterSummary = AILogFilterSummary(),
         visibleEntries: [LogEntry],
         selectedEntryIDs: Set<UInt64> = [],
-        exportedAt: Date = Date()
+        exportedAt: Date = Date(),
+        includeAttribution: Bool = true
     ) {
         self.services = services
         self.filters = filters
         self.visibleEntries = visibleEntries
         self.selectedEntryIDs = selectedEntryIDs
         self.exportedAt = exportedAt
+        self.includeAttribution = includeAttribution
     }
 }
 
@@ -129,6 +135,7 @@ public struct AINotesExportContext: Equatable, Sendable {
     public var filters: AINotesFilterSummary
     public var fallbackWorkingDirectory: String?
     public var exportedAt: Date
+    public var includeAttribution: Bool
 
     public init(
         notes: [LogNoteEntry],
@@ -137,7 +144,8 @@ public struct AINotesExportContext: Equatable, Sendable {
         embeddedRunnableSQLByNoteID: [UUID: [Int: String]] = [:],
         filters: AINotesFilterSummary = AINotesFilterSummary(),
         fallbackWorkingDirectory: String? = nil,
-        exportedAt: Date = Date()
+        exportedAt: Date = Date(),
+        includeAttribution: Bool = true
     ) {
         self.notes = notes
         self.structuredByNoteID = structuredByNoteID
@@ -146,6 +154,7 @@ public struct AINotesExportContext: Equatable, Sendable {
         self.filters = filters
         self.fallbackWorkingDirectory = fallbackWorkingDirectory
         self.exportedAt = exportedAt
+        self.includeAttribution = includeAttribution
     }
 }
 
@@ -166,11 +175,16 @@ public enum AILogExportService {
         timeFormatter.dateFormat = "HH:mm:ss.SSS"
 
         var lines: [String] = [
-            "# Porthole Log Context",
+            "# Porthole Log Context"
+        ]
+        if context.includeAttribution {
+            lines.append(logAttributionComment(for: context.services))
+        }
+        lines.append(contentsOf: [
             "",
             "- Exported At: \(isoFormatter.string(from: context.exportedAt))",
             ""
-        ]
+        ])
 
         lines.append("## Selected Services")
         if context.services.isEmpty {
@@ -179,6 +193,9 @@ public enum AILogExportService {
             for svc in context.services {
                 lines.append("### \(svc.name)")
                 lines.append("- Target: \(svc.targetIdentifier)")
+                if let branch = svc.branch?.trimmingCharacters(in: .whitespacesAndNewlines), !branch.isEmpty {
+                    lines.append("- Branch: `\(branch)`")
+                }
                 if let command = svc.command, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     lines.append("- Command: `\(command)`")
                 }
@@ -245,11 +262,16 @@ public enum AILogExportService {
         isoFormatter.formatOptions = [.withInternetDateTime]
 
         var lines: [String] = [
-            "# Porthole Console Notes",
+            "# Porthole Console Notes"
+        ]
+        if context.includeAttribution {
+            lines.append("<!-- Captured via Porthole Console Notes — https://porthole.app -->")
+        }
+        lines.append(contentsOf: [
             "",
             "- Exported At: \(isoFormatter.string(from: context.exportedAt))",
             "- Notes Count: \(context.notes.count)"
-        ]
+        ])
 
         let trimmedQuery = context.filters.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         var filterParts: [String] = []
@@ -376,6 +398,25 @@ public enum AILogExportService {
             lines.removeLast()
         }
         return lines.joined(separator: "\n")
+    }
+
+    private static func logAttributionComment(for services: [AILogServiceMetadata]) -> String {
+        guard !services.isEmpty else {
+            return "<!-- Captured via Porthole Console — https://porthole.app -->"
+        }
+        let summaryParts = services.map { svc -> String in
+            var part = svc.name
+            if !svc.ports.isEmpty {
+                let portList = svc.ports.map { ":\($0)" }.joined(separator: ",")
+                part += " \(portList)"
+            }
+            if let branch = svc.branch?.trimmingCharacters(in: .whitespacesAndNewlines), !branch.isEmpty {
+                part += ", branch \(branch)"
+            }
+            return part.replacingOccurrences(of: "-->", with: "->")
+        }
+        let summary = summaryParts.joined(separator: "; ")
+        return "<!-- Captured via Porthole Console (\(summary)) — https://porthole.app -->"
     }
 
     private static func fencedCodeBlock(language: String, content: String) -> [String] {

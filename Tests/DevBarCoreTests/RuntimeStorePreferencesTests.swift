@@ -137,6 +137,7 @@ private struct FakeToolLauncher: ExternalToolLaunching {
     #expect(decoded.launchAtLogin == true)
     #expect(decoded.showSystemNoisePorts == true)
     #expect(decoded.groupExpansionOverrides == [:])
+    #expect(decoded.includeExportAttribution == true)
 }
 
 @Test func preferencesStoreRoundTripsGroupExpansionOverridesViaJSONFile() throws {
@@ -162,4 +163,33 @@ private struct FakeToolLauncher: ExternalToolLaunching {
     let reloaded = store.load()
     #expect(reloaded.groupExpansionOverrides == overrides)
     #expect(reloaded == prefs)
+}
+
+@MainActor
+@Test func appPreferencesPersistsAndDecodesIncludeExportAttribution() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-prefs-attribution-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let jsonURL = tempDir.appendingPathComponent("prefs.json")
+    let prefsStore = PreferencesStore(jsonFileURL: jsonURL)
+    let store = RuntimeStore(preferencesStore: prefsStore)
+
+    #expect(AppPreferences().includeExportAttribution == true)
+    #expect(store.preferences.includeExportAttribution == true)
+
+    store.updatePreferences { $0.includeExportAttribution = false }
+    #expect(store.preferences.includeExportAttribution == false)
+
+    let reloaded = prefsStore.load()
+    #expect(reloaded.includeExportAttribution == false)
+
+    let explicitFalseJSON = """
+    {
+      "includeExportAttribution": false
+    }
+    """
+    let decodedFalse = try JSONDecoder().decode(AppPreferences.self, from: #require(explicitFalseJSON.data(using: .utf8)))
+    #expect(decodedFalse.includeExportAttribution == false)
 }

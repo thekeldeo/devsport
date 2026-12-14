@@ -107,6 +107,12 @@ struct SettingsView: View {
         Section("Startup") {
             Toggle("Launch Porthole at login", isOn: launchAtLoginBinding)
         }
+        Section("Exports") {
+            Toggle("Include Porthole attribution in exports", isOn: includeExportAttributionBinding)
+            Text("Adds a subtle Porthole comment to exported mprocs.yaml files and Copy for AI Markdown bundles.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private var restartOverridesTab: some View {
@@ -209,6 +215,15 @@ struct SettingsView: View {
             get: { store.preferences.launchAtLogin },
             set: { enabled in
                 store.setLaunchAtLogin(enabled)
+            }
+        )
+    }
+
+    private var includeExportAttributionBinding: Binding<Bool> {
+        Binding(
+            get: { store.preferences.includeExportAttribution },
+            set: { enabled in
+                store.updatePreferences { $0.includeExportAttribution = enabled }
             }
         )
     }
