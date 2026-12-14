@@ -1,0 +1,128 @@
+---
+const workflows = [
+  {
+    eyebrow: 'NO MORE LSOF',
+    title: 'Free blocked ports in one click',
+    body: 'Hit EADDRINUSE on :3000 or :5173? Stop or restart the owning server directly from your menu bar without typing lsof or hunting PIDs.',
+    badge: ':3000 · :5173',
+  },
+  {
+    eyebrow: 'PARENT RUNNER + WORKTREE',
+    title: 'See what actually owns the port',
+    body: 'Instead of a generic node PID, Porthole resolves the runner (Vite, Next.js, Bun, Python, Go, Rust, Docker, NGINX, Caddy) and Git branch or worktree.',
+    badge: '30+ icons',
+  },
+  {
+    eyebrow: 'INSTANT JUMPS',
+    title: 'Open in Editor, Terminal, or Finder',
+    body: 'Jump straight from any active port to its working directory in your preferred code editor, Terminal, or Finder—configured once in Settings.',
+    badge: '1-click jump',
+  },
+  {
+    eyebrow: 'CPU & MEMORY SORTING',
+    title: 'Spot runaway local servers fast',
+    body: 'Search all running macOS processes by port, PID, command, or path in Porthole Console and sort live by CPU or memory usage.',
+    badge: 'Live metrics',
+  },
+  {
+    eyebrow: '4 LOG SOURCES',
+    title: 'Stream logs even from other terminals',
+    body: 'Use Relaunch Supervised on any already-running server to capture its live output alongside Docker containers, log files, and Unified Logging.',
+    badge: '60fps stream',
+  },
+  {
+    eyebrow: 'AI AGENT HANDOFF',
+    title: 'Hand clean context to coding agents',
+    body: 'Expand JSON & SQL inline, send clues to Notes with Cmd+Shift+N, and click Copy for AI or launch straight into Claude Code, Codex, Gemini CLI, or OpenCode.',
+    badge: '4 AI CLIs',
+  },
+];
+
+const comparisons = [
+  { feature: 'Resolve port → repo, branch & Git worktree', lsof: false, basic: 'Partial', porthole: true },
+  { feature: 'Dedicated auto-detected DB tab (25+ engines)', lsof: false, basic: false, porthole: true },
+  { feature: 'Save running processes → Start All in 1 click', lsof: false, basic: false, porthole: true },
+  { feature: 'Built-in live log console (App, Docker, File, Unified)', lsof: false, basic: false, porthole: true },
+  { feature: 'Inline JSON/SQL inspection + foldable Notes editor', lsof: false, basic: false, porthole: true },
+  { feature: 'Copy for AI & direct handoff to Claude/Codex/Gemini', lsof: false, basic: false, porthole: true },
+];
+---
+
+<section id="workflows" class="border-t border-white/[0.07] py-20 sm:py-28 px-4">
+  <div class="mx-auto max-w-[1040px]">
+    <!-- Section Header -->
+    <div class="text-center max-w-[680px] mx-auto mb-12 sm:mb-14">
+      <p class="font-mono text-[11px] font-medium uppercase tracking-[0.1em] text-live">
+        Built for daily flow
+      </p>
+      <h2 class="mt-3 text-3xl sm:text-4xl font-extrabold tracking-[-0.025em] text-white">
+        More than a port killer. Your entire local runtime.
+      </h2>
+      <p class="mt-3 text-[15px] text-muted">
+        Every shortcut developers reach for when juggling multiple repos, worktrees, containers, and AI coding agents.
+      </p>
+    </div>
+
+    <!-- 6-Card High-Signal Workflow Grid -->
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
+      {workflows.map((w) => (
+        <div class="flex flex-col justify-between rounded-2xl border border-white/[0.08] bg-surface/75 p-6 transition-colors hover:border-white/15 hover:bg-surface">
+          <div>
+            <div class="flex items-center justify-between gap-2 mb-3">
+              <span class="font-mono text-[10px] uppercase tracking-[0.08em] text-focus">{w.eyebrow}</span>
+              <span class="rounded-md bg-white/[0.05] border border-white/[0.08] px-2 py-0.5 font-mono text-[10px] text-muted tabular">
+                {w.badge}
+              </span>
+            </div>
+            <h3 class="text-base font-bold tracking-[-0.015em] text-white">
+              {w.title}
+            </h3>
+            <p class="mt-2 text-sm leading-relaxed text-muted">
+              {w.body}
+            </p>
+          </div>
+        </div>
+      ))}
+    </div>
+
+    <!-- Compact Comparison Table: Why Porthole goes beyond basic port utilities -->
+    <div class="mt-14 overflow-hidden rounded-2xl border border-white/10 bg-surface/80">
+      <div class="border-b border-white/[0.08] px-5 py-4 sm:px-6 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 class="text-sm sm:text-base font-bold text-white">How Porthole compares</h3>
+          <p class="text-xs text-muted mt-0.5">Why developers switch from manual lsof commands and kill-only port monitors.</p>
+        </div>
+        <span class="font-mono text-[11px] text-live">Free &amp; Open Source</span>
+      </div>
+
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-xs sm:text-sm">
+          <thead>
+            <tr class="border-b border-white/[0.08] bg-[#121821]/70 font-mono text-[11px] uppercase tracking-[0.06em] text-muted">
+              <th class="py-3 px-5 sm:px-6 font-medium">Capability</th>
+              <th class="py-3 px-4 text-center font-medium">lsof / Terminal</th>
+              <th class="py-3 px-4 text-center font-medium">Basic Port Monitors</th>
+              <th class="py-3 px-5 sm:px-6 text-center font-semibold text-live">Porthole</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-white/[0.06]">
+            {comparisons.map((row) => (
+              <tr class="hover:bg-white/[0.02] transition-colors">
+                <td class="py-3.5 px-5 sm:px-6 text-white/90 font-medium">{row.feature}</td>
+                <td class="py-3.5 px-4 text-center text-muted/60 font-mono">—</td>
+                <td class="py-3.5 px-4 text-center text-muted font-mono">
+                  {row.basic === false ? '—' : row.basic}
+                </td>
+                <td class="py-3.5 px-5 sm:px-6 text-center">
+                  <span class="inline-flex h-5 w-5 items-center justify-center rounded-full bg-live/15 text-live font-bold text-xs" aria-label="Included">
+                    ✓
+                  </span>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
