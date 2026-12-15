@@ -1,5 +1,5 @@
 cask "porthole" do
-  version "0.1.2"
+  version "0.2.0"
   sha256 :no_check # Updated by .github/workflows/release.yml with SHA-256 from build/SHA256SUMS.txt
 
   url "https://github.com/thekeldeo/porthole/releases/download/v#{version}/Porthole-v#{version}.dmg"
