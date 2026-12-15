@@ -529,7 +529,6 @@ int devbar_spawn_session_command(
     const char *command,
     const char *cwd,
     int output_write_fd,
-    int stdout_only,
     int capture_fd,
     int32_t *out_pid
 ) {
@@ -566,8 +565,6 @@ int devbar_spawn_session_command(
         posix_spawn_file_actions_adddup2(&actions, output_write_fd, capture_fd);
         if (capture_fd != STDOUT_FILENO) {
             posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-        }
-        if (stdout_only) {
             posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
         } else {
             posix_spawn_file_actions_adddup2(&actions, output_write_fd, STDERR_FILENO);
