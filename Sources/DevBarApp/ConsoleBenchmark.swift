@@ -38,6 +38,7 @@ private struct FixtureProbe: PortProbing {
 // A single trial per process avoids warming the first-open path between runs.
 @main @MainActor
 enum ConsoleBenchmark {
+    static var awaitingLogDraw = false
     static var offset: CGFloat?
     static func main() {
         let app = NSApplication.shared
@@ -58,9 +59,13 @@ enum ConsoleBenchmark {
         let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1120, height: 720),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         let show: @MainActor () -> Void = {
+            ConsoleTrace.event("HostingBegin")
             window.contentView = NSHostingView(rootView: ProcessConsoleWindowView(store: store))
+            ConsoleTrace.event("OrderBegin")
             window.orderFrontRegardless()
+            ConsoleTrace.event("DisplayBegin")
             window.display()
+            ConsoleTrace.event("DisplayEnd")
         }
         if mode == "seed" || mode == "stopped" {
             store.setConsoleWindowOpen(true)
@@ -173,6 +178,7 @@ enum ConsoleBenchmark {
                 }
             }
         }
+        awaitingLogDraw = true
         ConsoleTrace.event("Trial")
         let start = ProcessInfo.processInfo.systemUptime
         var previous = start
@@ -180,6 +186,15 @@ enum ConsoleBenchmark {
         if mode == "target" { store.openConsole(for: .hostProcess(pid: 100000)) }
         else { store.openConsoleWindow() }
         ConsoleTrace.event("FirstDisplay")
+        var postPrevious = ProcessInfo.processInfo.systemUptime
+        var postWorst = 0.0
+        if mode == "target" {
+            precondition(store.selectedConsoleTarget == .hostProcess(pid: 100000))
+            precondition(store.consoleTab == .dev && store.consoleDetailTab == .logs)
+            let layout = store.runtimeLayout
+            let group = (layout.projects + layout.other).first { $0.consoleSidebarItems.contains(.hostProcess(pid: 100000)) }
+            precondition(group.map { store.isGroupExpanded($0.id, kind: $0.kind) } == true)
+        }
         precondition(mode != "first" || store.selectedConsoleItems.isEmpty)
         if mode == "tabs" { try? await Task.sleep(for: .milliseconds(40)) }
         ConsoleTrace.event("Input")
@@ -192,6 +207,8 @@ enum ConsoleBenchmark {
             let now = ProcessInfo.processInfo.systemUptime
             precondition(now-start < 10)
             worst = max(worst, now-previous)
+            postWorst = max(postWorst, now - postPrevious)
+            postPrevious = now
             previous = now
             if !input && fieldHasQuery(window.contentView) {
                 window.display()
@@ -204,7 +221,7 @@ enum ConsoleBenchmark {
                 ConsoleTrace.event("FreshDisplay")
                 published = true
             }
-            if input && published && now-start > 0.35 { break }
+            if input && published && (mode != "target" || !awaitingLogDraw) && now-start > 0.35 { break }
         }
         if mode == "controls" {
             store.isLogTailPaused = true
@@ -227,6 +244,7 @@ enum ConsoleBenchmark {
             precondition(store.currentExpandedStructuredPayloads().count == 1)
             print("controls passed")
         }
+        print("postWorst", postWorst*1000)
         print("worst", worst*1000)
         fflush(nil)
         exit(0)

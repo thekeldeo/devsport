@@ -1406,7 +1406,16 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     store.consoleSearchQuery = "figma"
     store.consoleTab = .other
     #expect(store.filteredConsoleProcesses.map(\.pid) == [101])
-    store.selectConsoleTarget(.hostProcess(pid: 101))
+    var displayed = false
+    store.onOpenConsoleWindow = {
+        displayed = true
+        #expect(store.selectedConsoleTarget == .hostProcess(pid: 101))
+        #expect(store.consoleTab == .other)
+        #expect(store.consoleDetailTab == .logs)
+    }
+    store.openConsole(for: .hostProcess(pid: 101))
+    #expect(displayed)
+    store.onOpenConsoleWindow = nil
     next.signal()
     await refreshing.value
     #expect(store.consoleSearchQuery == "figma")
@@ -1437,7 +1446,17 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     #expect(unified.hasContinuation(forPID: 1234))
     store.setConsoleWindowOpen(false)
     let docker = ConsoleTarget.container(containerID: "db", projectName: "demo", serviceName: "db")
+    var displayed = false
+    store.onOpenConsoleWindow = {
+        displayed = true
+        #expect(store.selectedConsoleTarget == docker)
+        #expect(store.consoleTab == .databases)
+        #expect(store.consoleDetailTab == .logs)
+        #expect(store.filteredConsoleLogEntries.isEmpty)
+    }
     store.openConsole(for: docker)
+    #expect(displayed)
+    store.onOpenConsoleWindow = nil
     store.setConsoleWindowOpen(true)
     unified.emit(.entry(UnifiedLogEntryPayload(timestamp: Date(), severity: .info, message: "late host")), forPID: 1234)
     gate.signal()

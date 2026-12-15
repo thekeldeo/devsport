@@ -4050,7 +4050,13 @@ public final class RuntimeStore {
         if let targetTab = inferredConsoleTab(for: target) {
             consoleTab = targetTab
         }
+        #if CONSOLE_BENCHMARK
+        ConsoleTrace.event("ExpansionBegin")
+        #endif
         expandGroup(containing: target)
+        #if CONSOLE_BENCHMARK
+        ConsoleTrace.event("SelectionBegin")
+        #endif
         selectedConsoleTarget = target
         onOpenConsoleWindow?()
     }
