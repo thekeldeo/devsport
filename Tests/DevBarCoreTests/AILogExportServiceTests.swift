@@ -239,14 +239,32 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
 
     let context = AINotesExportContext(
         notes: [jsonNote, sqlNote],
+        services: [
+            AILogServiceMetadata(
+                name: "api",
+                targetIdentifier: "PID 9001",
+                command: "npm run start",
+                workingDirectory: "/Users/dev/api-repo",
+                ports: [8000],
+                branch: "main"
+            )
+        ],
         filters: AINotesFilterSummary(searchQuery: "SELECT", tagFilter: "Bug")
     )
     let markdown = AILogExportService.formatNotesMarkdownBundle(context)
 
-    #expect(markdown.contains("# Porthole Console Notes"))
-    #expect(markdown.contains("Notes Count: 2"))
+    #expect(markdown.contains("# Porthole Log Context"))
+    #expect(markdown.contains("## Selected Services"))
+    #expect(markdown.contains("### api"))
+    #expect(markdown.contains("- Target: PID 9001"))
+    #expect(markdown.contains("- Branch: `main`"))
+    #expect(markdown.contains("- Command: `npm run start`"))
+    #expect(markdown.contains("- Working Directory: `/Users/dev/api-repo`"))
+    #expect(markdown.contains("- Listening Ports: :8000"))
     #expect(markdown.contains("Active Filters: Search: \"SELECT\" | Tag: Bug"))
     #expect(markdown.contains("## Note 1: api"))
+    #expect(markdown.contains("- Timestamp: `\(jsonNote.formattedTimestamp)`"))
+    #expect(markdown.contains("- Service: `api`"))
     #expect(markdown.contains("- Tags: `Bug`, `SQL`"))
     #expect(markdown.contains("- Annotation: Investigate slow user lookup"))
     #expect(markdown.contains("```json"))
@@ -345,17 +363,17 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
         message: "SELECT * FROM users;"
     )
     let enabledNotesMarkdown = AILogExportService.formatNotesMarkdownBundle(
-        AINotesExportContext(notes: [note], includeAttribution: true)
+        AINotesExportContext(notes: [note], services: [service], includeAttribution: true)
     )
     let enabledNotesLines = enabledNotesMarkdown.components(separatedBy: "\n")
-    #expect(enabledNotesLines.first == "# Porthole Console Notes")
-    #expect(enabledNotesLines[1] == "<!-- Captured via Porthole Console Notes — https://porthole.app -->")
+    #expect(enabledNotesLines.first == "# Porthole Log Context")
+    #expect(enabledNotesLines[1] == "<!-- Captured via Porthole Console (acme-api :8080, branch feat/billing) — https://porthole.app -->")
 
     let disabledNotesMarkdown = AILogExportService.formatNotesMarkdownBundle(
-        AINotesExportContext(notes: [note], includeAttribution: false)
+        AINotesExportContext(notes: [note], services: [service], includeAttribution: false)
     )
     let disabledNotesLines = disabledNotesMarkdown.components(separatedBy: "\n")
-    #expect(disabledNotesLines.first == "# Porthole Console Notes")
+    #expect(disabledNotesLines.first == "# Porthole Log Context")
     #expect(disabledNotesLines[1] == "")
-    #expect(!disabledNotesMarkdown.contains("<!-- Captured via Porthole Console Notes"))
+    #expect(!disabledNotesMarkdown.contains("<!-- Captured via Porthole Console"))
 }

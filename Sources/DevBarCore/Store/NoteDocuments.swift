@@ -7,6 +7,7 @@ import Observation
 public final class NoteDocuments {
     public private(set) var entries: [LogNoteEntry]
     public private(set) var saveFailed = false
+    public private(set) var hasText = false
 
     private let storage: any LogNotesPersisting
     private let writer = DispatchQueue(label: "devbar.notes.save", qos: .utility)
@@ -23,6 +24,7 @@ public final class NoteDocuments {
         let loaded = storage.load()
         entries = loaded
         buffer = loaded.first?.sharedText ?? loaded.map(\.message).joined(separator: "\n\n")
+        hasText = !buffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     public var text: String { read?() ?? buffer }
@@ -66,6 +68,7 @@ public final class NoteDocuments {
     public func clearAll() {
         entries = []
         buffer = ""
+        hasText = false
         replace?("")
         revision += 1
         pending?.cancel()
@@ -73,6 +76,7 @@ public final class NoteDocuments {
     }
 
     public func changed() {
+        hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         revision += 1
         schedule()
     }

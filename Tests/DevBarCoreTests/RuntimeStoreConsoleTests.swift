@@ -1579,9 +1579,10 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     try await waitUntil { store.displayedLogEntries.count == 3 && unified.hasContinuation(forPID: 4821) }
     let structuredRow = try #require(store.displayedLogEntries.first { $0.message == structured })
     store.isLogTailPaused = true
+    let expectedFirstLine = store.formatLogEntryForNotes(structuredRow)
     store.sendLogEntriesToNotes(entrySequenceOverride: structuredRow.sequence)
     let edited = try #require(store.documents.snapshot.first)
-    #expect(edited.message == structured)
+    #expect(edited.message == expectedFirstLine)
     #expect(store.consoleDetailTab == .notes)
     #expect(store.isLogTailPaused)
     for i in 4...7 { unified.emit(.entry(event(Double(i), "rollover \(i)")), forPID: 4821) }
@@ -1596,12 +1597,14 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     store.isLogTailPaused = false
     unified.emit(.entry(event(8, "after Clear")), forPID: 4821)
     try await waitUntil { store.displayedLogEntries.last?.message == "after Clear" }
-    store.sendLogEntryWithContextToNotes(entrySequence: store.displayedLogEntries.last!.sequence)
-    #expect(store.documents.text == structured + "\n\nafter Clear")
+    let afterClearRow = try #require(store.displayedLogEntries.last)
+    let expectedSecondLine = store.formatLogEntryForNotes(afterClearRow)
+    store.sendLogEntryWithContextToNotes(entrySequence: afterClearRow.sequence)
+    #expect(store.documents.text == expectedFirstLine + "\n\n" + expectedSecondLine)
     store.openConsole(for: .hostProcess(pid: 4822))
     #expect(store.consoleDetailTab == .logs)
     try await waitUntil { store.displayedLogEntries.last?.message == "another target" }
-    #expect(store.documents.text == structured + "\n\nafter Clear")
+    #expect(store.documents.text == expectedFirstLine + "\n\n" + expectedSecondLine)
     store.documents.clearAll()
     #expect(store.documents.text.isEmpty)
     #expect(store.displayedLogEntries.last?.message == "another target")

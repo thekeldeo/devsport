@@ -325,7 +325,7 @@ struct MenuBarPopoverView: View {
                         showTransitionLabel: true
                     )
                 } else {
-                    if projection.runningCount < projection.totalCount {
+                    if projection.hasStoppedDefaultProcesses {
                         Button("Start All") {
                             Task { await store.startProject(id: project.id) }
                         }
@@ -393,9 +393,19 @@ struct MenuBarPopoverView: View {
                 .frame(width: 52, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(displayName)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(displayName)
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+                    if !proc.startByDefault {
+                        Text("Manual")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                    }
+                }
                 Text("\(proc.command) • \(abbreviatedDir)")
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
@@ -719,7 +729,7 @@ struct MenuBarPopoverView: View {
     @ViewBuilder
     private func savedProjectContextMenu(_ projection: SavedProjectProjection) -> some View {
         let project = projection.project
-        if projection.runningCount < projection.totalCount {
+        if projection.hasStoppedDefaultProcesses {
             Button("Start All") {
                 Task { await store.startProject(id: project.id) }
             }

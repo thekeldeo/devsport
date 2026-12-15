@@ -3,17 +3,24 @@ import DevBarCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor
+private final class ConsoleImportSheetState: ObservableObject {
+    @Published var packageJSONItem: PackageJSONImportSheetItem?
+}
+
 struct ProcessConsoleWindowView: View {
     @Bindable var store: RuntimeStore
     @StateObject private var noteSession = NoteEditorSession()
+    @StateObject private var importSheetState = ConsoleImportSheetState()
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         NavigationSplitView {
             ConsoleSidebarView(
                 store: store,
-                onImportMprocs: importMprocsYAML,
-                onExportMprocs: exportMprocsYAML
+                onImportProject: importProjectFile,
+                onImportPackageJSON: importPackageJSON,
+                onExportProject: exportProjectJSON
             )
             .navigationSplitViewColumnWidth(min: 240, ideal: 310, max: 440)
         } detail: {
@@ -38,6 +45,9 @@ struct ProcessConsoleWindowView: View {
         }
         .sheet(item: $store.activeSavedProjectDraft) { initialDraft in
             SavedProjectEditorView(store: store, initialDraft: initialDraft)
+        }
+        .sheet(item: $importSheetState.packageJSONItem) { item in
+            PackageJSONImportSheet(store: store, initialPreview: item.preview)
         }
     }
 
@@ -218,7 +228,7 @@ struct ProcessConsoleWindowView: View {
 
                     Menu("Project Actions") {
                         savedProjectFileActions(
-                            export: { exportMprocsYAML(for: project) },
+                            export: { exportProjectJSON(for: project) },
                             delete: { store.deleteSavedProject(id: project.id) }
                         )
                     }
@@ -790,34 +800,56 @@ struct ProcessConsoleWindowView: View {
 
     // MARK: - Import / Export
 
-    private func importMprocsYAML() {
+    private func importProjectFile() {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
-        panel.title = "Import mprocs.yaml"
+        panel.title = "Import Saved Project (JSON or mprocs.yaml)"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [UTType.yaml, UTType(filenameExtension: "yml")].compactMap { $0 }
+        panel.allowedContentTypes = [UTType.json, UTType.yaml, UTType(filenameExtension: "yml")].compactMap { $0 }
 
         if panel.runModal() == .OK, let url = panel.url {
             do {
-                _ = try store.importSavedProject(fromMprocsURL: url)
+                _ = try store.importSavedProject(from: url)
             } catch {
                 store.lastErrorMessage = error.localizedDescription
             }
         }
     }
 
-    private func exportMprocsYAML(for project: SavedProject) {
+    private func importPackageJSON() {
         NSApp.activate(ignoringOtherApps: true)
-        let panel = NSSavePanel()
-        panel.title = "Export \(project.name) as mprocs.yaml"
-        panel.nameFieldStringValue = "mprocs.yaml"
-        panel.allowedContentTypes = [UTType.yaml]
+        let panel = NSOpenPanel()
+        panel.title = "Import package.json"
+        panel.message = "Choose a package.json file to select scripts for your Saved Project."
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType.json]
 
         if panel.runModal() == .OK, let url = panel.url {
             do {
-                try store.exportSavedProject(id: project.id, toMprocsURL: url)
+                let preview = try PackageJSONImporter.inspect(fileURL: url)
+                importSheetState.packageJSONItem = PackageJSONImportSheetItem(preview: preview)
+            } catch {
+                store.lastErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func exportProjectJSON(for project: SavedProject) {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSSavePanel()
+        panel.title = "Export \(project.name) as JSON"
+        let trimmedName = project.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseFileName = trimmedName.isEmpty ? "porthole-project" : trimmedName
+        panel.nameFieldStringValue = "\(baseFileName).json"
+        panel.allowedContentTypes = [UTType.json]
+
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try store.exportSavedProject(id: project.id, toJSONURL: url)
             } catch {
                 store.lastErrorMessage = error.localizedDescription
             }
@@ -832,7 +864,7 @@ private func savedProjectFileActions(
     export: @escaping () -> Void,
     delete: @escaping () -> Void
 ) -> some View {
-    Button("Export mprocs.yaml...", action: export)
+    Button("Export JSON...", action: export)
     Divider()
     Button("Delete Project", role: .destructive, action: delete)
 }
@@ -1012,8 +1044,9 @@ private struct ConsoleSidebarView: View {
     }
     @StateObject private var searchExpansion = Expansion()
     @Bindable var store: RuntimeStore
-    let onImportMprocs: () -> Void
-    let onExportMprocs: (SavedProject) -> Void
+    let onImportProject: () -> Void
+    let onImportPackageJSON: () -> Void
+    let onExportProject: (SavedProject) -> Void
 
     var body: some View {
         VStack(spacing: 8) {
@@ -1066,8 +1099,11 @@ private struct ConsoleSidebarView: View {
                     Button("New Project...") {
                         store.activeSavedProjectDraft = SavedProjectEditorDraft()
                     }
-                    Button("Import mprocs.yaml...") {
-                        onImportMprocs()
+                    Button("Import package.json...") {
+                        onImportPackageJSON()
+                    }
+                    Button("Import Project (JSON / YAML)...") {
+                        onImportProject()
                     }
                 } label: {
                     Label("Project", systemImage: "plus")
@@ -1075,7 +1111,7 @@ private struct ConsoleSidebarView: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
                 .pointingHandOnHover()
-                .help("Create a Saved Project or import mprocs.yaml")
+                .help("Create a Saved Project or import from package.json, JSON, or mprocs.yaml")
 
                 Spacer()
 
@@ -1325,7 +1361,7 @@ private struct ConsoleSidebarView: View {
                     showTransitionLabel: true
                 )
             } else {
-                if projection.runningCount < projection.totalCount {
+                if projection.hasStoppedDefaultProcesses {
                     Button {
                         Task { await store.startProject(id: project.id) }
                     } label: {
@@ -1423,7 +1459,7 @@ private struct ConsoleSidebarView: View {
                         .foregroundStyle(displayState == .stopping ? Color.orange : Color.accentColor)
                         .lineLimit(1)
                 } else if !state.isRunning {
-                    Text("Stopped")
+                    Text(proc.startByDefault ? "Stopped" : "Manual")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1977,7 +2013,7 @@ private struct ConsoleSidebarView: View {
     @ViewBuilder
     private func savedProjectContextMenu(_ projection: SavedProjectProjection) -> some View {
         let project = projection.project
-        if projection.runningCount < projection.totalCount {
+        if projection.hasStoppedDefaultProcesses {
             Button("Start All") {
                 Task { await store.startProject(id: project.id) }
             }
@@ -1992,7 +2028,7 @@ private struct ConsoleSidebarView: View {
             store.openEditProject(id: project.id)
         }
         savedProjectFileActions(
-            export: { onExportMprocs(project) },
+            export: { onExportProject(project) },
             delete: { store.deleteSavedProject(id: project.id) }
         )
     }
@@ -2028,7 +2064,7 @@ private struct ConsoleSidebarView: View {
                 store.openEditProject(id: project.id)
             }
             savedProjectFileActions(
-                export: { onExportMprocs(project) },
+                export: { onExportProject(project) },
                 delete: { store.deleteSavedProject(id: project.id) }
             )
         } else {
@@ -2279,39 +2315,40 @@ private struct ConsoleFilterToolbarView: View {
                 .pointingHandOnHover()
                 .help(store.isLogTailPaused ? "Resume auto-scrolling to latest entries" : "Pause auto-scrolling while inspecting earlier lines")
 
-                Menu {
-                    Button("Copy Selected (\(store.selectedLogEntryIDs.count))") {
-                        store.copyDisplayedLogs(.selected)
+                HStack(spacing: 1) {
+                    Button {
+                        store.copyPrimaryLogs()
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
                     }
-                    .disabled(store.selectedLogEntryIDs.isEmpty)
-
-                    Button("Copy Visible") {
-                        store.copyDisplayedLogs(.visible)
-                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(!store.hasDisplayedRows)
+                    .pointingHandOnHover(store.hasDisplayedRows)
+                    .help("Copy selection, or visible logs if nothing is selected (⌘C)")
 
-                    Button("Copy Last 100 Lines") {
-                        store.copyDisplayedLogs(.last(100))
+                    Menu {
+                        Button("Copy Visible") {
+                            store.copyDisplayedLogs(.visible)
+                        }
+                        .disabled(!store.hasDisplayedRows)
+
+                        Button("Copy Errors Only") {
+                            store.copyDisplayedLogs(.errors)
+                        }
+                        .disabled(!store.hasDisplayedErrors)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 4)
                     }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
                     .disabled(!store.hasDisplayedRows)
-
-                    Button("Copy Errors Only") {
-                        store.copyDisplayedLogs(.errors)
-                    }
-                    .disabled(!store.hasDisplayedErrors)
-
-                    Button("Copy Raw Messages") {
-                        store.copyDisplayedLogs(.raw)
-                    }
-                    .disabled(!store.hasDisplayedRows)
-                } label: {
-                    Label("Copy", systemImage: "doc.on.doc")
+                    .pointingHandOnHover(store.hasDisplayedRows)
+                    .accessibilityLabel("More copy options")
+                    .help("Copy presets (Copy Visible, Copy Errors Only)")
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .disabled(!store.hasDisplayedRows)
-                .pointingHandOnHover(store.hasDisplayedRows)
-                .help("Copy log entries to clipboard")
 
                 let canSendToNotes = store.consoleDetailTab == .logs && !store.selectedLogEntryIDs.isEmpty
                 Button {
@@ -2900,31 +2937,19 @@ struct ConsoleLogRowView: View, Equatable {
             if !Task.isCancelled { prepared.highlights = (key, colors.0, colors.1) }
         }
         .contextMenu {
-            Button("Copy Message") {
-                copyStringToPasteboard(entry.message)
-            }
-
-            Button("Copy Full Line") {
-                copyStringToPasteboard(store.formattedSingleLogLine(entry))
+            Button("Copy") {
+                store.copyPrimaryLogs(rowOverride: entry)
             }
 
             if let badgeInfo {
-                Divider()
                 let kindName = badgeInfo.primaryKind == .json ? "JSON" : "SQL"
-                Button("Copy Formatted \(kindName)") { copyStructured { $0.parsed?.formattedPayload } }
-                Button("Copy Raw \(kindName)") { copyStructured { $0.parsed?.rawPayload } }
-                if badgeInfo.hasEmbeddedSQL {
-                    Button("Copy Formatted SQL") { copyStructured { $0.parsed?.embeddedSQLFields.first?.formattedPayload } }
-                }
-                if badgeInfo.hasEmbeddedJSON {
-                    Button("Copy JSON (Formatted Strings)") { copyStructured { $0.nested?.formatted } }
-                }
-            }
-
-            if !store.selectedLogEntryIDs.isEmpty {
-                Divider()
-                Button("Copy Selected (\(store.selectedLogEntryIDs.count))") {
-                    store.copyDisplayedLogs(.selected)
+                Button("Copy Formatted \(kindName)") {
+                    copyStructured {
+                        if badgeInfo.primaryKind == .json {
+                            return $0.nested?.formatted ?? $0.parsed?.formattedPayload
+                        }
+                        return $0.parsed?.formattedPayload
+                    }
                 }
             }
 

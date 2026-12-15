@@ -564,6 +564,16 @@ public final class RuntimeStore {
         reschedulePollLoop()
     }
 
+    public func runningSupervisedProcesses() -> [SupervisedProcess] {
+        supervisedProcesses.filter { $0.state == .running || $0.state == .starting }
+    }
+
+    public func stopAndTerminateSupervisedProcesses() async {
+        await supervisor.stopAll(gracePeriod: 1.5)
+        self.supervisedProcesses = await supervisor.allSupervisedProcesses()
+        stop()
+    }
+
     public func stop() {
         documents.flush()
         isRunning = false
@@ -1740,8 +1750,31 @@ public final class RuntimeStore {
     }
 
     @discardableResult
+    public func importSavedProject(from url: URL, projectName: String? = nil) throws -> SavedProject {
+        let ext = url.pathExtension.lowercased()
+        let imported: SavedProject
+        if ext == "yaml" || ext == "yml" {
+            imported = try MprocsConfigCodec.importProject(from: url, projectName: projectName)
+        } else if ext == "json" {
+            imported = try SavedProjectJSONCodec.importProject(from: url, projectName: projectName)
+        } else {
+            let content = try String(contentsOf: url, encoding: .utf8)
+            if content.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
+                imported = try SavedProjectJSONCodec.importProject(from: url, projectName: projectName)
+            } else {
+                imported = try MprocsConfigCodec.importProject(from: url, projectName: projectName)
+            }
+        }
+        return storeImportedSavedProject(imported)
+    }
+
+    @discardableResult
     public func importSavedProject(fromMprocsURL url: URL, projectName: String? = nil) throws -> SavedProject {
         let imported = try MprocsConfigCodec.importProject(from: url, projectName: projectName)
+        return storeImportedSavedProject(imported)
+    }
+
+    private func storeImportedSavedProject(_ imported: SavedProject) -> SavedProject {
         let now = dateProvider()
         let saved = SavedProject(
             id: imported.id,
@@ -1753,6 +1786,13 @@ public final class RuntimeStore {
         preferences.savedProjects.append(saved)
         persistPreferencesSilently()
         return saved
+    }
+
+    public func exportSavedProject(id: UUID, toJSONURL url: URL) throws {
+        guard let project = preferences.savedProjects.first(where: { $0.id == id }) else {
+            return
+        }
+        try SavedProjectJSONCodec.exportProject(project, to: url)
     }
 
     public func exportSavedProject(id: UUID, toMprocsURL url: URL) throws {
@@ -2583,7 +2623,7 @@ public final class RuntimeStore {
         savedProjectTransitions[id] = .starting
 
         var candidateProcesses: [SavedProjectProcess] = []
-        for process in project.processes {
+        for process in project.processes where process.startByDefault {
             let livePort = matchingLivePort(for: process)
             let liveProc = matchingLiveProcess(for: process)
             let supervised = matchingSupervisedProcess(for: process)
@@ -5238,12 +5278,31 @@ public final class RuntimeStore {
 
     // MARK: - Log Notes
 
+    public func formatLogEntryForNotes(_ entry: LogEntry) -> String {
+        let rawLabel = entry.serviceLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackLabel: String? = {
+            let targets = logSession.targets.isEmpty ? selectedLogTargets : logSession.targets
+            guard targets.count == 1 else { return nil }
+            let label = targets[0].serviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            return label.isEmpty ? nil : label
+        }()
+        let resolvedLabel = (rawLabel?.isEmpty == false ? rawLabel : nil) ?? fallbackLabel
+        let svc = resolvedLabel.map { " [\($0)]" } ?? ""
+        return "[\(entry.formattedTimestamp)]\(svc) [\(entry.source.shortBadgeLabel)] [\(entry.severity.displayName)] \(entry.message)"
+    }
+
     public func sendLogEntriesToNotes(entrySequenceOverride: UInt64? = nil) {
         guard consoleDetailTab == .logs else { return }
+        if let dragged = activeLogTextSelectionProvider?(), !dragged.isEmpty {
+            sendMessages([dragged])
+            return
+        }
         let selected = entrySequenceOverride.map { Set([$0]) } ?? selectedLogEntryIDs
         guard !selected.isEmpty else { return }
 
-        let messages = displayedLogEntries.compactMap { selected.contains($0.sequence) ? $0.message : nil }
+        let messages = displayedLogEntries.compactMap {
+            selected.contains($0.sequence) ? formatLogEntryForNotes($0) : nil
+        }
         sendMessages(messages)
     }
 
@@ -5253,7 +5312,7 @@ public final class RuntimeStore {
         guard let index = rows.firstIndex(where: { $0.sequence == entrySequence }) else { return }
         let count = min(rows.count, max(radius, 0))
         let range = max(0, index - count)...min(rows.count - 1, index + count)
-        sendMessages(rows[range].map(\.message))
+        sendMessages(rows[range].map { formatLogEntryForNotes($0) })
     }
 
     private func sendMessages(_ messages: [String]) {
@@ -5263,11 +5322,199 @@ public final class RuntimeStore {
     }
 
     public func buildAINotesExportContext(noteID: UUID? = nil) -> AINotesExportContext {
-        AINotesExportContext(
-            notes: documents.snapshot.filter { noteID == nil || $0.id == noteID },
+        let notes = documents.snapshot.filter { noteID == nil || $0.id == noteID }
+        let services = resolveServicesForNotes(notes)
+        return AINotesExportContext(
+            notes: notes,
+            services: services,
             exportedAt: dateProvider(),
             includeAttribution: preferences.includeExportAttribution
         )
+    }
+
+    private func resolveServicesForNotes(_ notes: [LogNoteEntry]) -> [AILogServiceMetadata] {
+        let activeTargets = logSession.targets.isEmpty ? selectedLogTargets : logSession.targets
+        let activeMetadata = activeTargets.map { serviceMetadata(for: $0) }
+
+        var candidateByName: [String: AILogServiceMetadata] = [:]
+        for meta in activeMetadata {
+            let key = meta.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !key.isEmpty && candidateByName[key] == nil {
+                candidateByName[key] = meta
+            }
+        }
+        for project in preferences.savedProjects {
+            for proc in project.processes {
+                let label = project.displayLabel(for: proc)
+                let keys = [label, proc.name]
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                    .filter { !$0.isEmpty }
+                let meta = serviceMetadataForSavedProcess(proc, displayLabel: label)
+                for key in keys where candidateByName[key] == nil {
+                    candidateByName[key] = meta
+                }
+            }
+        }
+        for container in allConsoleContainers {
+            let fullName = "\(container.projectName)/\(container.serviceName)"
+            let stack = activeComposeStacks.first { $0.projectName == container.projectName }
+            let cwd = container.workingDirectory.isEmpty ? stack?.workingDirectory : container.workingDirectory
+            let meta = AILogServiceMetadata(
+                name: fullName,
+                targetIdentifier: "Container \(container.containerID)",
+                command: nil,
+                workingDirectory: cwd,
+                ports: container.publishedPorts,
+                branch: gitBranch(forWorkingDirectory: cwd)
+            )
+            for key in [fullName.lowercased(), container.serviceName.lowercased()] where candidateByName[key] == nil {
+                candidateByName[key] = meta
+            }
+        }
+
+        let referencedLabels = extractServiceLabelsFromNotes(notes)
+        if !referencedLabels.isEmpty {
+            var matched: [AILogServiceMetadata] = []
+            var seen = Set<String>()
+            for label in referencedLabels {
+                let key = label.lowercased()
+                guard seen.insert(key).inserted else { continue }
+                if let meta = candidateByName[key] {
+                    matched.append(meta)
+                }
+            }
+            if !matched.isEmpty {
+                return matched
+            }
+        }
+
+        return activeMetadata
+    }
+
+    private func serviceMetadataForSavedProcess(_ proc: SavedProjectProcess, displayLabel: String) -> AILogServiceMetadata {
+        let livePort = matchingLivePort(for: proc)
+        let liveProc = matchingLiveProcess(for: proc)
+        let supervised = matchingSupervisedProcess(for: proc)
+        let pid = liveProc?.pid ?? livePort?.pid ?? supervised?.pid
+        if let pid, pid > 0 {
+            let resolvedProc = resolveHostProcess(pid: pid) ?? liveProc
+            let matchingPort = livePort ?? hostPorts.first(where: { $0.pid == pid || $0.rootPID == pid })
+            let cmd = matchingPort?.rootCommand ?? resolvedProc?.commandLine ?? resolvedProc?.executablePath ?? proc.command
+            let cwd = matchingPort?.rootWorkingDirectory ?? matchingPort?.workingDirectory ?? resolvedProc?.workingDirectory ?? proc.workingDirectory
+            let ports = resolvedProc?.listeningPorts ?? (matchingPort.map { [$0.port] } ?? (proc.port.map { [$0] } ?? []))
+            return AILogServiceMetadata(
+                name: displayLabel,
+                targetIdentifier: "PID \(pid)",
+                command: cmd,
+                workingDirectory: cwd,
+                ports: ports,
+                branch: gitBranch(forWorkingDirectory: cwd, workspaceID: matchingPort?.workspaceID)
+            )
+        }
+        let cwd = proc.workingDirectory.isEmpty ? nil : proc.workingDirectory
+        return AILogServiceMetadata(
+            name: displayLabel,
+            targetIdentifier: "Saved (Retained Logs)",
+            command: proc.command.isEmpty ? nil : proc.command,
+            workingDirectory: cwd,
+            ports: proc.port.map { [$0] } ?? [],
+            branch: gitBranch(forWorkingDirectory: cwd)
+        )
+    }
+
+    private func extractServiceLabelsFromNotes(_ notes: [LogNoteEntry]) -> [String] {
+        let nonServiceTokens: Set<String> = [
+            "stdout", "stderr", "unified", "docker", "file", "supervised",
+            "debug", "info", "default", "error", "fault", "warn", "warning"
+        ]
+        var labels: [String] = []
+        var seen = Set<String>()
+
+        func appendLabel(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let lower = trimmed.lowercased()
+            guard !nonServiceTokens.contains(lower), seen.insert(lower).inserted else { return }
+            labels.append(trimmed)
+        }
+
+        for note in notes {
+            if let svc = note.serviceLabel {
+                appendLabel(svc)
+            }
+            for line in note.message.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                // Match leading `[HH:mm:ss.SSS] [label] ...`
+                guard trimmed.hasPrefix("["),
+                      let firstClose = trimmed.firstIndex(of: "]") else { continue }
+                let afterFirst = trimmed[trimmed.index(after: firstClose)...]
+                    .drop(while: { $0 == " " || $0 == "\t" })
+                guard afterFirst.hasPrefix("["),
+                      let secondClose = afterFirst.firstIndex(of: "]") else { continue }
+                let candidate = String(afterFirst[afterFirst.index(after: afterFirst.startIndex)..<secondClose])
+                appendLabel(candidate)
+            }
+        }
+        return labels
+    }
+
+    private func serviceMetadata(for descriptor: ProcessLogTargetDescriptor) -> AILogServiceMetadata {
+        if let target = descriptor.target {
+            switch target {
+            case let .hostProcess(pid):
+                let proc = resolveHostProcess(pid: pid)
+                let matchingPort = hostPorts.first(where: { $0.pid == pid || $0.rootPID == pid })
+                let cmd = matchingPort?.rootCommand ?? proc?.commandLine ?? proc?.executablePath
+                let cwd = matchingPort?.rootWorkingDirectory ?? matchingPort?.workingDirectory ?? proc?.workingDirectory
+                let branch = gitBranch(forWorkingDirectory: cwd, workspaceID: matchingPort?.workspaceID)
+                return AILogServiceMetadata(
+                    name: descriptor.serviceLabel,
+                    targetIdentifier: "PID \(pid)",
+                    command: cmd,
+                    workingDirectory: cwd,
+                    ports: proc?.listeningPorts ?? [],
+                    branch: branch
+                )
+            case let .container(containerID, projectName, serviceName):
+                let container = allConsoleContainers.first { $0.containerID == containerID }
+                let stack = activeComposeStacks.first { $0.projectName == projectName }
+                let cwd = container?.workingDirectory ?? stack?.workingDirectory
+                let branch = gitBranch(forWorkingDirectory: cwd)
+                return AILogServiceMetadata(
+                    name: "\(projectName)/\(serviceName)",
+                    targetIdentifier: "Container \(containerID)",
+                    command: nil,
+                    workingDirectory: cwd,
+                    ports: container?.publishedPorts ?? [],
+                    branch: branch
+                )
+            }
+        } else {
+            var savedCmd: String?
+            var savedCwd: String?
+            var savedPorts: [UInt16] = []
+            for project in preferences.savedProjects {
+                if let proc = project.processes.first(where: {
+                    ConsoleSidebarItem.savedProcess(projectID: project.id, processID: $0.id).id == descriptor.targetID
+                }) {
+                    savedCmd = proc.command
+                    savedCwd = proc.workingDirectory
+                    if let port = proc.port {
+                        savedPorts = [port]
+                    }
+                    break
+                }
+            }
+            let branch = gitBranch(forWorkingDirectory: savedCwd)
+            return AILogServiceMetadata(
+                name: descriptor.serviceLabel,
+                targetIdentifier: "Saved (Retained Logs)",
+                command: savedCmd,
+                workingDirectory: savedCwd,
+                ports: savedPorts,
+                branch: branch
+            )
+        }
     }
 
     public func copyNotesAsMarkdown(
@@ -5413,10 +5660,39 @@ public final class RuntimeStore {
     }
 
     @ObservationIgnored private var clipboardGeneration: UInt64 = 0
+    @ObservationIgnored public var activeLogTextSelectionProvider: (() -> String)?
 
     #if CONSOLE_BENCHMARK
     public private(set) var benchmarkCopy: String?
     #endif
+
+    public func copyRawTextToClipboard(_ text: String) {
+        guard !text.isEmpty else { return }
+        clipboardGeneration &+= 1
+        #if CONSOLE_BENCHMARK
+        benchmarkCopy = text
+        return
+        #else
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #endif
+    }
+
+    public func copyPrimaryLogs(rowOverride: LogEntry? = nil) {
+        if let dragged = activeLogTextSelectionProvider?(), !dragged.isEmpty {
+            copyRawTextToClipboard(dragged)
+            return
+        }
+        if !selectedLogEntryIDs.isEmpty {
+            copyDisplayedLogs(.selected)
+            return
+        }
+        if let rowOverride {
+            copyRawTextToClipboard(formattedSingleLogLine(rowOverride))
+            return
+        }
+        copyDisplayedLogs(.visible)
+    }
 
     public func copyDisplayedLogs(_ preset: LogCopyPreset) {
         let frozen = freezeDisplayedLogs()
@@ -5487,65 +5763,7 @@ public final class RuntimeStore {
     public func buildAILogExportContext(entrySequenceOverride: UInt64? = nil, displayed: Bool = false) -> AILogExportContext {
         let targets = displayed ? logSession.targets : selectedLogTargets
         let applied = displayed ? projected?.request : nil
-        let services: [AILogServiceMetadata] = targets.map { descriptor in
-            if let target = descriptor.target {
-                switch target {
-                case let .hostProcess(pid):
-                    let proc = resolveHostProcess(pid: pid)
-                    let matchingPort = hostPorts.first(where: { $0.pid == pid || $0.rootPID == pid })
-                    let cmd = matchingPort?.rootCommand ?? proc?.commandLine ?? proc?.executablePath
-                    let cwd = matchingPort?.rootWorkingDirectory ?? matchingPort?.workingDirectory ?? proc?.workingDirectory
-                    let branch = gitBranch(forWorkingDirectory: cwd, workspaceID: matchingPort?.workspaceID)
-                    return AILogServiceMetadata(
-                        name: descriptor.serviceLabel,
-                        targetIdentifier: "PID \(pid)",
-                        command: cmd,
-                        workingDirectory: cwd,
-                        ports: proc?.listeningPorts ?? [],
-                        branch: branch
-                    )
-                case let .container(containerID, projectName, serviceName):
-                    let container = allConsoleContainers.first { $0.containerID == containerID }
-                    let stack = activeComposeStacks.first { $0.projectName == projectName }
-                    let cwd = container?.workingDirectory ?? stack?.workingDirectory
-                    let branch = gitBranch(forWorkingDirectory: cwd)
-                    return AILogServiceMetadata(
-                        name: "\(projectName)/\(serviceName)",
-                        targetIdentifier: "Container \(containerID)",
-                        command: nil,
-                        workingDirectory: cwd,
-                        ports: container?.publishedPorts ?? [],
-                        branch: branch
-                    )
-                }
-            } else {
-                // Stopped saved process with retained logs
-                var savedCmd: String?
-                var savedCwd: String?
-                var savedPorts: [UInt16] = []
-                for project in preferences.savedProjects {
-                    if let proc = project.processes.first(where: {
-                        ConsoleSidebarItem.savedProcess(projectID: project.id, processID: $0.id).id == descriptor.targetID
-                    }) {
-                        savedCmd = proc.command
-                        savedCwd = proc.workingDirectory
-                        if let port = proc.port {
-                            savedPorts = [port]
-                        }
-                        break
-                    }
-                }
-                let branch = gitBranch(forWorkingDirectory: savedCwd)
-                return AILogServiceMetadata(
-                    name: descriptor.serviceLabel,
-                    targetIdentifier: "Saved (Retained Logs)",
-                    command: savedCmd,
-                    workingDirectory: savedCwd,
-                    ports: savedPorts,
-                    branch: branch
-                )
-            }
-        }
+        let services: [AILogServiceMetadata] = targets.map { serviceMetadata(for: $0) }
 
         let mutedLabels = targets
             .filter { (applied?.projection.muted ?? mutedLogTargetIDs).contains($0.targetID) }

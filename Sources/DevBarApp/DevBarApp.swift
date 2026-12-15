@@ -23,6 +23,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let running = store.runningSupervisedProcesses()
+        guard !running.isEmpty else {
+            store.stop()
+            return .terminateNow
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        let count = running.count
+        alert.messageText = "Stop \(count) running process\(count == 1 ? "" : "es") and quit Porthole?"
+
+        let previewLines = running.prefix(5).map { proc -> String in
+            let portSuffix = proc.port.map { " (:\($0))" } ?? ""
+            return "• \(proc.command)\(portSuffix)"
+        }
+        let extraCount = running.count - previewLines.count
+        var details = "Quitting Porthole will also stop all processes started by Porthole:\n\n"
+            + previewLines.joined(separator: "\n")
+        if extraCount > 0 {
+            details += "\n• …and \(extraCount) more"
+        }
+        alert.informativeText = details
+        alert.addButton(withTitle: "Quit & Stop Processes")
+        alert.addButton(withTitle: "Cancel")
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            Task { @MainActor [store] in
+                await store.stopAndTerminateSupervisedProcesses()
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
+        return .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         store.stop()
     }

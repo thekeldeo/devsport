@@ -393,17 +393,11 @@ public actor ProcessSupervisor {
     }
 
     public func stopAll(gracePeriod: TimeInterval = 1.0) async {
-        for proc in processesByID.values where proc.state == .running || proc.state == .starting {
-            if let pid = proc.pid {
-                _ = await terminateTargets(
-                    pid: pid,
-                    rootPID: pid,
-                    pgid: proc.pgid ?? pid,
-                    port: proc.port,
-                    gracePeriod: gracePeriod
-                )
-            }
-        }
+        let activeIDs = processesByID.values
+            .filter { $0.state == .running || $0.state == .starting }
+            .map(\.id)
+        guard !activeIDs.isEmpty else { return }
+        _ = await terminateSupervised(ids: activeIDs, gracePeriod: gracePeriod)
     }
 
     private func attachOutputReader(entryID: String, pipe: Pipe, childPID: Int32) {

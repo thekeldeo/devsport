@@ -7,13 +7,24 @@ public struct SavedProjectProcess: Codable, Equatable, Hashable, Identifiable, S
     public var command: String
     public var workingDirectory: String
     public var port: UInt16?
+    public var startByDefault: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case command
+        case workingDirectory
+        case port
+        case startByDefault
+    }
 
     public init(
         id: UUID = UUID(),
         name: String,
         command: String,
         workingDirectory: String,
-        port: UInt16? = nil
+        port: UInt16? = nil,
+        startByDefault: Bool = true
     ) {
         self.id = id
         self.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -21,6 +32,17 @@ public struct SavedProjectProcess: Codable, Equatable, Hashable, Identifiable, S
         let trimmedDir = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         self.workingDirectory = trimmedDir.isEmpty ? "" : CanonicalPath.resolve(trimmedDir)
         self.port = port
+        self.startByDefault = startByDefault
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.command = try container.decode(String.self, forKey: .command)
+        self.workingDirectory = try container.decode(String.self, forKey: .workingDirectory)
+        self.port = try container.decodeIfPresent(UInt16.self, forKey: .port)
+        self.startByDefault = try container.decodeIfPresent(Bool.self, forKey: .startByDefault) ?? true
     }
 
     /// Last path component of ``workingDirectory``, or `nil` when empty or root.
@@ -270,6 +292,10 @@ public struct SavedProjectProjection: Equatable, Identifiable, Sendable {
         processes.count
     }
 
+    public var hasStoppedDefaultProcesses: Bool {
+        processes.contains { $0.process.startByDefault && !$0.isRunning }
+    }
+
     public var consoleSidebarItems: [ConsoleSidebarItem] {
         processes.map { .savedProcess(projectID: project.id, processID: $0.process.id) }
     }
@@ -350,19 +376,22 @@ public struct SavedProjectProcessDraft: Equatable, Identifiable, Sendable {
     public var command: String
     public var workingDirectory: String
     public var portText: String
+    public var startByDefault: Bool
 
     public init(
         id: UUID = UUID(),
         name: String = "",
         command: String = "",
         workingDirectory: String = "",
-        portText: String = ""
+        portText: String = "",
+        startByDefault: Bool = true
     ) {
         self.id = id
         self.name = name
         self.command = command
         self.workingDirectory = workingDirectory
         self.portText = portText
+        self.startByDefault = startByDefault
     }
 
     public init(from process: SavedProjectProcess) {
@@ -371,6 +400,7 @@ public struct SavedProjectProcessDraft: Equatable, Identifiable, Sendable {
         self.command = process.command
         self.workingDirectory = process.workingDirectory
         self.portText = process.port.map(String.init) ?? ""
+        self.startByDefault = process.startByDefault
     }
 
     public func toSavedProjectProcess() -> SavedProjectProcess? {
@@ -389,7 +419,8 @@ public struct SavedProjectProcessDraft: Equatable, Identifiable, Sendable {
             name: resolvedName,
             command: trimmedCmd,
             workingDirectory: trimmedDir,
-            port: parsedPort
+            port: parsedPort,
+            startByDefault: startByDefault
         )
     }
 }

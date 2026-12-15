@@ -1452,3 +1452,102 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
     let importedOptOut = try store.importSavedProject(fromMprocsURL: optOutURL, projectName: "Reimported OptOut")
     #expect(importedOptOut.processes.first?.command == "node api-server.mjs")
 }
+
+@Test func savedProjectProcessDecodesStartByDefaultTrueWhenAbsent() throws {
+    let legacyJSON = """
+    {
+      "id": "11111111-1111-1111-1111-111111111111",
+      "name": "web",
+      "command": "npm run dev",
+      "workingDirectory": "/tmp/web",
+      "port": 3000
+    }
+    """
+    let decoded = try JSONDecoder().decode(SavedProjectProcess.self, from: Data(legacyJSON.utf8))
+    #expect(decoded.startByDefault == true)
+
+    let disabledJSON = """
+    {
+      "id": "22222222-2222-2222-2222-222222222222",
+      "name": "worker",
+      "command": "npm run worker",
+      "workingDirectory": "/tmp/worker",
+      "startByDefault": false
+    }
+    """
+    let decodedDisabled = try JSONDecoder().decode(SavedProjectProcess.self, from: Data(disabledJSON.utf8))
+    #expect(decodedDisabled.startByDefault == false)
+}
+
+@MainActor
+@Test func runtimeStoreStartProjectSkipsDisabledStartByDefaultAndIndividualStartStillLaunches() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-start-by-default-\(UUID().uuidString)", isDirectory: true)
+    let webDir = tempBase.appendingPathComponent("web", isDirectory: true)
+    let workerDir = tempBase.appendingPathComponent("worker", isDirectory: true)
+    try FileManager.default.createDirectory(at: webDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: workerDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let probe = PortProbe()
+    let supervisor = ProcessSupervisor(portProbe: probe, shellPathOverride: "/bin/zsh", shellFlag: "-lc")
+    let store = RuntimeStore(preferencesStore: prefsStore, portProbe: probe, supervisor: supervisor)
+
+    let webProc = SavedProjectProcess(
+        name: "web",
+        command: "/bin/sleep 20",
+        workingDirectory: webDir.path,
+        startByDefault: true
+    )
+    let workerProc = SavedProjectProcess(
+        name: "worker",
+        command: "/bin/sleep 25",
+        workingDirectory: workerDir.path,
+        startByDefault: false
+    )
+    let project = store.createSavedProject(name: "Selective", processes: [webProc, workerProc])
+
+    await store.startProject(id: project.id)
+    #expect(store.matchingSupervisedProcess(for: webProc)?.state == .running)
+    #expect(store.matchingSupervisedProcess(for: workerProc) == nil)
+
+    // Individual start still launches manual-only process
+    await store.startSavedProcess(workerProc)
+    #expect(store.matchingSupervisedProcess(for: workerProc)?.state == .running)
+
+    await supervisor.stopAll(gracePeriod: 0.2)
+}
+
+@MainActor
+@Test func runtimeStoreRunningSupervisedProcessesAndStopAndTerminateStopsActiveProcesses() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-quit-stop-\(UUID().uuidString)", isDirectory: true)
+    let webDir = tempBase.appendingPathComponent("web", isDirectory: true)
+    try FileManager.default.createDirectory(at: webDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let probe = PortProbe()
+    let supervisor = ProcessSupervisor(portProbe: probe, shellPathOverride: "/bin/zsh", shellFlag: "-lc")
+    let store = RuntimeStore(preferencesStore: prefsStore, portProbe: probe, supervisor: supervisor)
+
+    #expect(store.runningSupervisedProcesses().isEmpty)
+
+    let proc = SavedProjectProcess(
+        name: "web",
+        command: "/bin/sleep 20",
+        workingDirectory: webDir.path,
+        startByDefault: true
+    )
+    _ = store.createSavedProject(name: "QuitTest", processes: [proc])
+    await store.startSavedProcess(proc)
+
+    let active = store.runningSupervisedProcesses()
+    #expect(active.count == 1)
+    #expect(active.first?.command == "/bin/sleep 20")
+
+    await store.stopAndTerminateSupervisedProcesses()
+    #expect(store.runningSupervisedProcesses().isEmpty)
+    #expect(store.isRunning == false)
+}

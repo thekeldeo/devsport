@@ -129,6 +129,7 @@ public struct AINotesFilterSummary: Equatable, Hashable, Sendable {
 
 public struct AINotesExportContext: Equatable, Sendable {
     public var notes: [LogNoteEntry]
+    public var services: [AILogServiceMetadata]
     public var structuredByNoteID: [UUID: LogNoteStructuredContent]
     public var runnableSQLByNoteID: [UUID: String]
     public var embeddedRunnableSQLByNoteID: [UUID: [Int: String]]
@@ -139,6 +140,7 @@ public struct AINotesExportContext: Equatable, Sendable {
 
     public init(
         notes: [LogNoteEntry],
+        services: [AILogServiceMetadata] = [],
         structuredByNoteID: [UUID: LogNoteStructuredContent] = [:],
         runnableSQLByNoteID: [UUID: String] = [:],
         embeddedRunnableSQLByNoteID: [UUID: [Int: String]] = [:],
@@ -148,6 +150,7 @@ public struct AINotesExportContext: Equatable, Sendable {
         includeAttribution: Bool = true
     ) {
         self.notes = notes
+        self.services = services
         self.structuredByNoteID = structuredByNoteID
         self.runnableSQLByNoteID = runnableSQLByNoteID
         self.embeddedRunnableSQLByNoteID = embeddedRunnableSQLByNoteID
@@ -262,15 +265,14 @@ public enum AILogExportService {
         isoFormatter.formatOptions = [.withInternetDateTime]
 
         var lines: [String] = [
-            "# Porthole Console Notes"
+            "# Porthole Log Context"
         ]
         if context.includeAttribution {
-            lines.append("<!-- Captured via Porthole Console Notes — https://porthole.app -->")
+            lines.append(logAttributionComment(for: context.services))
         }
         lines.append(contentsOf: [
             "",
-            "- Exported At: \(isoFormatter.string(from: context.exportedAt))",
-            "- Notes Count: \(context.notes.count)"
+            "- Exported At: \(isoFormatter.string(from: context.exportedAt))"
         ])
 
         let trimmedQuery = context.filters.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -285,8 +287,48 @@ public enum AILogExportService {
         }
         lines.append("")
 
+        lines.append("## Selected Services")
+        if context.services.isEmpty {
+            lines.append("- (none)")
+        } else {
+            for svc in context.services {
+                lines.append("### \(svc.name)")
+                lines.append("- Target: \(svc.targetIdentifier)")
+                if let branch = svc.branch?.trimmingCharacters(in: .whitespacesAndNewlines), !branch.isEmpty {
+                    lines.append("- Branch: `\(branch)`")
+                }
+                if let command = svc.command, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    lines.append("- Command: `\(command)`")
+                }
+                if let cwd = svc.workingDirectory, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    lines.append("- Working Directory: `\(cwd)`")
+                }
+                if !svc.ports.isEmpty {
+                    let portList = svc.ports.map { ":\($0)" }.joined(separator: ", ")
+                    lines.append("- Listening Ports: \(portList)")
+                }
+            }
+        }
+        lines.append("")
+
         if context.notes.isEmpty {
             lines.append("_No matching notes._")
+            return lines.joined(separator: "\n")
+        }
+
+        if context.notes.count == 1,
+           let single = context.notes.first,
+           single.origin == .scratchpad,
+           (single.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+           single.tags.isEmpty,
+           single.annotation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           single.contextLines.isEmpty,
+           context.structuredByNoteID[single.id] == nil,
+           LogNoteStructuredContent.parse(single.message) == nil {
+            let lineCount = single.message.components(separatedBy: .newlines).count
+            lines.append("## Notes (\(lineCount) lines)")
+            lines.append("")
+            lines.append(contentsOf: fencedCodeBlock(language: "log", content: single.message))
             return lines.joined(separator: "\n")
         }
 

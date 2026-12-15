@@ -69,7 +69,7 @@ struct SavedProjectEditorView: View {
             }
             .padding([.horizontal, .bottom], 16)
         }
-        .frame(width: 480, height: isSingleMode ? 360 : 500)
+        .frame(width: 480, height: isSingleMode ? 390 : 540)
         .onChange(of: initialDraft) { _, newDraft in
             editorState.draft = newDraft
         }
@@ -159,6 +159,8 @@ struct SavedProjectEditorView: View {
             }
             .pointingHandOnHover()
         }
+        Toggle("Start by default", isOn: process.startByDefault)
+            .pointingHandOnHover()
     }
 
     private func saveSingleProcess(targetIndex: Int) {

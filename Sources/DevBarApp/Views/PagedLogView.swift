@@ -62,11 +62,20 @@ struct LogHeightMap {
 }
 
 private final class LogDocument: NSView {
+    weak var viewport: PagedLogView?
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        viewport?.clearTextSelection()
+        window?.makeFirstResponder(self)
+        super.mouseDown(with: event)
+    }
 }
 
 final class PagedLogView: NSScrollView {
+    private static let dragThresholdPoints: CGFloat = 3.0
+
     private let canvas = LogDocument()
     private var state: LogViewport
     private var heights = LogHeightMap()
@@ -79,6 +88,11 @@ final class PagedLogView: NSScrollView {
     private var refreshPending = false
     private let latest = NSButton(title: "Jump to latest", target: nil, action: nil)
     private var rows: LogRows { state.entries }
+    private var textSelection: LogTextSelection?
+    private var dragAnchor: LogTextPoint?
+    private weak var dragAnchorCell: NativeLogCell?
+    private var dragStartWindowPoint: NSPoint = .zero
+    private var dragExceededThreshold = false
     override var acceptsFirstResponder: Bool { true }
 
     var anchor: (id: UInt64, offset: CGFloat) {
@@ -92,7 +106,11 @@ final class PagedLogView: NSScrollView {
         super.init(frame: .zero)
         hasVerticalScroller = true
         drawsBackground = false
+        canvas.viewport = self
         documentView = canvas
+        state.store.activeLogTextSelectionProvider = { [weak self] in
+            self?.selectedText() ?? ""
+        }
         latest.target = self
         latest.action = #selector(resume)
         latest.isHidden = true
@@ -116,22 +134,128 @@ final class PagedLogView: NSScrollView {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if state.store.consoleDetailTab == .logs, !state.store.selectedLogEntryIDs.isEmpty {
+        if state.store.consoleDetailTab == .logs {
             let responder = window?.firstResponder
             let viewportFocused = responder === self || responder === canvas
             let fieldEditorFocused = (responder as? NSTextView)?.isDescendant(of: canvas) == true
             let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let key = event.charactersIgnoringModifiers?.lowercased()
-            if viewportFocused, modifiers == .command, key == "c" {
-                state.store.copyDisplayedLogs(.selected)
-                return true
+            if (viewportFocused || fieldEditorFocused), modifiers == .command, key == "c" {
+                let dragged = selectedText()
+                if !dragged.isEmpty {
+                    state.store.copyRawTextToClipboard(dragged)
+                    return true
+                }
+                if !state.store.selectedLogEntryIDs.isEmpty {
+                    state.store.copyDisplayedLogs(.selected)
+                    return true
+                }
             }
-            if viewportFocused || fieldEditorFocused, modifiers == [.command, .shift], key == "n" {
+            if (viewportFocused || fieldEditorFocused), !state.store.selectedLogEntryIDs.isEmpty,
+               modifiers == [.command, .shift], key == "n" {
                 state.store.sendLogEntriesToNotes()
                 return true
             }
         }
         return super.performKeyEquivalent(with: event)
+    }
+
+    func selectedText() -> String {
+        guard let textSelection, !textSelection.isEmpty, !rows.isEmpty else { return "" }
+        let (start, end) = textSelection.normalized
+        let startIndex = rows.lowerBound(start.sequence)
+        let endIndex = min(rows.count, rows.lowerBound(end.sequence &+ 1))
+        guard startIndex < endIndex else { return "" }
+        return textSelection.extractText(from: rows[startIndex..<endIndex]) { $0.message }
+    }
+
+    func clearTextSelection() {
+        guard textSelection != nil else { return }
+        textSelection = nil
+        updateVisibleTextSelectionHighlights()
+    }
+
+    func selectWord(atCanvasPoint canvasPoint: NSPoint, in cell: NativeLogCell) {
+        guard let word = cell.wordSelection(atCanvasPoint: canvasPoint) else { return }
+        window?.makeFirstResponder(canvas)
+        textSelection = word
+        updateVisibleTextSelectionHighlights()
+    }
+
+    func beginDragSelection(with event: NSEvent, in cell: NativeLogCell) {
+        let canvasPoint = canvas.convert(event.locationInWindow, from: nil)
+        dragAnchor = cell.textPoint(atCanvasPoint: canvasPoint)
+        dragAnchorCell = cell
+        dragStartWindowPoint = event.locationInWindow
+        dragExceededThreshold = false
+    }
+
+    func continueDragSelection(with event: NSEvent) {
+        guard let anchorPoint = dragAnchor else { return }
+        if !dragExceededThreshold {
+            let distance = hypot(
+                event.locationInWindow.x - dragStartWindowPoint.x,
+                event.locationInWindow.y - dragStartWindowPoint.y
+            )
+            guard distance >= Self.dragThresholdPoints else { return }
+            dragExceededThreshold = true
+            window?.makeFirstResponder(canvas)
+        }
+
+        let clipPoint = contentView.convert(event.locationInWindow, from: nil)
+        if clipPoint.y < contentView.bounds.minY {
+            let delta = max(-24, clipPoint.y - contentView.bounds.minY)
+            let nextY = max(0, contentView.bounds.minY + delta)
+            contentView.scroll(to: NSPoint(x: 0, y: nextY))
+            reflectScrolledClipView(contentView)
+            update(anchor: anchor)
+        } else if clipPoint.y > contentView.bounds.maxY {
+            let delta = min(24, clipPoint.y - contentView.bounds.maxY)
+            let maxScroll = max(0, canvas.frame.height - contentView.bounds.height)
+            let nextY = min(maxScroll, contentView.bounds.minY + delta)
+            contentView.scroll(to: NSPoint(x: 0, y: nextY))
+            reflectScrolledClipView(contentView)
+            update(anchor: anchor)
+        }
+
+        let canvasPoint = canvas.convert(event.locationInWindow, from: nil)
+        guard let targetCell = visibleCell(atCanvasY: canvasPoint.y) else { return }
+        let head = targetCell.textPoint(atCanvasPoint: canvasPoint)
+        textSelection = LogTextSelection(anchor: anchorPoint, head: head)
+        updateVisibleTextSelectionHighlights()
+    }
+
+    func endDragSelection(with event: NSEvent) {
+        defer {
+            dragAnchor = nil
+            dragAnchorCell = nil
+            dragExceededThreshold = false
+        }
+        if !dragExceededThreshold {
+            clearTextSelection()
+            dragAnchorCell?.select(event)
+        } else if textSelection?.isEmpty == true {
+            clearTextSelection()
+        }
+    }
+
+    private func visibleCell(atCanvasY y: CGFloat) -> NativeLogCell? {
+        let visible = cells.values
+            .filter { !$0.isHidden && !$0.isExpandedCell && $0.superview === canvas }
+            .sorted { $0.frame.minY < $1.frame.minY }
+        guard let first = visible.first, let last = visible.last else { return nil }
+        if y <= first.frame.minY { return first }
+        if y >= last.frame.maxY { return last }
+        if let containing = visible.first(where: { y >= $0.frame.minY && y <= $0.frame.maxY }) {
+            return containing
+        }
+        return visible.min(by: { abs($0.frame.midY - y) < abs($1.frame.midY - y) })
+    }
+
+    private func updateVisibleTextSelectionHighlights() {
+        for cell in cells.values {
+            cell.applyTextSelection(textSelection)
+        }
     }
 
     @objc private func resume() {
@@ -150,10 +274,14 @@ final class PagedLogView: NSScrollView {
     }
 
     func apply(_ next: LogViewport) {
+        next.store.activeLogTextSelectionProvider = { [weak self] in
+            self?.selectedText() ?? ""
+        }
         guard next.store.consoleDetailTab == .logs else { return }
         let old = rows
         let new = next.entries
         if new.isEmpty {
+            textSelection = nil
             for cell in cells.values {
                 cell.recycle()
                 spare.append(cell)
@@ -200,6 +328,7 @@ final class PagedLogView: NSScrollView {
         if sessionChanged {
             follows = !next.paused
             lastSeen = nil
+            textSelection = nil
         }
         if state.paused && !next.paused { follows = true }
         let find = state.findToken != next.findToken ? next.store.searchScrollTargetSequence : nil
@@ -261,6 +390,7 @@ final class PagedLogView: NSScrollView {
                 cells[entry.sequence] = cell
             }
             let h = cell.configure(state.row(entry), width: width - 12)
+            cell.applyTextSelection(textSelection)
             heights.measure(i, height: h + 2)
             measured.append((i, cell, h))
             covered += h + 2

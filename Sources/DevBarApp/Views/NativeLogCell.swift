@@ -13,59 +13,8 @@ private final class RowMenuItem: NSMenuItem {
     @objc private func invoke() { performAction() }
 }
 
-private final class MessageFieldEditor: NSTextView {
-    weak var messageField: MessageField?
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func mouseDown(with event: NSEvent) {
-        if messageField?.selectRow(with: event) == true { return }
-        super.mouseDown(with: event)
-    }
-
-    override func menu(for event: NSEvent) -> NSMenu? {
-        let textMenu = super.menu(for: event)
-        guard let row = messageField?.superview as? NativeLogCell else { return textMenu }
-        let menu = textMenu ?? NSMenu()
-        row.addLogActions(to: menu)
-        return menu
-    }
-}
-
-private final class MessageCell: NSTextFieldCell {
-    private lazy var editor: MessageFieldEditor = {
-        let editor = MessageFieldEditor(frame: .zero)
-        editor.isFieldEditor = true
-        return editor
-    }()
-
-    override func fieldEditor(for controlView: NSView) -> NSTextView? {
-        editor.messageField = controlView as? MessageField
-        return editor
-    }
-}
-
-private final class MessageField: NSTextField {
-    override class var cellClass: AnyClass? {
-        get { MessageCell.self }
-        set {}
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func mouseDown(with event: NSEvent) {
-        if selectRow(with: event) { return }
-        super.mouseDown(with: event)
-    }
-
-    // Let AppKit handle text selection on ordinary clicks. Modifier clicks extend the row selection.
-    func selectRow(with event: NSEvent) -> Bool {
-        let extendingRows = !event.modifierFlags.intersection([.command, .shift]).isEmpty
-        (superview as? NativeLogCell)?.select(event, focusViewport: extendingRows)
-        return extendingRows
-    }
-
-    override func menu(for event: NSEvent) -> NSMenu? { superview?.menu(for: event) }
+private final class NonInteractiveMessageField: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 final class NativeLogCell: NSView {
@@ -98,12 +47,22 @@ final class NativeLogCell: NSView {
     }
 
     override var isFlipped: Bool { true }
-    private let message = MessageField(wrappingLabelWithString: "")
+    private let message = NonInteractiveMessageField(wrappingLabelWithString: "")
     private let badge = NSButton(title: "", target: nil, action: nil)
     private let sql = NSButton(title: "SQL", target: nil, action: nil)
     private var header: NSAttributedString?
     private var headerWidth: CGFloat = 0
     private var displayText: String = ""
+    private var searchHighlightRanges: [NSRange] = []
+    private var activeSearchMatchIndex: Int?
+    private var textSelectionRange: NSRange?
+    private var cachedTextLayout: (
+        text: String,
+        width: CGFloat,
+        storage: NSTextStorage,
+        manager: NSLayoutManager,
+        container: NSTextContainer
+    )?
     private var hosted: NSHostingView<ConsoleLogRowView>?
     private var value: ConsoleLogRowView?
     private var pending: Task<Void, Never>?
@@ -113,10 +72,19 @@ final class NativeLogCell: NSView {
     private var messageX: CGFloat = 0
     var refresh: (() -> Void)?
 
+    var entrySequence: UInt64? {
+        value?.entry.sequence
+    }
+
+    var isExpandedCell: Bool {
+        value?.isExpanded == true
+    }
+
     override init(frame: NSRect) {
         super.init(frame: frame)
         message.font = Self.messageFont
-        message.isSelectable = true
+        message.isSelectable = false
+        message.isEditable = false
         message.maximumNumberOfLines = 0
         message.lineBreakMode = .byCharWrapping
         addSubview(message)
@@ -133,9 +101,12 @@ final class NativeLogCell: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     func recycle() {
-        endMessageSelection()
         pending?.cancel()
         value = nil
+        searchHighlightRanges = []
+        activeSearchMatchIndex = nil
+        textSelectionRange = nil
+        cachedTextLayout = nil
         message.isHidden = true
         badge.isHidden = true
         sql.isHidden = true
@@ -156,10 +127,12 @@ final class NativeLogCell: NSView {
         let changesMessage = changesEntry || value?.isExpanded != row.isExpanded
             || value?.showServiceBadge != row.showServiceBadge || value?.searchQuery != row.searchQuery
             || value?.activeMessageMatch != row.activeMessageMatch
-        if changesEntry || row.isExpanded { endMessageSelection() }
         value = row
         if row.isExpanded {
             pending?.cancel()
+            searchHighlightRanges = []
+            textSelectionRange = nil
+            cachedTextLayout = nil
             message.isHidden = true
             badge.isHidden = true
             sql.isHidden = true
@@ -176,10 +149,12 @@ final class NativeLogCell: NSView {
         hosted = nil
         message.isHidden = false
         let entry = row.entry
-        // Updating selection alone must not replace the field's text and unset its selected range.
         if changesMessage {
             pending?.cancel()
             info = nil
+            searchHighlightRanges = []
+            activeSearchMatchIndex = row.activeMessageMatch
+            cachedTextLayout = nil
             let title = NSMutableAttributedString()
             func append(_ label: String, _ color: Color, font: NSFont = Self.headerFont) {
                 let attrs: [NSAttributedString.Key: Any] = [
@@ -204,8 +179,7 @@ final class NativeLogCell: NSView {
             headerWidth = ceil(title.size().width)
             let collapsedText = Self.collapsedDisplayText(for: entry.message)
             displayText = collapsedText
-            message.stringValue = collapsedText
-            message.textColor = NSColor(entry.severity >= .error ? consoleSeverityColor(entry.severity) : .primary)
+            applyMessageAttributes()
             setAccessibilityLabel(title.string)
             let decorations = row.store.logDecorations
             let query = row.searchQuery
@@ -225,12 +199,9 @@ final class NativeLogCell: NSView {
                         self.refresh?()
                     }
                     if !ranges.isEmpty {
-                        let text = NSMutableAttributedString(attributedString: self.message.attributedStringValue)
-                        for (i, range) in ranges.enumerated() {
-                            text.addAttribute(.backgroundColor, value: NSColor(i == active ?
-                                LogSearchHighlighter.defaultActiveBackground : LogSearchHighlighter.defaultMatchBackground), range: range)
-                        }
-                        self.message.attributedStringValue = text
+                        self.searchHighlightRanges = ranges
+                        self.activeSearchMatchIndex = active
+                        self.applyMessageAttributes()
                     }
                 }
             }
@@ -263,6 +234,138 @@ final class NativeLogCell: NSView {
         return height
     }
 
+    func applyTextSelection(_ selection: LogTextSelection?) {
+        guard let row = value, !row.isExpanded else {
+            if textSelectionRange != nil {
+                textSelectionRange = nil
+            }
+            return
+        }
+        let nextRange = selection?.characterRange(
+            forSequence: row.entry.sequence,
+            textLength: (displayText as NSString).length
+        )
+        guard nextRange != textSelectionRange else { return }
+        textSelectionRange = nextRange
+        applyMessageAttributes()
+    }
+
+    func textPoint(atCanvasPoint canvasPoint: NSPoint) -> LogTextPoint {
+        guard let entry = value?.entry else {
+            return LogTextPoint(sequence: 0, charOffset: 0)
+        }
+        let nsLength = (displayText as NSString).length
+        guard nsLength > 0 else {
+            return LogTextPoint(sequence: entry.sequence, charOffset: 0)
+        }
+        let local = convert(canvasPoint, from: superview)
+        if local.y < message.frame.minY {
+            return LogTextPoint(sequence: entry.sequence, charOffset: 0)
+        }
+        if local.y > message.frame.maxY {
+            return LogTextPoint(sequence: entry.sequence, charOffset: nsLength)
+        }
+        let (_, manager, container) = textLayout(forWidth: message.frame.width)
+        let msgPoint = NSPoint(
+            x: max(0, min(message.frame.width, local.x - message.frame.minX)),
+            y: max(0, min(message.frame.height, local.y - message.frame.minY))
+        )
+        var fraction: CGFloat = 0
+        let glyphIndex = manager.glyphIndex(
+            for: msgPoint,
+            in: container,
+            fractionOfDistanceThroughGlyph: &fraction
+        )
+        var charIndex = manager.characterIndexForGlyph(at: glyphIndex)
+        if fraction > 0.5 && charIndex < nsLength {
+            let seqRange = (displayText as NSString).rangeOfComposedCharacterSequence(at: charIndex)
+            charIndex = seqRange.location + seqRange.length
+        }
+        return LogTextPoint(
+            sequence: entry.sequence,
+            charOffset: min(nsLength, max(0, charIndex))
+        )
+    }
+
+    func wordSelection(atCanvasPoint canvasPoint: NSPoint) -> LogTextSelection? {
+        guard let entry = value?.entry, !displayText.isEmpty else { return nil }
+        let point = textPoint(atCanvasPoint: canvasPoint)
+        let nsText = displayText as NSString
+        let length = nsText.length
+        guard length > 0 else { return nil }
+
+        let idx = min(length - 1, max(0, point.charOffset))
+        let wordSet = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_"))
+        func isWordChar(at offset: Int) -> Bool {
+            let code = nsText.character(at: offset)
+            return UnicodeScalar(code).map { wordSet.contains($0) } ?? false
+        }
+
+        if !isWordChar(at: idx) {
+            let range = nsText.rangeOfComposedCharacterSequence(at: idx)
+            return LogTextSelection(
+                anchor: LogTextPoint(sequence: entry.sequence, charOffset: range.location),
+                head: LogTextPoint(sequence: entry.sequence, charOffset: range.location + range.length)
+            )
+        }
+
+        var start = idx
+        while start > 0 && isWordChar(at: start - 1) {
+            start -= 1
+        }
+        var end = idx + 1
+        while end < length && isWordChar(at: end) {
+            end += 1
+        }
+        return LogTextSelection(
+            anchor: LogTextPoint(sequence: entry.sequence, charOffset: start),
+            head: LogTextPoint(sequence: entry.sequence, charOffset: end)
+        )
+    }
+
+    private func textLayout(forWidth width: CGFloat) -> (NSTextStorage, NSLayoutManager, NSTextContainer) {
+        let targetWidth = max(1, width)
+        if let cached = cachedTextLayout,
+           cached.text == displayText,
+           abs(cached.width - targetWidth) < 0.5 {
+            return (cached.storage, cached.manager, cached.container)
+        }
+        let storage = NSTextStorage(string: displayText, attributes: Self.measureAttributes)
+        let manager = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: targetWidth, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 2
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
+        manager.ensureLayout(for: container)
+        cachedTextLayout = (displayText, targetWidth, storage, manager, container)
+        return (storage, manager, container)
+    }
+
+    private func applyMessageAttributes() {
+        guard let entry = value?.entry else { return }
+        let baseColor = NSColor(entry.severity >= .error ? consoleSeverityColor(entry.severity) : .primary)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: Self.messageFont,
+            .paragraphStyle: Self.measureParagraph,
+            .foregroundColor: baseColor
+        ]
+        let text = NSMutableAttributedString(string: displayText, attributes: attrs)
+        let maxLen = text.length
+        for (i, range) in searchHighlightRanges.enumerated() where range.location + range.length <= maxLen {
+            let color = NSColor(i == activeSearchMatchIndex
+                ? LogSearchHighlighter.defaultActiveBackground
+                : LogSearchHighlighter.defaultMatchBackground)
+            text.addAttribute(.backgroundColor, value: color, range: range)
+        }
+        if let selRange = textSelectionRange,
+           selRange.location >= 0,
+           selRange.length > 0,
+           selRange.location + selRange.length <= maxLen {
+            text.addAttribute(.backgroundColor, value: NSColor.selectedTextBackgroundColor, range: selRange)
+        }
+        message.attributedStringValue = text
+    }
+
     private func measure(_ text: String, width: CGFloat) -> CGFloat {
         if text.isEmpty { return Self.singleLineHeight }
         let usableWidth = max(1, width - 8)
@@ -289,12 +392,6 @@ final class NativeLogCell: NSView {
         header?.draw(in: NSRect(x: 5, y: 3, width: max(0, badge.frame.minX-5), height: 16))
     }
 
-    private func endMessageSelection() {
-        if message.currentEditor() != nil {
-            window?.makeFirstResponder(enclosingScrollView?.documentView)
-        }
-    }
-
     func select(_ event: NSEvent, focusViewport: Bool = true) {
         if focusViewport { window?.makeFirstResponder(enclosingScrollView?.documentView) }
         guard let value else { return }
@@ -304,7 +401,41 @@ final class NativeLogCell: NSView {
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseDown(with event: NSEvent) { select(event) }
+
+    override func mouseDown(with event: NSEvent) {
+        if value?.isExpanded == true {
+            super.mouseDown(with: event)
+            return
+        }
+        let modifiers = event.modifierFlags.intersection([.command, .shift])
+        if !modifiers.isEmpty {
+            (enclosingScrollView as? PagedLogView)?.clearTextSelection()
+            select(event)
+            return
+        }
+        if event.clickCount >= 2 {
+            let canvasPoint = superview?.convert(event.locationInWindow, from: nil) ?? .zero
+            (enclosingScrollView as? PagedLogView)?.selectWord(atCanvasPoint: canvasPoint, in: self)
+            return
+        }
+        (enclosingScrollView as? PagedLogView)?.beginDragSelection(with: event, in: self)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if value?.isExpanded == true {
+            super.mouseDragged(with: event)
+            return
+        }
+        (enclosingScrollView as? PagedLogView)?.continueDragSelection(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if value?.isExpanded == true {
+            super.mouseUp(with: event)
+            return
+        }
+        (enclosingScrollView as? PagedLogView)?.endDragSelection(with: event)
+    }
 
     @objc private func expand(_ sender: NSButton) {
         guard let value else { return }
@@ -323,25 +454,21 @@ final class NativeLogCell: NSView {
         if !menu.items.isEmpty, menu.items.last?.isSeparatorItem == false {
             menu.addItem(.separator())
         }
-        menu.addItem(RowMenuItem("Copy Message") { copyStringToPasteboard(entry.message) })
-        menu.addItem(RowMenuItem("Copy Full Line") { copyStringToPasteboard(store.formattedSingleLogLine(entry)) })
+        menu.addItem(RowMenuItem("Copy") {
+            store.copyPrimaryLogs(rowOverride: entry)
+        })
         if let info {
-            func add(_ title: String, _ extract: @escaping @Sendable (LogDecoration) -> String?) {
-                menu.addItem(RowMenuItem(title) {
-                    let cache = store.logDecorations
-                    store.copyPrepared {
-                        guard let result = try? await cache.prepare(entry, expanded: true) else { return nil }
-                        return extract(result)
+            let formattedTitle = info.primaryKind == .json ? "Copy Formatted JSON" : "Copy Formatted SQL"
+            menu.addItem(RowMenuItem(formattedTitle) {
+                let cache = store.logDecorations
+                store.copyPrepared {
+                    guard let result = try? await cache.prepare(entry, expanded: true) else { return nil }
+                    if info.primaryKind == .json {
+                        return result.nested?.formatted ?? result.parsed?.formattedPayload
                     }
-                })
-            }
-            add("Copy Formatted \(info.primaryKind.pillLabel)") { $0.parsed?.formattedPayload }
-            add("Copy Raw \(info.primaryKind.pillLabel)") { $0.parsed?.rawPayload }
-            if info.hasEmbeddedJSON { add("Copy JSON (Formatted Strings)") { $0.nested?.formatted } }
-            if info.hasEmbeddedSQL { add("Copy Formatted SQL") { $0.parsed?.embeddedSQLFields.first?.formattedPayload } }
-        }
-        if !store.selectedLogEntryIDs.isEmpty {
-            menu.addItem(RowMenuItem("Copy Selected") { store.copyDisplayedLogs(.selected) })
+                    return result.parsed?.formattedPayload
+                }
+            })
         }
         let override = store.selectedLogEntryIDs.contains(entry.sequence) ? nil : entry.sequence
         let count = store.selectedLogEntryIDs.count

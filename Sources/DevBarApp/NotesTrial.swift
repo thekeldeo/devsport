@@ -110,9 +110,10 @@ extension ConsoleBenchmark {
             precondition(editor.string == source)
             precondition(store.buildAINotesExportContext().notes.first?.message == source)
             store.consoleDetailTab = .logs
-            store.sendLogEntriesToNotes(entrySequenceOverride: store.displayedLogEntries.first!.sequence)
+            let firstEntry = store.displayedLogEntries.first!
+            store.sendLogEntriesToNotes(entrySequenceOverride: firstEntry.sequence)
             try? await Task.sleep(for: .milliseconds(300))
-            precondition(editor.string == source + "\n\n" + store.displayedLogEntries.first!.message)
+            precondition(editor.string == source + "\n\n" + store.formatLogEntryForNotes(firstEntry))
             store.documents.clearAll()
             precondition(editor.string.isEmpty && editor.undoManager?.canUndo == false)
             let otherEditor = editor

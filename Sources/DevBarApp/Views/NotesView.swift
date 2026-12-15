@@ -39,6 +39,12 @@ struct NotesView: View {
                 if documents.saveFailed {
                     Button("Save failed. Retry") { documents.flush() }
                 }
+                Button("Copy for AI", systemImage: "doc.on.clipboard") {
+                    export()
+                }
+                .disabled(!documents.hasText)
+                .pointingHandOnHover(documents.hasText)
+                .help("Copy Notes and service context for AI")
                 Menu("More", systemImage: "ellipsis.circle") {
                     Button("Copy as Markdown", action: copyMarkdown)
                     Button("Export to AI…", action: export)
@@ -96,11 +102,15 @@ private struct EditorHost: NSViewRepresentable {
 
     func updateNSView(_ host: NSView, context: Context) {
         let editor = session.editor(in: documents)
-        guard editor.scroll.superview !== host else { return }
-        Self.removeEditor(from: host)
-        editor.scroll.frame = host.bounds
-        editor.scroll.autoresizingMask = [.width, .height]
-        host.addSubview(editor.scroll)
+        if editor.scroll.superview !== host {
+            Self.removeEditor(from: host)
+            editor.scroll.frame = host.bounds
+            editor.scroll.autoresizingMask = [.width, .height]
+            host.addSubview(editor.scroll)
+        } else if editor.scroll.frame != host.bounds {
+            editor.scroll.frame = host.bounds
+        }
+        editor.scroll.syncDocumentWidth()
     }
 
     static func dismantleNSView(_ host: NSView, coordinator: Void) {
@@ -109,7 +119,7 @@ private struct EditorHost: NSViewRepresentable {
 
     private static func removeEditor(from host: NSView) {
         guard let scroll = host.subviews.first as? NoteScrollView else { return }
-        scroll.savedPosition = scroll.contentView.bounds.origin
+        scroll.savedPosition = NSPoint(x: 0, y: scroll.contentView.bounds.origin.y)
         scroll.removeFromSuperview()
     }
 }
@@ -118,14 +128,49 @@ final class NoteScrollView: NSScrollView {
     var savedPosition = NSPoint.zero
     weak var highlighting: NoteHighlighting?
 
+    override func layout() {
+        super.layout()
+        syncDocumentWidth()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil else { return }
+        syncDocumentWidth()
         DispatchQueue.main.async { [weak self] in
             guard let self, let window, let text = documentView as? NSTextView else { return }
+            self.syncDocumentWidth()
             window.makeFirstResponder(text)
             highlighting?.refresh()
-            contentView.scroll(to: savedPosition)
+            let targetOrigin = NSPoint(x: 0, y: max(0, savedPosition.y))
+            savedPosition = targetOrigin
+            contentView.scroll(to: targetOrigin)
+            reflectScrolledClipView(contentView)
+        }
+    }
+
+    func syncDocumentWidth() {
+        guard let text = documentView as? NSTextView else { return }
+        let targetWidth = contentSize.width
+        guard targetWidth > 20 else { return }
+        let containerWidth = max(40, targetWidth - text.textContainerInset.width * 2)
+        var didChangeWidth = false
+        if abs(text.frame.width - targetWidth) > 0.5 {
+            text.setFrameSize(NSSize(width: targetWidth, height: max(text.frame.height, contentSize.height)))
+            didChangeWidth = true
+        }
+        if let container = text.textContainer {
+            let desired = NSSize(width: containerWidth, height: CGFloat.greatestFiniteMagnitude)
+            if abs(container.containerSize.width - desired.width) > 0.5 {
+                container.containerSize = desired
+                didChangeWidth = true
+            }
+            if didChangeWidth {
+                text.layoutManager?.ensureLayout(for: container)
+            }
+        }
+        if abs(contentView.bounds.origin.x) > 0.5 {
+            contentView.scroll(to: NSPoint(x: 0, y: contentView.bounds.origin.y))
             reflectScrolledClipView(contentView)
         }
     }
@@ -143,6 +188,7 @@ final class NoteEditor: NSObject, NSTextViewDelegate {
         self.documents = documents
         super.init()
         scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
         text.isRichText = false
         text.importsGraphics = false
@@ -161,8 +207,12 @@ final class NoteEditor: NSObject, NSTextViewDelegate {
         text.isVerticallyResizable = true
         text.isHorizontallyResizable = false
         text.autoresizingMask = [.width]
+        text.minSize = NSSize(width: 0, height: 0)
         text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        text.textContainer?.containerSize = text.maxSize
+        text.textContainer?.containerSize = NSSize(
+            width: max(40, text.frame.width - text.textContainerInset.width * 2),
+            height: CGFloat.greatestFiniteMagnitude
+        )
         text.textContainer?.widthTracksTextView = true
         text.layoutManager?.allowsNonContiguousLayout = true
         text.string = documents.text
@@ -183,7 +233,13 @@ final class NoteEditor: NSObject, NSTextViewDelegate {
                 let end = text.string.utf16.count
                 text.insertText((content as NSString).substring(from: end),
                                 replacementRange: NSRange(location: end, length: 0))
-                scroll.savedPosition = scroll.contentView.bounds.origin
+                scroll.syncDocumentWidth()
+                let y = max(0, scroll.contentView.bounds.origin.y)
+                scroll.savedPosition = NSPoint(x: 0, y: y)
+                if scroll.contentView.bounds.origin.x != 0 {
+                    scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                }
             }
         }
     }
