@@ -260,8 +260,12 @@ public actor ProcessLogService {
         if !retainedEntries.isEmpty {
             let strictIDs = Set(targets.filter(\.stdoutOnly).map(\.targetID))
             let mappedRetained = retainedEntries.compactMap { entry -> LogEntry? in
-                if entry.source != .supervised,
-                   entry.targetID.map(strictIDs.contains) ?? !strictIDs.isEmpty { return nil }
+                if entry.targetID.map(strictIDs.contains) ?? !strictIDs.isEmpty {
+                    // A matched run seeds its own replay and live watermark below.
+                    guard entry.source == .supervised else { return nil }
+                    if let id = entry.targetID ?? (targets.count == 1 ? targets.first?.targetID : nil),
+                       preMatchedByTargetID[id] != nil { return nil }
+                }
                 if !activeSources.contains(entry.source) {
                     activeSources.append(entry.source)
                 }
@@ -539,9 +543,9 @@ public actor ProcessLogService {
             let seeded = makeSupervisedEntries(from: proc.logBuffer, descriptor: descriptor)
             if !seeded.isEmpty {
                 enqueueEntries(seeded, flushImmediately: true)
-                if descriptor.stdoutOnly { return }
             }
-        } else if matchedSupervised != nil && descriptor.stdoutOnly {
+        }
+        if matchedSupervised != nil && descriptor.stdoutOnly {
             completeTargetAttach(descriptor.targetID, token: token, publishIfUnchanged: isAttaching)
             return
         }

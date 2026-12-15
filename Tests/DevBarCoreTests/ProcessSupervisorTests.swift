@@ -185,35 +185,58 @@ import Testing
     #expect(missingOutcome == nil)
 }
 
-@Test func npmLaunchKeepsOnlyStdout() async throws {
+@Test(arguments: ["node", "npm"], ["sh", "direct"])
+func supervisedNodeCapturesBothStreams(tool: String, shellName: String) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: directory) }
-    let npm = directory.appendingPathComponent("npm")
-    try "#!/bin/sh\necho build\necho diagnostic >&2\n".write(to: npm, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: npm.path)
-    let shell = directory.appendingPathComponent("sh")
-    try "#!/bin/sh\necho shell-noise\nexec /bin/sh \"$@\"\n".write(to: shell, atomically: true, encoding: .utf8)
+    let executable = directory.appendingPathComponent(tool)
+    let body = tool == "npm" ? "echo build\necho diagnostic >&2\necho done" : "printf failure >&2\nexit 7"
+    try "#!/bin/sh\n\(body)\n".write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+    let shell = directory.appendingPathComponent(shellName)
+    let noise = shellName == "sh" ? "echo shell-noise\necho warning >&2\n" : ""
+    try "#!/bin/sh\n\(noise)exec /bin/sh \"$@\"\n".write(to: shell, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shell.path)
     let supervisor = ProcessSupervisor(shellPathOverride: shell.path, shellFlag: "-c")
     let proc = try await supervisor.launchSupervised(
-        command: "env MODE=test '\(npm.path)' run build", workingDirectory: directory.path
+        command: "env MODE=test '\(executable.path)' run build", workingDirectory: directory.path
     )
+    let expectedState: SupervisedProcess.State = tool == "npm" ? .exited : .failed
     for _ in 0..<100 {
-        if await supervisor.supervisedProcess(id: proc.id)?.state == .exited { break }
+        if await supervisor.supervisedProcess(id: proc.id)?.state == expectedState { break }
         try await Task.sleep(for: .milliseconds(10))
     }
-    #expect(await supervisor.supervisedProcess(id: proc.id)?.logLines == ["build"])
+    let exited = await supervisor.supervisedProcess(id: proc.id)
+    #expect(exited?.state == expectedState)
+    let expected = tool == "npm" ? ["build", "diagnostic", "done"] : ["failure"]
+    #expect(exited?.logLines == expected)
+}
+
+@Test func nodeCommandDetection() {
     #expect(ProcessTreeResolver.usesNodeStdout("cd project && /opt/bin/node app.js"))
     #expect(!ProcessTreeResolver.usesNodeStdout("echo npm run build"))
 }
 
 @Test func buildPipePreservesOrderAndFinalUnterminatedLine() async throws {
     let supervisor = ProcessSupervisor(shellPathOverride: "/bin/sh", shellFlag: "-c")
-    let proc = try await supervisor.launchSupervised(
-        command: "/usr/bin/awk 'BEGIN {for(i=1;i<=30000;i++) print i; printf \"done\"}'",
-        workingDirectory: "/tmp"
-    )
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let npm = directory.appendingPathComponent("npm")
+    let script = """
+    #!/bin/sh
+    i=1
+    while [ "$i" -le 30000 ]; do
+        echo "$i"
+        echo "$((i+1))" >&2
+        i=$((i+2))
+    done
+    printf done >&2
+    """
+    try script.write(to: npm, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: npm.path)
+    let proc = try await supervisor.launchSupervised(command: npm.path, workingDirectory: directory.path)
     for _ in 0..<300 {
         if await supervisor.supervisedProcess(id: proc.id)?.state == .exited { break }
         try await Task.sleep(for: .milliseconds(10))

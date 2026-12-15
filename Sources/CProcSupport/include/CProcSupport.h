@@ -63,7 +63,6 @@ int devbar_spawn_session_command(
     const char *command,
     const char *cwd,
     int output_write_fd,
-    int stdout_only,
     int capture_fd,
     int32_t *out_pid
 );

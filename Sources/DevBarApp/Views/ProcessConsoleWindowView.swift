@@ -708,7 +708,7 @@ struct ProcessConsoleWindowView: View {
 
     private func externalTTYBanner(ttyPath: String) -> some View {
         let detail = store.logMetadata.targets.first?.stdoutOnly == true
-            ? "Relaunch Supervised to capture stdout."
+            ? "Relaunch Supervised to capture stdout and stderr."
             : store.processLogsOnly
             ? "System com.apple.* logs are filtered. Relaunch Supervised to capture full stdout/stderr."
             : "Unified Logs continue streaming below."

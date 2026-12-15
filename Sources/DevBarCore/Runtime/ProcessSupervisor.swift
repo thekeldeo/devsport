@@ -331,10 +331,10 @@ public actor ProcessSupervisor {
         } else {
             effectiveShellCmd = trimmedCmd
         }
-        let stdoutOnly = ProcessTreeResolver.usesNodeStdout(trimmedCmd)
+        let isNode = ProcessTreeResolver.usesNodeStdout(trimmedCmd)
         // Login scripts run before the command. Keep their output off the app pipe.
-        let deferCapture = stdoutOnly && ["sh", "zsh", "bash", "dash", "ksh"].contains((shellPath as NSString).lastPathComponent)
-        let shellCommand = deferCapture ? "exec 1>&3 3>&-; \(effectiveShellCmd)" : effectiveShellCmd
+        let deferCapture = isNode && ["sh", "zsh", "bash", "dash", "ksh"].contains((shellPath as NSString).lastPathComponent)
+        let shellCommand = deferCapture ? "exec 1>&3 2>&1 3>&-; \(effectiveShellCmd)" : effectiveShellCmd
         let outputPipe = Pipe()
         let writeFD = outputPipe.fileHandleForWriting.fileDescriptor
 
@@ -349,7 +349,6 @@ public actor ProcessSupervisor {
                             cmdCStr,
                             cwdCStr,
                             writeFD,
-                            stdoutOnly ? 1 : 0,
                             deferCapture ? 3 : STDOUT_FILENO,
                             &spawnedPID
                         )

@@ -966,9 +966,16 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
         flushInterval: 0.01
     )
 
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let node = directory.appendingPathComponent("node")
+    try "#!/bin/sh\necho 'worker retained line 1'\nprintf 'worker retained timeout 2' >&2\nexit 1\n"
+        .write(to: node, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: node.path)
     let savedProc = SavedProjectProcess(
         name: "worker",
-        command: "echo 'worker retained line 1'; echo 'worker retained timeout 2'",
+        command: node.path,
         workingDirectory: "/tmp",
         port: 4100
     )
@@ -1014,7 +1021,7 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     await store.startSavedProcesses([(projectID: savedProject.id, processID: savedProc.id)])
     for _ in 0..<60 {
         let sups = await supervisor.allSupervisedProcesses()
-        if let first = sups.first, first.state == .exited, first.logLines.count >= 2 {
+        if let first = sups.first, first.state == .failed, first.logLines.count >= 2 {
             break
         }
         try await Task.sleep(nanoseconds: 25_000_000)
@@ -1024,6 +1031,16 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     // Multi-select live host process 801 + stopped saved process with retained logs
     let savedItem = ConsoleSidebarItem.savedProcess(projectID: savedProject.id, processID: savedProc.id)
     let hostItem = ConsoleSidebarItem.hostProcess(pid: 801)
+    for item in [savedItem, hostItem, savedItem] {
+        store.selectedConsoleItems = [item]
+        for _ in 0..<100 {
+            if store.logSession.entries.count >= 2 && store.logSession.entries.first?.targetID == item.id { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        if item.id == savedItem.id {
+            #expect(store.logSession.entries.map(\.message) == ["worker retained line 1", "worker retained timeout 2"])
+        }
+    }
     store.selectedConsoleItems = [hostItem, savedItem]
 
     for _ in 0..<50 {

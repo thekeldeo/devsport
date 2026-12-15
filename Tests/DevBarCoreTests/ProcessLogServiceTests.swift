@@ -641,12 +641,26 @@ private struct StubProcessTreePortProbe: PortProbing {
     #expect(wrapperSnapshot.entries.map(\.message) == ["mixed"])
     #expect(wrapperSnapshot.statusMessages.isEmpty)
     #expect(!unified.hasContinuation(forPID: 70))
-    let proc = SupervisedProcess(workspacePath: "/tmp", command: "npm run build", pid: 70, state: .running,
+    var proc = SupervisedProcess(workspacePath: "/tmp", command: "npm run build", pid: 70, state: .running,
                                  logBuffer: LogRingBuffer(lines: ["build"]))
     await service.selectTargets([descriptor], supervisedProcesses: [proc])
+    let expected = ["build", "build", "failed"]
+    await service.appendSupervisedOutput(id: proc.id, lines: expected, total: 3)
+    proc.logBuffer.appendContents(of: expected.dropFirst())
+    await service.notifySupervisedProcesses([proc])
+    for _ in 0..<100 {
+        if await service.currentSnapshot().entries.count >= 3 { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
     let snapshot = await service.currentSnapshot()
     #expect(snapshot.activeSources == [.supervised])
-    #expect(snapshot.entries.map(\.message) == ["build"])
+    #expect(snapshot.entries.map(\.message) == expected)
+    await service.selectTargets([], supervisedProcesses: [])
+    await service.selectTargets([descriptor], supervisedProcesses: [proc], retainedEntries: [
+        LogEntry(sequence: 1, source: .file(path: file.path), message: "noise", targetID: descriptor.id),
+        LogEntry(sequence: 2, source: .unifiedLog, message: "noise", targetID: descriptor.id)
+    ] + Array(snapshot.entries))
+    #expect(await service.currentSnapshot().entries.map(\.message) == expected)
     #expect(!unified.hasContinuation(forPID: 70))
 }
 
