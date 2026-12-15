@@ -16,17 +16,17 @@
 
 ### Homebrew (recommended)
 
-For current staged pre-notarization releases (avoids macOS Gatekeeper quarantine on first launch):
-
-```bash
-brew install --cask --no-quarantine thekeldeo/tap/porthole
-```
-
-Once Apple Developer ID notarization is enabled on releases (and after graduating to official `homebrew/homebrew-cask`), standard installation works without `--no-quarantine`:
-
 ```bash
 brew install --cask thekeldeo/tap/porthole
 ```
+
+> **Pre-notarization note:** Current staged releases are ad-hoc signed while Apple Developer ID notarization is being finalized. If macOS Gatekeeper warns on first launch, run:
+>
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/Porthole.app
+> ```
+>
+> (Or open via **System Settings → Privacy & Security → Open Anyway**.)
 
 ### Direct DMG Download
 

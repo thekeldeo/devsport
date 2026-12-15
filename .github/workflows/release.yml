@@ -122,7 +122,7 @@ jobs:
               echo ">"
               echo "> If macOS Gatekeeper warns on first launch:"
               echo "> - **DMG:** Drag \`Porthole.app\` to \`/Applications\`, then Right-click → **Open** (or run \`xattr -dr com.apple.quarantine /Applications/Porthole.app\`)."
-              echo "> - **Homebrew:** \`brew install --cask --no-quarantine thekeldeo/tap/porthole\`"
+              echo "> - **Homebrew:** \`brew install --cask thekeldeo/tap/porthole\`, then \`xattr -dr com.apple.quarantine /Applications/Porthole.app\`"
               echo ""
             fi
             echo "### SHA-256 Checksums"

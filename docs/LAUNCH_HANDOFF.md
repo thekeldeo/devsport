@@ -65,7 +65,7 @@ export const siteConfig = {
 Below `#hero-download-cta` (`Download for Mac`):
 1. Add a one-click copy pill displaying `siteConfig.homebrewTapCommand` (`brew install --cask thekeldeo/tap/porthole` during custom tap phase; switch to `siteConfig.homebrewCaskCommand` after `homebrew/homebrew-cask` acceptance).
 2. Add a concise, transparent pre-notarization fallback note until Apple Developer ID notarization is live:
-   - Mention `--no-quarantine` (`brew install --cask --no-quarantine thekeldeo/tap/porthole`), Right-click → **Open** / `xattr -dr com.apple.quarantine /Applications/Porthole.app`, or building from source via `./scripts/bundle-app.sh`.
+   - Mention `xattr -dr com.apple.quarantine /Applications/Porthole.app` (or **System Settings → Privacy & Security → Open Anyway**), or building from source via `./scripts/bundle-app.sh`.
 3. Update `src/data/faq.ts` ("How do I open Porthole if macOS Gatekeeper warns on first launch?" and "How do I uninstall Porthole?") once notarized or to include `brew uninstall --zap porthole`.
 
 ### 2.3 Add JSON-LD structured data (`BaseLayout.astro`, `index.astro`, `faq.ts`, `guides/*.astro`)

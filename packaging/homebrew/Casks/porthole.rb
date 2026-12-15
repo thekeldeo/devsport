@@ -2,8 +2,7 @@ cask "porthole" do
   version "0.1.1"
   sha256 :no_check # Updated by .github/workflows/release.yml with SHA-256 from build/SHA256SUMS.txt
 
-  url "https://github.com/thekeldeo/porthole/releases/download/v#{version}/Porthole-v#{version}.dmg",
-      verified: "github.com/thekeldeo/porthole/"
+  url "https://github.com/thekeldeo/porthole/releases/download/v#{version}/Porthole-v#{version}.dmg"
   name "Porthole"
   desc "Native macOS menu bar utility and live log console for localhost"
   homepage "https://porthole.app"
@@ -13,7 +12,7 @@ cask "porthole" do
     strategy :github_latest
   end
 
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
 
   app "Porthole.app"
 
@@ -26,7 +25,7 @@ cask "porthole" do
   # Remove caveats once Developer ID notarization is active and submitting to homebrew/homebrew-cask.
   caveats <<~EOS
     Interim custom tap builds (thekeldeo/tap/porthole) may be ad-hoc signed before Apple notarization is enabled.
-    If macOS Gatekeeper blocks first launch, install with `--no-quarantine` or run:
+    If macOS Gatekeeper blocks first launch, clear the quarantine attribute or open via System Settings → Privacy & Security:
       xattr -dr com.apple.quarantine /Applications/Porthole.app
   EOS
 end
