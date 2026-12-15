@@ -280,6 +280,12 @@ final class NativeLogCell: NSView {
             NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
             bounds.fill()
         }
+        #if CONSOLE_BENCHMARK
+        if ConsoleBenchmark.awaitingLogDraw, !visibleRect.isEmpty, !isHiddenOrHasHiddenAncestor {
+            ConsoleBenchmark.awaitingLogDraw = false
+            ConsoleTrace.event("FirstLogDraw")
+        }
+        #endif
         header?.draw(in: NSRect(x: 5, y: 3, width: max(0, badge.frame.minX-5), height: 16))
     }
 

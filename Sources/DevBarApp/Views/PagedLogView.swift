@@ -107,6 +107,8 @@ final class PagedLogView: NSScrollView {
     override func layout() {
         #if CONSOLE_BENCHMARK
         ConsoleBenchmark.layouts += 1
+        ConsoleTrace.event("LogLayoutBegin")
+        defer { ConsoleTrace.event("LogLayoutEnd") }
         #endif
         super.layout()
         if measuredSize != contentSize { update(anchor: anchor) }

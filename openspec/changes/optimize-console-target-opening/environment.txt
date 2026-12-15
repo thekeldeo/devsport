@@ -1,0 +1,12 @@
+63ed6a72bd7b33c7254b4d1b01655c272edeac21
+MacBookPro18,3
+ProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)
+Target: arm64-apple-macosx27.2.0
+b6658e0e214551371b64bca4dc8e87d27b5a227780afb5c5f762ad2f48254efd  .build/release/DevBarApp
+swift build --build-system native -c release -Xswiftc -DCONSOLE_BENCHMARK --product DevBarApp
+python3 scripts/console-benchmark.py --trials 20
+962422454745e951da4ea09d4cba1a44a035ca9b6c6bf7916b2e491ed78a41a3  /tmp/porthole-matched
+4836f70d60e44440fed1777f13270df37388fb36bc984f673c1f7507c4ae638a  /tmp/porthole-candidate
