@@ -2,9 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${PORTHOLE_VERSION:-0.1.0}"
-DOCS_MEDIA_DIR="${PORTHOLE_DOCS_MEDIA_DIR:-$ROOT_DIR/docs/media}"
-WEBSITE_PUBLIC_DIR="${PORTHOLE_WEBSITE_PUBLIC_DIR:-$ROOT_DIR/../porthole-website/public}"
+VERSION="${DEVSPORT_VERSION:-0.1.0}"
+DOCS_MEDIA_DIR="${DEVSPORT_DOCS_MEDIA_DIR:-$ROOT_DIR/docs/media}"
+WEBSITE_PUBLIC_DIR="${DEVSPORT_WEBSITE_PUBLIC_DIR:-$ROOT_DIR/../devsport-website/public}"
 SYNC_WEBSITE=0
 
 while [[ $# -gt 0 ]]; do

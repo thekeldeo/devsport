@@ -34,14 +34,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.alertStyle = .warning
         let count = running.count
-        alert.messageText = "Stop \(count) running process\(count == 1 ? "" : "es") and quit Porthole?"
+        alert.messageText = "Stop \(count) running process\(count == 1 ? "" : "es") and quit Devsport?"
 
         let previewLines = running.prefix(5).map { proc -> String in
             let portSuffix = proc.port.map { " (:\($0))" } ?? ""
             return "• \(proc.command)\(portSuffix)"
         }
         let extraCount = running.count - previewLines.count
-        var details = "Quitting Porthole will also stop all processes started by Porthole:\n\n"
+        var details = "Quitting Devsport will also stop all processes started by Devsport:\n\n"
             + previewLines.joined(separator: "\n")
         if extraCount > 0 {
             details += "\n• …and \(extraCount) more"
@@ -72,7 +72,7 @@ struct DevBarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        Window("Porthole Console", id: "console") {
+        Window("Devsport Console", id: "console") {
             ProcessConsoleWindowView(store: appDelegate.store)
         }
         .defaultSize(width: 1120, height: 720)
@@ -81,7 +81,7 @@ struct DevBarApp: App {
             MenuBarPopoverView(store: appDelegate.store)
         } label: {
             HStack(spacing: 4) {
-                Image(nsImage: PortholeMark.menuBarTemplateImage)
+                Image(nsImage: DevsportMark.menuBarTemplateImage)
                 if appDelegate.store.activeDevPortCount > 0 {
                     Text("\(appDelegate.store.activeDevPortCount)")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))

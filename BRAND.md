@@ -1,14 +1,14 @@
-# Porthole Brand Guidelines
+# Devsport Brand Guidelines
 
 > **Option 02 — Geometric Craft**
 
 ## Identity
 
-- **Product Name:** Porthole
-- **Slug / CLI / Cask Name:** `porthole`
+- **Product Name:** Devsport
+- **Slug / CLI / Cask Name:** `devsport`
 - **Tagline:** Mission control for localhost.
 - **Short Summary:**
-  Porthole is a native macOS menu bar utility and console for local development. Inspect active ports by Git worktree, control Docker Compose and saved stacks, stream live logs, and hand context straight to your AI coding agent.
+  Devsport is a native macOS menu bar utility and console for local development. Inspect active ports by Git worktree, control Docker Compose and saved stacks, stream live logs, and hand context straight to your AI coding agent.
 
 ## Logo & Icon System
 
@@ -21,7 +21,7 @@
 ### Menu Bar Template Icon (`Resources/MenuBarIconTemplate.pdf` / SwiftUI vector)
 - **Style:** Monochrome template mark (`18×18 pt`, crisp vector) so macOS automatically adapts it for light, dark, and translucent menu bars.
 - **Mark:** Clean circular ring with centered vertical colon (`:`) / inner port dots, paired with the monospaced active-port count (e.g. `3`).
-- **In-App Popover Header:** Uses the same Porthole glyph beside the `Porthole` title.
+- **In-App Popover Header:** Uses the same Devsport glyph beside the `Devsport` title.
 
 ## Typography
 
@@ -30,7 +30,7 @@
 - **Ports, PIDs, Metrics & Logs:** **SF Mono** with `.monospacedDigit()` (`tabular-nums`) so `:5173`, CPU/RAM counters, timestamps, and menu bar counts never jitter as values update.
 
 ### Brand, Wordmark & Marketing (Web / Docs / Releases)
-- **Display & Wordmark:** **Satoshi** or **Plus Jakarta Sans** (`Bold`, tight letter-spacing `-0.025em`, Title Case `Porthole`). The circular bowls of the two `o` glyphs echo the porthole aperture mark.
+- **Display & Wordmark:** **Satoshi** or **Plus Jakarta Sans** (`Bold`, tight letter-spacing `-0.025em`, Title Case `Devsport`). The circular `o` glyph echoes the Devsport aperture mark.
 - **Monospace Accent:** **IBM Plex Mono** (`Medium`, `tabular-nums`) for eyebrows (`0.08em` uppercase tracking), port badges (`:5173`), and code snippets.
 - **Body Copy:** **Plus Jakarta Sans** or **Inter** (`Regular` / `Medium`).
 
@@ -42,7 +42,7 @@
 | **Surface / Card** | `#171F2A` | Cards, badges, window mockups |
 | **Icon Slate Top** | `#263040` | App icon top gradient stop |
 | **Icon Slate Bottom** | `#151B24` | App icon bottom gradient stop |
-| **Aperture Ring** | `#F1F5F9` → `#CBD5E1` | Primary geometric porthole ring |
+| **Aperture Ring** | `#F1F5F9` → `#CBD5E1` | Primary geometric aperture ring |
 | **Primary Text** | `#FFFFFF` | Wordmark and high-emphasis headings |
 | **Muted Text** | `#94A3B8` | Taglines, metadata, secondary copy |
 | **Live / Running Accent** | `#22C55E` (`#30D158` in-app) | Port colon glow, active server status, healthy badges |
@@ -51,5 +51,5 @@
 
 ## Voice & Copy Conventions
 
-- Use **Porthole** for user-facing surfaces: app name, Console window title (`Porthole Console`), menu bar popover header, Settings copy, log status hints, AI log export headings (`# Porthole Log Context`, `# Porthole Console Notes`), and `README.md`.
+- Use **Devsport** for user-facing surfaces: app name, Console window title (`Devsport Console`), menu bar popover header, Settings copy, log status hints, AI log export headings (`# Devsport Log Context`, `# Devsport Console Notes`), and `README.md`.
 - Keep copy concise, operational, and developer-direct — favor concrete terms (`port`, `worktree`, `stack`, `live logs`) over marketing fluff.

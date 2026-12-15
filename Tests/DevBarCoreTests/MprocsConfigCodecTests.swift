@@ -129,14 +129,14 @@ import Testing
     )
 
     let withAttribution = MprocsConfigCodec.encode(project, includeAttribution: true)
-    #expect(withAttribution.hasPrefix("# Generated with Porthole (https://porthole.app) — open in Porthole for 1-click Start All\nprocs:\n"))
+    #expect(withAttribution.hasPrefix("# Generated with Devsport (https://devsport.app) — open in Devsport for 1-click Start All\nprocs:\n"))
     let decodedWith = try MprocsConfigCodec.decode(yaml: withAttribution, baseDirectory: "/tmp", projectName: "Attribution Check")
     #expect(decodedWith.processes.count == 1)
     #expect(decodedWith.processes.first?.command == "npm run api")
 
     let withoutAttribution = MprocsConfigCodec.encode(project, includeAttribution: false)
     #expect(withoutAttribution.hasPrefix("procs:\n"))
-    #expect(!withoutAttribution.contains("Generated with Porthole"))
+    #expect(!withoutAttribution.contains("Generated with Devsport"))
     let decodedWithout = try MprocsConfigCodec.decode(yaml: withoutAttribution, baseDirectory: "/tmp", projectName: "Attribution Check")
     #expect(decodedWithout.processes.count == 1)
     #expect(decodedWithout.processes.first?.command == "npm run api")

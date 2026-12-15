@@ -67,7 +67,7 @@ struct MenuBarPopoverView: View {
 
     private var headerBar: some View {
         HStack(spacing: 8) {
-            PortholeMark(size: 16)
+            DevsportMark(size: 16)
                 .accessibilityHidden(true)
                 .foregroundStyle(.secondary)
 

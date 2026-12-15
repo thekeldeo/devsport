@@ -10,14 +10,14 @@ public enum SavedProjectJSONCodecError: Error, LocalizedError, Equatable, Sendab
         case .invalidEncoding:
             return "Could not decode project JSON as UTF-8."
         case .invalidFormat(let detail):
-            return "Invalid Porthole project JSON: \(detail)"
+            return "Invalid Devsport project JSON: \(detail)"
         case .emptyProject:
             return "No runnable processes found in project JSON."
         }
     }
 }
 
-/// JSON serializer and parser for Porthole saved project files.
+/// JSON serializer and parser for Devsport saved project files.
 public enum SavedProjectJSONCodec {
     public struct Document: Codable, Equatable, Sendable {
         public var version: Int?

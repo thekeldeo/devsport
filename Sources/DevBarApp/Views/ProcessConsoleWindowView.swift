@@ -302,7 +302,7 @@ struct ProcessConsoleWindowView: View {
                 ContentUnavailableView(
                     "Process Stopped",
                     systemImage: "play.circle",
-                    description: Text("Click Start to launch this process under Porthole supervision and stream its output here.")
+                    description: Text("Click Start to launch this process under Devsport supervision and stream its output here.")
                 )
             } else {
                 VStack(alignment: .leading, spacing: 0) {
@@ -843,7 +843,7 @@ struct ProcessConsoleWindowView: View {
         let panel = NSSavePanel()
         panel.title = "Export \(project.name) as JSON"
         let trimmedName = project.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseFileName = trimmedName.isEmpty ? "porthole-project" : trimmedName
+        let baseFileName = trimmedName.isEmpty ? "devsport-project" : trimmedName
         panel.nameFieldStringValue = "\(baseFileName).json"
         panel.allowedContentTypes = [UTType.json]
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env zsh
 set -euo pipefail
 
-DEMO_ROOT="/tmp/porthole-demo"
+DEMO_ROOT="/tmp/devsport-demo"
 PID_FILE="$DEMO_ROOT/pids.txt"
 COMPOSE_FILE="$DEMO_ROOT/docker/docker-compose.yml"
-COMPOSE_PROJECT="porthole-demo"
+COMPOSE_PROJECT="devsport-demo"
 ACTION="${1:-start}"
 
 is_port_listening() {
@@ -53,7 +53,7 @@ stop_demo() {
     fi
 
     rm -f "$PID_FILE"
-    echo "Stopped Porthole demo sandbox Node processes."
+    echo "Stopped Devsport demo sandbox Node processes."
   else
     echo "No running demo sandbox PIDs found."
   fi
@@ -75,8 +75,8 @@ start_demo() {
 
   # Initialize a realistic Git repository with two worktrees (main + feat/billing)
   git -C "$DEMO_ROOT/acme-web" init -b main >/dev/null 2>&1
-  git -C "$DEMO_ROOT/acme-web" config user.name "Porthole Demo"
-  git -C "$DEMO_ROOT/acme-web" config user.email "demo@porthole.local"
+  git -C "$DEMO_ROOT/acme-web" config user.name "Devsport Demo"
+  git -C "$DEMO_ROOT/acme-web" config user.email "demo@devsport.local"
 
   cat > "$DEMO_ROOT/acme-web/package.json" <<'EOF'
 {
@@ -150,7 +150,7 @@ EOF
 
   # Generate ready-to-import mprocs.yaml for Saved Projects screenshot
   cat > "$DEMO_ROOT/mprocs.yaml" <<EOF
-# Generated for Porthole demo sandbox
+# Generated for Devsport demo sandbox
 procs:
   acme-web:
     shell: "PORT=5173 BRANCH=main node dev-server.mjs"
@@ -215,7 +215,7 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: porthole
+      POSTGRES_USER: devsport
       POSTGRES_PASSWORD: demo_password
       POSTGRES_DB: acme_dev
     ports:
@@ -240,7 +240,7 @@ EOF
   fi
 
   sleep 0.6
-  echo "Porthole demo sandbox started:"
+  echo "Devsport demo sandbox started:"
   echo "  • acme-web (main)         → http://localhost:5173 (stdout: $DEMO_ROOT/logs/web-main-stdout.log)"
   echo "  • acme-web (feat/billing) → http://localhost:5174 (stdout: $DEMO_ROOT/logs/web-billing-stdout.log)"
   echo "  • acme-api (main)         → http://localhost:8080 (stdout: $DEMO_ROOT/logs/api-stdout.log)"
@@ -250,7 +250,7 @@ EOF
   if [[ "$DOCKER_STATUS" == skipped* ]]; then
     echo ""
     echo "Notice: Start Docker Desktop or OrbStack and re-run './scripts/demo-sandbox.sh start'"
-    echo "to populate the Porthole DB tab (postgres, redis) and Docker tab (porthole-demo) for screenshots."
+    echo "to populate the Devsport DB tab (postgres, redis) and Docker tab (devsport-demo) for screenshots."
   fi
   echo ""
   echo "Run './scripts/demo-sandbox.sh stop' when finished capturing screenshots or video."

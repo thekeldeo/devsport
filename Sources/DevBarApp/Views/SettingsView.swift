@@ -54,7 +54,7 @@ struct SettingsView: View {
 
     private var workspacesTab: some View {
         Section("Watched Workspace Folders") {
-            Text("Porthole watches these folders for Git repositories, worktrees and Docker Compose stacks.")
+            Text("Devsport watches these folders for Git repositories, worktrees and Docker Compose stacks.")
                 .foregroundStyle(.secondary)
             if store.preferences.watchedWorkspaceRoots.isEmpty {
                 Text("No workspace folders configured yet.")
@@ -105,11 +105,11 @@ struct SettingsView: View {
             Button("Rescan Applications") { store.refreshInstalledTools() }
         }
         Section("Startup") {
-            Toggle("Launch Porthole at login", isOn: launchAtLoginBinding)
+            Toggle("Launch Devsport at login", isOn: launchAtLoginBinding)
         }
         Section("Exports") {
-            Toggle("Include Porthole attribution in exports", isOn: includeExportAttributionBinding)
-            Text("Adds a subtle Porthole comment to exported mprocs.yaml files and Copy for AI Markdown bundles.")
+            Toggle("Include Devsport attribution in exports", isOn: includeExportAttributionBinding)
+            Text("Adds a subtle Devsport comment to exported mprocs.yaml files and Copy for AI Markdown bundles.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

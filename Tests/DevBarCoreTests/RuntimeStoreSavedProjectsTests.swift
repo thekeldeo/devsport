@@ -1438,7 +1438,7 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
     let defaultURL = tempBase.appendingPathComponent("default-mprocs.yaml")
     try store.exportSavedProject(id: created.id, toMprocsURL: defaultURL)
     let defaultYAML = try String(contentsOf: defaultURL, encoding: .utf8)
-    #expect(defaultYAML.hasPrefix("# Generated with Porthole (https://porthole.app) — open in Porthole for 1-click Start All\nprocs:\n"))
+    #expect(defaultYAML.hasPrefix("# Generated with Devsport (https://devsport.app) — open in Devsport for 1-click Start All\nprocs:\n"))
     let importedDefault = try store.importSavedProject(fromMprocsURL: defaultURL, projectName: "Reimported Default")
     #expect(importedDefault.processes.first?.command == "node api-server.mjs")
 
@@ -1448,7 +1448,7 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
     try store.exportSavedProject(id: created.id, toMprocsURL: optOutURL)
     let optOutYAML = try String(contentsOf: optOutURL, encoding: .utf8)
     #expect(optOutYAML.hasPrefix("procs:\n"))
-    #expect(!optOutYAML.contains("Generated with Porthole"))
+    #expect(!optOutYAML.contains("Generated with Devsport"))
     let importedOptOut = try store.importSavedProject(fromMprocsURL: optOutURL, projectName: "Reimported OptOut")
     #expect(importedOptOut.processes.first?.command == "node api-server.mjs")
 }

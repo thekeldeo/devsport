@@ -185,7 +185,7 @@ public enum MprocsConfigCodec {
         return SavedProject(name: projectName, processes: processes)
     }
 
-    public static let attributionHeader = "# Generated with Porthole (https://porthole.app) — open in Porthole for 1-click Start All"
+    public static let attributionHeader = "# Generated with Devsport (https://devsport.app) — open in Devsport for 1-click Start All"
 
     public static func encode(_ project: SavedProject, includeAttribution: Bool = true) -> String {
         var lines: [String] = []

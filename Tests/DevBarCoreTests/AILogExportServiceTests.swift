@@ -189,7 +189,7 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
         return
     }
     #expect(reason.contains("Warp"))
-    #expect(clipboardText?.contains("# Porthole Log Context") == true)
+    #expect(clipboardText?.contains("# Devsport Log Context") == true)
 }
 
 @Test func frozenCopyAndAIContextRetainOriginalSelectionDuringRollover() async {
@@ -253,7 +253,7 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
     )
     let markdown = AILogExportService.formatNotesMarkdownBundle(context)
 
-    #expect(markdown.contains("# Porthole Log Context"))
+    #expect(markdown.contains("# Devsport Log Context"))
     #expect(markdown.contains("## Selected Services"))
     #expect(markdown.contains("### api"))
     #expect(markdown.contains("- Target: PID 9001"))
@@ -307,7 +307,7 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
     #expect(launcher.openedWorkspaces.first?.directoryPath == "/Users/dev/api-repo")
     #expect(copied == nil)
 
-    #expect(URL(fileURLWithPath: filePath).lastPathComponent.hasPrefix("porthole-ai-logs-"))
+    #expect(URL(fileURLWithPath: filePath).lastPathComponent.hasPrefix("devsport-ai-logs-"))
     let attrs = try FileManager.default.attributesOfItem(atPath: filePath)
     #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
 }
@@ -317,7 +317,7 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
         name: "acme-api",
         targetIdentifier: "PID 8080",
         command: "node api-server.mjs",
-        workingDirectory: "/tmp/porthole-demo/acme-web",
+        workingDirectory: "/tmp/devsport-demo/acme-web",
         ports: [8080],
         branch: "feat/billing"
     )
@@ -338,9 +338,9 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
     )
     let enabledLogMarkdown = AILogExportService.formatMarkdownBundle(enabledLogCtx)
     let enabledLogLines = enabledLogMarkdown.components(separatedBy: "\n")
-    #expect(enabledLogLines.first == "# Porthole Log Context")
+    #expect(enabledLogLines.first == "# Devsport Log Context")
     #expect(enabledLogLines.count >= 2)
-    #expect(enabledLogLines[1] == "<!-- Captured via Porthole Console (acme-api :8080, branch feat/billing) — https://porthole.app -->")
+    #expect(enabledLogLines[1] == "<!-- Captured via Devsport Console (acme-api :8080, branch feat/billing) — https://devsport.app -->")
     #expect(enabledLogMarkdown.contains("- Branch: `feat/billing`"))
 
     // 2. Logs bundle with attribution disabled
@@ -351,9 +351,9 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
     )
     let disabledLogMarkdown = AILogExportService.formatMarkdownBundle(disabledLogCtx)
     let disabledLogLines = disabledLogMarkdown.components(separatedBy: "\n")
-    #expect(disabledLogLines.first == "# Porthole Log Context")
+    #expect(disabledLogLines.first == "# Devsport Log Context")
     #expect(disabledLogLines[1] == "")
-    #expect(!disabledLogMarkdown.contains("<!-- Captured via Porthole Console"))
+    #expect(!disabledLogMarkdown.contains("<!-- Captured via Devsport Console"))
 
     // 3. Notes bundle with attribution enabled vs disabled
     let note = LogNoteEntry(
@@ -366,14 +366,14 @@ private final class SpyAIToolLauncher: ExternalToolLaunching, @unchecked Sendabl
         AINotesExportContext(notes: [note], services: [service], includeAttribution: true)
     )
     let enabledNotesLines = enabledNotesMarkdown.components(separatedBy: "\n")
-    #expect(enabledNotesLines.first == "# Porthole Log Context")
-    #expect(enabledNotesLines[1] == "<!-- Captured via Porthole Console (acme-api :8080, branch feat/billing) — https://porthole.app -->")
+    #expect(enabledNotesLines.first == "# Devsport Log Context")
+    #expect(enabledNotesLines[1] == "<!-- Captured via Devsport Console (acme-api :8080, branch feat/billing) — https://devsport.app -->")
 
     let disabledNotesMarkdown = AILogExportService.formatNotesMarkdownBundle(
         AINotesExportContext(notes: [note], services: [service], includeAttribution: false)
     )
     let disabledNotesLines = disabledNotesMarkdown.components(separatedBy: "\n")
-    #expect(disabledNotesLines.first == "# Porthole Log Context")
+    #expect(disabledNotesLines.first == "# Devsport Log Context")
     #expect(disabledNotesLines[1] == "")
-    #expect(!disabledNotesMarkdown.contains("<!-- Captured via Porthole Console"))
+    #expect(!disabledNotesMarkdown.contains("<!-- Captured via Devsport Console"))
 }

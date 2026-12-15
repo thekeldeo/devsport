@@ -178,7 +178,7 @@ public enum AILogExportService {
         timeFormatter.dateFormat = "HH:mm:ss.SSS"
 
         var lines: [String] = [
-            "# Porthole Log Context"
+            "# Devsport Log Context"
         ]
         if context.includeAttribution {
             lines.append(logAttributionComment(for: context.services))
@@ -265,7 +265,7 @@ public enum AILogExportService {
         isoFormatter.formatOptions = [.withInternetDateTime]
 
         var lines: [String] = [
-            "# Porthole Log Context"
+            "# Devsport Log Context"
         ]
         if context.includeAttribution {
             lines.append(logAttributionComment(for: context.services))
@@ -444,7 +444,7 @@ public enum AILogExportService {
 
     private static func logAttributionComment(for services: [AILogServiceMetadata]) -> String {
         guard !services.isEmpty else {
-            return "<!-- Captured via Porthole Console — https://porthole.app -->"
+            return "<!-- Captured via Devsport Console — https://devsport.app -->"
         }
         let summaryParts = services.map { svc -> String in
             var part = svc.name
@@ -458,7 +458,7 @@ public enum AILogExportService {
             return part.replacingOccurrences(of: "-->", with: "->")
         }
         let summary = summaryParts.joined(separator: "; ")
-        return "<!-- Captured via Porthole Console (\(summary)) — https://porthole.app -->"
+        return "<!-- Captured via Devsport Console (\(summary)) — https://devsport.app -->"
     }
 
     private static func fencedCodeBlock(language: String, content: String) -> [String] {
@@ -470,7 +470,7 @@ public enum AILogExportService {
         _ markdown: String,
         in directory: URL = FileManager.default.temporaryDirectory
     ) throws -> URL {
-        let filename = "porthole-ai-logs-\(UUID().uuidString).md"
+        let filename = "devsport-ai-logs-\(UUID().uuidString).md"
         let fileURL = directory.appendingPathComponent(filename)
         try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes(

@@ -11,9 +11,9 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Porthole</string>
+    <string>Devsport</string>
     <key>CFBundleDisplayName</key>
-    <string>Porthole</string>
+    <string>Devsport</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
@@ -27,7 +27,7 @@
     <key>LSUIElement</key>
     <false/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Porthole uses AppleEvents to open Terminal or iTerm2 windows when launching Open in Terminal or AI CLI log sessions.</string>
+    <string>Devsport uses AppleEvents to open Terminal or iTerm2 windows when launching Open in Terminal or AI CLI log sessions.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

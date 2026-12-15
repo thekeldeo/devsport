@@ -3,7 +3,7 @@ set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
   echo "Usage: $0 <raw-recording.mov|mp4> [version] [website-media-dir]" >&2
-  echo "Example: $0 ~/Desktop/porthole-raw.mov 0.1.0" >&2
+  echo "Example: $0 ~/Desktop/devsport-raw.mov 0.1.0" >&2
   exit 1
 fi
 
@@ -13,15 +13,15 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 if [[ -n "${3:-}" ]]; then
   OUT_DIR="$3"
-elif [[ -n "${PORTHOLE_WEBSITE_MEDIA_DIR:-}" ]]; then
-  OUT_DIR="$PORTHOLE_WEBSITE_MEDIA_DIR"
-elif [[ -d "$ROOT_DIR/../porthole-website/public" ]]; then
-  OUT_DIR="$ROOT_DIR/../porthole-website/public/media"
+elif [[ -n "${DEVSPORT_WEBSITE_MEDIA_DIR:-}" ]]; then
+  OUT_DIR="$DEVSPORT_WEBSITE_MEDIA_DIR"
+elif [[ -d "$ROOT_DIR/../devsport-website/public" ]]; then
+  OUT_DIR="$ROOT_DIR/../devsport-website/public/media"
 else
   OUT_DIR="$ROOT_DIR/build/media"
 fi
 
-DOCS_MEDIA_DIR="${PORTHOLE_DOCS_MEDIA_DIR:-$ROOT_DIR/docs/media}"
+DOCS_MEDIA_DIR="${DEVSPORT_DOCS_MEDIA_DIR:-$ROOT_DIR/docs/media}"
 
 if ! command -v ffmpeg >/dev/null 2>&1; then
   echo "ffmpeg is required. Install it with: brew install ffmpeg" >&2

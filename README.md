@@ -1,40 +1,40 @@
-# Porthole — Localhost Port & Log Console for macOS
+# Devsport — Localhost Port & Log Console for macOS
 
-[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-0A84FF?style=flat-square&logo=apple&logoColor=white)](https://github.com/thekeldeo/porthole/releases)
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-0A84FF?style=flat-square&logo=apple&logoColor=white)](https://github.com/thekeldeo/devsport/releases)
 [![Swift 6](https://img.shields.io/badge/Swift-6-F05138?style=flat-square&logo=swift&logoColor=white)](Package.swift)
 [![MIT License](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
-[![Latest Release](https://img.shields.io/github/v/release/thekeldeo/porthole?style=flat-square&label=Latest%20Release)](https://github.com/thekeldeo/porthole/releases)
-[![Homebrew](https://img.shields.io/badge/Homebrew-thekeldeo%2Ftap%2Fporthole-FBB040?style=flat-square&logo=homebrew&logoColor=white)](packaging/homebrew/Casks/porthole.rb)
+[![Latest Release](https://img.shields.io/github/v/release/thekeldeo/devsport?style=flat-square&label=Latest%20Release)](https://github.com/thekeldeo/devsport/releases)
+[![Homebrew](https://img.shields.io/badge/Homebrew-thekeldeo%2Ftap%2Fdevsport-FBB040?style=flat-square&logo=homebrew&logoColor=white)](packaging/homebrew/Casks/devsport.rb)
 
-**Mission control for localhost on macOS.** Porthole is a native Swift 6 menu bar utility and live log console (~4.4 MB DMG, zero Electron) that groups listening ports by Git worktree, auto-detects 25+ local and Docker/OrbStack databases, formats JSON/SQL/stack traces inline, exports clean Markdown context to AI coding agents, and saves running servers into 1-click `mprocs.yaml` stacks.
+**Mission control for localhost on macOS.** Devsport is a native Swift 6 menu bar utility and live log console (~4.4 MB DMG, zero Electron) that groups listening ports by Git worktree, auto-detects 25+ local and Docker/OrbStack databases, formats JSON/SQL/stack traces inline, exports clean Markdown context to AI coding agents, and saves running servers into 1-click `mprocs.yaml` stacks.
 
-100% local · Zero telemetry · No `sudo` or Full Disk Access · [porthole.app](https://porthole.app) · [Releases](https://github.com/thekeldeo/porthole/releases)
+100% local · Zero telemetry · No `sudo` or Full Disk Access · [devsport.app](https://devsport.app) · [Releases](https://github.com/thekeldeo/devsport/releases)
 
-![Porthole demo — menu bar worktree ports, live console logs, and AI export](docs/media/demo-v0.1.0.gif)
+![Devsport demo — menu bar worktree ports, live console logs, and AI export](docs/media/demo-v0.1.0.gif)
 
 ## Installation
 
 ### Homebrew (recommended)
 
 ```bash
-brew install --cask thekeldeo/tap/porthole
+brew install --cask thekeldeo/tap/devsport
 ```
 
 > **Pre-notarization note:** Current staged releases are ad-hoc signed while Apple Developer ID notarization is being finalized. If macOS Gatekeeper warns on first launch, run:
 >
 > ```bash
-> xattr -dr com.apple.quarantine /Applications/Porthole.app
+> xattr -dr com.apple.quarantine /Applications/Devsport.app
 > ```
 >
 > (Or open via **System Settings → Privacy & Security → Open Anyway**.)
 
 ### Direct DMG Download
 
-1. Download the latest `Porthole.dmg` from [GitHub Releases](https://github.com/thekeldeo/porthole/releases/latest) (checksums in `SHA256SUMS.txt`).
-2. Drag **Porthole.app** into **Applications**.
-3. If macOS Gatekeeper warns on an ad-hoc / pre-notarized build, right-click **Porthole.app** → **Open**, or run:
+1. Download the latest `Devsport.dmg` from [GitHub Releases](https://github.com/thekeldeo/devsport/releases/latest) (checksums in `SHA256SUMS.txt`).
+2. Drag **Devsport.app** into **Applications**.
+3. If macOS Gatekeeper warns on an ad-hoc / pre-notarized build, right-click **Devsport.app** → **Open**, or run:
    ```bash
-   xattr -dr com.apple.quarantine /Applications/Porthole.app
+   xattr -dr com.apple.quarantine /Applications/Devsport.app
    ```
 4. Prefer compiling locally? [Build from source](#build-test-and-run) in one command.
 
@@ -46,7 +46,7 @@ brew install --cask thekeldeo/tap/porthole
 
 | Live Console Logs | Notes & AI Export |
 | --- | --- |
-| ![Porthole Console streaming live logs](docs/media/shot-console-live-logs.png) | ![Notes editor and Copy for AI bundle](docs/media/shot-notes-ai-export.png) |
+| ![Devsport Console streaming live logs](docs/media/shot-console-live-logs.png) | ![Notes editor and Copy for AI bundle](docs/media/shot-notes-ai-export.png) |
 
 **Saved Projects & Docker Compose**
 
@@ -54,7 +54,7 @@ brew install --cask thekeldeo/tap/porthole
 
 ## Save a process from an active port
 
-1. In the Porthole menu bar, find your server under **Dev** and click **Logs** to open it in **Porthole Console**. If the console is already open, search its process list by port number.
+1. In the Devsport menu bar, find your server under **Dev** and click **Logs** to open it in **Devsport Console**. If the console is already open, search its process list by port number.
 2. Right-click the live process in the console sidebar and choose **Create Project from Selection...**. Select multiple live processes first if you want to save them together.
 3. Review the project name and each process's prefilled command, working directory, and port. For example, a Vite server on port 5173 can become a saved process with `npm run dev` as its launch command. Fill in any missing details, then click **Save**.
 
@@ -68,11 +68,11 @@ To save the process in an existing project, use **Add to Project** from the same
 - **Live logs.** Read output from supervised processes, Docker containers, readable log files, and macOS Unified Logging. Filter by text, severity, or source, pause auto-scroll, and copy entries.
 - **Inline formatting & Copy for AI.** Expand and highlight JSON, SQL, Prisma/TypeORM/Mongoose/Sequelize queries, and stack traces inline. Use **Copy for AI** or **Export to AI…** to copy clean Markdown context or open it directly in Claude Code, Codex, Gemini CLI, or OpenCode.
 - **Reusable projects (`mprocs.yaml`).** Create a project from scratch or from live processes, edit launch commands and ports in the project editor, and import or export `mprocs.yaml` configs for 1-click **Start All** stacks.
-- **Settings.** Choose watched workspace folders, set your preferred IDE and terminal, toggle optional Porthole attribution on exported files, and start Porthole at login.
+- **Settings.** Choose watched workspace folders, set your preferred IDE and terminal, toggle optional Devsport attribution on exported files, and start Devsport at login.
 
 ### Privacy & permissions
 
-Porthole runs 100% locally with zero telemetry or outbound network requests. It inspects user-owned listening TCP sockets, working directories, command lines, and CPU/RAM using standard macOS `libproc` (`proc_pidinfo`) and `sysctl` APIs—requiring **no `sudo`**, **no kernel extensions**, and **no Full Disk Access**. AppleEvents permission is requested only if you launch commands in `Terminal` or `iTerm2` via **Open in Terminal** or **Export to AI…**.
+Devsport runs 100% locally with zero telemetry or outbound network requests. It inspects user-owned listening TCP sockets, working directories, command lines, and CPU/RAM using standard macOS `libproc` (`proc_pidinfo`) and `sysctl` APIs—requiring **no `sudo`**, **no kernel extensions**, and **no Full Disk Access**. AppleEvents permission is requested only if you launch commands in `Terminal` or `iTerm2` via **Open in Terminal** or **Export to AI…**.
 
 ### Notes editor
 
@@ -104,7 +104,7 @@ Recognition is local and never executes a query. Highlighting follows the visibl
 
 ### Log capture
 
-If a process is already writing to another terminal, use **Relaunch Supervised** to restart it under Porthole and capture its output. For supervised Node and npm commands, Porthole captures stdout and discards stderr. Run the command in a terminal to see stderr diagnostics, or redirect stderr into stdout with `2>&1` in the launch command to capture both in the same stream.
+If a process is already writing to another terminal, use **Relaunch Supervised** to restart it under Devsport and capture its output. For supervised Node and npm commands, Devsport captures stdout and discards stderr. Run the command in a terminal to see stderr diagnostics, or redirect stderr into stdout with `2>&1` in the launch command to capture both in the same stream.
 
 ### Log timing and retention
 
@@ -112,7 +112,7 @@ The console retains the latest 5,000 entries for one target or 10,000 across mul
 
 The process drawer follows the newest batch even after its 2,000-line buffer fills. Copy captures those retained lines in chronological order.
 
-Porthole groups incoming updates over roughly 100 ms in the default console and 33 ms in the experimental paged view (launch with `PORTHOLE_LOG_VIEW=paged`). Source delivery and drawing add latency. Docker begins with up to 400 lines, and file logs start with up to 400 lines from the last 64 KiB. File changes use notifications with periodic checks for rotation or missed writes. Unified Logging requests the last two minutes before following live events.
+Devsport groups incoming updates over roughly 100 ms in the default console and 33 ms in the experimental paged view (launch with `DEVSPORT_LOG_VIEW=paged`). Source delivery and drawing add latency. Docker begins with up to 400 lines, and file logs start with up to 400 lines from the last 64 KiB. File changes use notifications with periodic checks for rotation or missed writes. Unified Logging requests the last two minutes before following live events.
 
 ## Build, test, and run
 
@@ -128,8 +128,8 @@ Requires macOS 14 or later and a Swift 6 toolchain.
 # Package and optionally notarize DMG release artifacts
 ./scripts/package-dmg.sh
 
-# Launch Porthole
-open build/Porthole.app
+# Launch Devsport
+open build/Devsport.app
 ```
 
 For local demo testing and media capture:

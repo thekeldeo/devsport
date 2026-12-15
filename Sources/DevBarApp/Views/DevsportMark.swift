@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Monochrome Porthole aperture-and-colon mark for the menu bar and popover header.
-struct PortholeMark: View {
+/// Monochrome Devsport aperture-and-colon mark for the menu bar and popover header.
+struct DevsportMark: View {
     var size: CGFloat = 16
 
     var body: some View {

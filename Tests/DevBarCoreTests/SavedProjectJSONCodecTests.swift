@@ -71,7 +71,7 @@ import Testing
       ]
     }
     """
-    let fileURL = tempBase.appendingPathComponent("porthole.json")
+    let fileURL = tempBase.appendingPathComponent("devsport.json")
     try json.write(to: fileURL, atomically: true, encoding: .utf8)
 
     let imported = try SavedProjectJSONCodec.importProject(from: fileURL)

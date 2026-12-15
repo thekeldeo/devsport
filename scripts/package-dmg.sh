@@ -2,16 +2,16 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_PATH="$ROOT_DIR/build/Porthole.app"
+APP_PATH="$ROOT_DIR/build/Devsport.app"
 PLIST_PATH="$ROOT_DIR/Resources/Info.plist"
 
 if [[ "${1:-}" == "--rebuild" || ! -d "$APP_PATH" ]]; then
-  echo "Building Porthole.app..."
+  echo "Building Devsport.app..."
   "$ROOT_DIR/scripts/bundle-app.sh" release
 fi
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST_PATH" 2>/dev/null || echo '0.1.0')"
-STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/porthole-dmg.XXXXXX")"
+STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/devsport-dmg.XXXXXX")"
 NOTARY_KEY_TEMP=""
 cleanup() {
   rm -rf "$STAGING_DIR"
@@ -21,25 +21,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
-DMG_VERSIONED="$ROOT_DIR/build/Porthole-v${VERSION}.dmg"
-DMG_LATEST="$ROOT_DIR/build/Porthole.dmg"
+DMG_VERSIONED="$ROOT_DIR/build/Devsport-v${VERSION}.dmg"
+DMG_LATEST="$ROOT_DIR/build/Devsport.dmg"
 CHECKSUMS_FILE="$ROOT_DIR/build/SHA256SUMS.txt"
 
-cp -R "$APP_PATH" "$STAGING_DIR/Porthole.app"
+cp -R "$APP_PATH" "$STAGING_DIR/Devsport.app"
 ln -s /Applications "$STAGING_DIR/Applications"
 
 rm -f "$DMG_VERSIONED" "$DMG_LATEST" "$CHECKSUMS_FILE"
 
 echo "Creating $DMG_VERSIONED..."
 hdiutil create \
-  -volname "Porthole" \
+  -volname "Devsport" \
   -srcfolder "$STAGING_DIR" \
   -ov \
   -format UDZO \
   "$DMG_VERSIONED" >/dev/null
 
 SIGNING_IDENTITY="${APPLE_DEVELOPER_IDENTITY:-}"
-if [[ -z "$SIGNING_IDENTITY" && "${PORTHOLE_USE_DEVELOPER_ID:-0}" == "1" ]]; then
+if [[ -z "$SIGNING_IDENTITY" && "${DEVSPORT_USE_DEVELOPER_ID:-0}" == "1" ]]; then
   MATCHES=("${(@f)$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p')}")
   if [[ ${#MATCHES[@]} -eq 1 && -n "${MATCHES[1]:-}" ]]; then
     SIGNING_IDENTITY="${MATCHES[1]}"
@@ -51,7 +51,7 @@ if [[ -n "$SIGNING_IDENTITY" ]]; then
   codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$DMG_VERSIONED"
   codesign --verify --verbose=2 "$DMG_VERSIONED"
 else
-  if [[ "${PORTHOLE_REQUIRE_NOTARIZATION:-0}" == "1" || "${PORTHOLE_REQUIRE_DEVELOPER_ID:-0}" == "1" ]]; then
+  if [[ "${DEVSPORT_REQUIRE_NOTARIZATION:-0}" == "1" || "${DEVSPORT_REQUIRE_DEVELOPER_ID:-0}" == "1" ]]; then
     echo "ERROR: Developer ID signing is required, but APPLE_DEVELOPER_IDENTITY is not set." >&2
     exit 1
   fi
@@ -73,7 +73,7 @@ if [[ -n "$SIGNING_IDENTITY" && ( -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" || "$H
   else
     KEY_PATH="${APPLE_NOTARY_PRIVATE_KEY_PATH:-}"
     if [[ -z "$KEY_PATH" ]]; then
-      NOTARY_KEY_TEMP="$(mktemp "${TMPDIR:-/tmp}/porthole-notary.XXXXXX.p8")"
+      NOTARY_KEY_TEMP="$(mktemp "${TMPDIR:-/tmp}/devsport-notary.XXXXXX.p8")"
       chmod 600 "$NOTARY_KEY_TEMP"
       if [[ "${APPLE_NOTARY_PRIVATE_KEY}" == *"-----BEGIN"* ]]; then
         printf '%s\n' "${APPLE_NOTARY_PRIVATE_KEY}" > "$NOTARY_KEY_TEMP"
@@ -95,8 +95,8 @@ if [[ -n "$SIGNING_IDENTITY" && ( -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" || "$H
   spctl -a -t open --context context:primary-signature -v "$DMG_VERSIONED"
   NOTARIZED="true"
 else
-  if [[ "${PORTHOLE_REQUIRE_NOTARIZATION:-0}" == "1" ]]; then
-    echo "ERROR: PORTHOLE_REQUIRE_NOTARIZATION=1 is set, but signing or notarization credentials are missing." >&2
+  if [[ "${DEVSPORT_REQUIRE_NOTARIZATION:-0}" == "1" ]]; then
+    echo "ERROR: DEVSPORT_REQUIRE_NOTARIZATION=1 is set, but signing or notarization credentials are missing." >&2
     exit 1
   fi
   echo "WARNING: Apple notarization was skipped (notarization credentials or Developer ID identity not configured)." >&2
@@ -107,10 +107,10 @@ cp "$DMG_VERSIONED" "$DMG_LATEST"
 
 (
   cd "$ROOT_DIR/build"
-  shasum -a 256 "Porthole-v${VERSION}.dmg" "Porthole.dmg" > "$CHECKSUMS_FILE"
+  shasum -a 256 "Devsport-v${VERSION}.dmg" "Devsport.dmg" > "$CHECKSUMS_FILE"
 )
 
-SHA256="$(awk -v file="Porthole-v${VERSION}.dmg" '$2 == file {print $1}' "$CHECKSUMS_FILE")"
+SHA256="$(awk -v file="Devsport-v${VERSION}.dmg" '$2 == file {print $1}' "$CHECKSUMS_FILE")"
 SIZE="$(du -h "$DMG_VERSIONED" | awk '{print $1}')"
 
 echo "Packaged:  $DMG_VERSIONED ($SIZE)"

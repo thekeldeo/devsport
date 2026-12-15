@@ -153,7 +153,7 @@ private func waitUntil(_ label: String = "condition", _ condition: () -> Bool) a
 
     var aiNotesMarkdown = ""
     store.exportNotesToAI(clipboardWriter: { aiNotesMarkdown = $0 })
-    #expect(aiNotesMarkdown.contains("# Porthole Log Context"))
+    #expect(aiNotesMarkdown.contains("# Devsport Log Context"))
     #expect(aiNotesMarkdown.contains("## Selected Services"))
     #expect(aiNotesMarkdown.contains("### rest-api"))
     #expect(aiNotesMarkdown.contains("- Target: PID 950"))

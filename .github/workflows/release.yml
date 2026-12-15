@@ -1,4 +1,4 @@
-name: Release Porthole
+name: Release Devsport
 
 on:
   push:
@@ -56,7 +56,7 @@ jobs:
             exit 0
           fi
 
-          KEYCHAIN_PATH="$RUNNER_TEMP/porthole-signing.keychain-db"
+          KEYCHAIN_PATH="$RUNNER_TEMP/devsport-signing.keychain-db"
           KEYCHAIN_PASS="$(openssl rand -hex 16)"
           P12_PATH="$RUNNER_TEMP/developer-id.p12"
 
@@ -82,7 +82,7 @@ jobs:
           echo "SIGNING_KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
           echo "configured=true" >> "$GITHUB_OUTPUT"
 
-      - name: Build and sign Porthole.app
+      - name: Build and sign Devsport.app
         run: ./scripts/bundle-app.sh release
 
       - name: Package, notarize, and checksum DMG
@@ -94,13 +94,13 @@ jobs:
         run: |
           ./scripts/package-dmg.sh
           VERSION="${{ steps.version.outputs.version }}"
-          DMG_FILE="build/Porthole-v${VERSION}.dmg"
+          DMG_FILE="build/Devsport-v${VERSION}.dmg"
           if xcrun stapler validate "$DMG_FILE" >/dev/null 2>&1; then
             echo "notarized=true" >> "$GITHUB_OUTPUT"
           else
             echo "notarized=false" >> "$GITHUB_OUTPUT"
           fi
-          SHA256="$(awk -v file="Porthole-v${VERSION}.dmg" '$2 == file {print $1}' build/SHA256SUMS.txt)"
+          SHA256="$(awk -v file="Devsport-v${VERSION}.dmg" '$2 == file {print $1}' build/SHA256SUMS.txt)"
           echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
 
       - name: Generate status-aware release notes
@@ -108,21 +108,21 @@ jobs:
           VERSION="${{ steps.version.outputs.version }}"
           NOTARIZED="${{ steps.package.outputs.notarized }}"
           {
-            echo "## Porthole v${VERSION}"
+            echo "## Devsport v${VERSION}"
             echo ""
             if [[ "$NOTARIZED" == "true" ]]; then
               echo "This release is **Developer ID signed and Apple notarized** for macOS Sonoma (14+) and Sequoia (15+)."
               echo ""
               echo "### Install"
               echo '```bash'
-              echo "brew install --cask thekeldeo/tap/porthole"
+              echo "brew install --cask thekeldeo/tap/devsport"
               echo '```'
             else
               echo "> **Pre-notarization staged release:** This build is ad-hoc signed while Apple Developer ID notarization is being finalized."
               echo ">"
               echo "> If macOS Gatekeeper warns on first launch:"
-              echo "> - **DMG:** Drag \`Porthole.app\` to \`/Applications\`, then Right-click → **Open** (or run \`xattr -dr com.apple.quarantine /Applications/Porthole.app\`)."
-              echo "> - **Homebrew:** \`brew install --cask thekeldeo/tap/porthole\`, then \`xattr -dr com.apple.quarantine /Applications/Porthole.app\`"
+              echo "> - **DMG:** Drag \`Devsport.app\` to \`/Applications\`, then Right-click → **Open** (or run \`xattr -dr com.apple.quarantine /Applications/Devsport.app\`)."
+              echo "> - **Homebrew:** \`brew install --cask thekeldeo/tap/devsport\`, then \`xattr -dr com.apple.quarantine /Applications/Devsport.app\`"
               echo ""
             fi
             echo "### SHA-256 Checksums"
@@ -135,11 +135,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
-          name: Porthole ${{ steps.version.outputs.tag }}
+          name: Devsport ${{ steps.version.outputs.tag }}
           body_path: build/RELEASE_NOTES.md
           files: |
-            build/Porthole-v${{ steps.version.outputs.version }}.dmg
-            build/Porthole.dmg
+            build/Devsport-v${{ steps.version.outputs.version }}.dmg
+            build/Devsport.dmg
             build/SHA256SUMS.txt
 
       - name: Update custom Homebrew tap (if HOMEBREW_TAP_TOKEN configured)
@@ -157,7 +157,7 @@ jobs:
 
           git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/thekeldeo/homebrew-tap.git" "$TAP_DIR"
           mkdir -p "$TAP_DIR/Casks"
-          cp packaging/homebrew/Casks/porthole.rb "$TAP_DIR/Casks/porthole.rb"
+          cp packaging/homebrew/Casks/devsport.rb "$TAP_DIR/Casks/devsport.rb"
 
           ruby -e '
             path, ver, sha, notarized = ARGV
@@ -168,14 +168,14 @@ jobs:
               body.sub!(/\n\s*# Remove caveats once Developer ID.*\n\s*caveats <<~EOS\n.*?\n\s*EOS\n/m, "\n")
             end
             File.write(path, body)
-          ' "$TAP_DIR/Casks/porthole.rb" "$VERSION" "$SHA256" "$NOTARIZED"
+          ' "$TAP_DIR/Casks/devsport.rb" "$VERSION" "$SHA256" "$NOTARIZED"
 
           cd "$TAP_DIR"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Casks/porthole.rb
+          git add Casks/devsport.rb
           if ! git diff --cached --quiet; then
-            git commit -m "porthole ${VERSION}"
+            git commit -m "devsport ${VERSION}"
             git push origin HEAD
           fi
 

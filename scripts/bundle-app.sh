@@ -3,12 +3,12 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIG="${1:-release}"
-ENTITLEMENTS_PATH="$ROOT_DIR/Resources/Porthole.entitlements"
+ENTITLEMENTS_PATH="$ROOT_DIR/Resources/Devsport.entitlements"
 
 swift build --build-system native --disable-sandbox --package-path "$ROOT_DIR" -c "$CONFIG"
 BIN_DIR="$(swift build --build-system native --disable-sandbox --package-path "$ROOT_DIR" -c "$CONFIG" --show-bin-path)"
 
-APP_DIR="$ROOT_DIR/build/Porthole.app"
+APP_DIR="$ROOT_DIR/build/Devsport.app"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
@@ -20,7 +20,7 @@ cp "$ROOT_DIR/Resources/MenuBarIconTemplate@2x.png" "$APP_DIR/Contents/Resources
 
 SIGNING_IDENTITY="${APPLE_DEVELOPER_IDENTITY:-}"
 
-if [[ -z "$SIGNING_IDENTITY" && "${PORTHOLE_USE_DEVELOPER_ID:-0}" == "1" ]]; then
+if [[ -z "$SIGNING_IDENTITY" && "${DEVSPORT_USE_DEVELOPER_ID:-0}" == "1" ]]; then
   MATCHES=("${(@f)$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p')}")
   if [[ ${#MATCHES[@]} -eq 1 && -n "${MATCHES[1]:-}" ]]; then
     SIGNING_IDENTITY="${MATCHES[1]}"
@@ -42,8 +42,8 @@ if [[ -n "$SIGNING_IDENTITY" ]]; then
     "$APP_DIR"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR" >&2
 else
-  if [[ "${PORTHOLE_REQUIRE_DEVELOPER_ID:-0}" == "1" ]]; then
-    echo "ERROR: PORTHOLE_REQUIRE_DEVELOPER_ID=1 is set, but APPLE_DEVELOPER_IDENTITY is not configured." >&2
+  if [[ "${DEVSPORT_REQUIRE_DEVELOPER_ID:-0}" == "1" ]]; then
+    echo "ERROR: DEVSPORT_REQUIRE_DEVELOPER_ID=1 is set, but APPLE_DEVELOPER_IDENTITY is not configured." >&2
     exit 1
   fi
   echo "WARNING: No APPLE_DEVELOPER_IDENTITY configured; falling back to ad-hoc code signing." >&2
