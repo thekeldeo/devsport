@@ -11,8 +11,9 @@ private struct ContentHeightKey: PreferenceKey {
 
 struct MenuBarPopoverView: View {
     @Bindable var store: RuntimeStore
-    @Environment(\.openSettings) private var openSettings
-    @Environment(\.openWindow) private var openWindow
+    var onOpenConsole: () -> Void = {}
+    var onOpenSettings: () -> Void = {}
+    var onQuitAll: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -45,22 +46,6 @@ struct MenuBarPopoverView: View {
         }
         .padding(12)
         .frame(width: 448)
-        .onAppear {
-            ensureWindowOpener()
-            store.setPopoverOpen(true)
-        }
-        .onDisappear {
-            store.setPopoverOpen(false)
-        }
-    }
-
-    private func ensureWindowOpener() {
-        if store.onOpenConsoleWindow == nil {
-            store.onOpenConsoleWindow = { [openWindow] in
-                NSApp.activate(ignoringOtherApps: true)
-                openWindow(id: "console")
-            }
-        }
     }
 
     // MARK: - Header & Filters
@@ -90,8 +75,7 @@ struct MenuBarPopoverView: View {
             }
 
             Button {
-                ensureWindowOpener()
-                store.openConsoleWindow()
+                onOpenConsole()
             } label: {
                 Label("Console", systemImage: "terminal")
             }
@@ -408,7 +392,6 @@ struct MenuBarPopoverView: View {
                 }
 
                 Button("Logs") {
-                    ensureWindowOpener()
                     store.openConsole(forSavedProcess: proc)
                 }
                 .buttonStyle(.bordered)
@@ -440,7 +423,6 @@ struct MenuBarPopoverView: View {
             } else {
                 if hasLogs {
                     Button("Logs") {
-                        ensureWindowOpener()
                         store.openConsole(forSavedProcess: proc)
                     }
                     .buttonStyle(.bordered)
@@ -531,7 +513,6 @@ struct MenuBarPopoverView: View {
                 }
 
                 Button("Logs") {
-                    ensureWindowOpener()
                     store.openConsole(forHistoryRow: row)
                 }
                 .buttonStyle(.bordered)
@@ -629,7 +610,6 @@ struct MenuBarPopoverView: View {
             if !stack.services.isEmpty {
                 if stack.services.count == 1, let onlyService = stack.services.first {
                     Button("Logs") {
-                        ensureWindowOpener()
                         store.openConsole(for: stack, service: onlyService)
                     }
                     .buttonStyle(.bordered)
@@ -640,14 +620,12 @@ struct MenuBarPopoverView: View {
                     Menu {
                         ForEach(stack.services) { svc in
                             Button("\(svc.serviceName) (\(svc.state))") {
-                                ensureWindowOpener()
                                 store.openConsole(for: stack, service: svc)
                             }
                         }
                     } label: {
                         Text("Logs")
                     } primaryAction: {
-                        ensureWindowOpener()
                         store.openConsole(for: stack, service: stack.services.first)
                     }
                     .menuStyle(.borderlessButton)
@@ -721,7 +699,6 @@ struct MenuBarPopoverView: View {
         }
         Divider()
         Button("Edit Project...") {
-            ensureWindowOpener()
             store.openEditProject(id: project.id, activateConsole: true)
         }
     }
@@ -750,7 +727,6 @@ struct MenuBarPopoverView: View {
 
         if hasLogs {
             Button("Logs") {
-                ensureWindowOpener()
                 store.openConsole(forSavedProcess: proc)
             }
         }
@@ -758,11 +734,9 @@ struct MenuBarPopoverView: View {
         Divider()
 
         Button("Edit Process...") {
-            ensureWindowOpener()
             store.openEditSavedProcess(projectID: projectID, processID: proc.id, activateConsole: true)
         }
         Button("Edit Project...") {
-            ensureWindowOpener()
             store.openEditProject(id: projectID, activateConsole: true)
         }
 
@@ -773,7 +747,6 @@ struct MenuBarPopoverView: View {
     private func historyRowContextMenu(_ row: HistoryRowProjection, canRestartLive: Bool) -> some View {
         if row.isRunning {
             Button("Logs") {
-                ensureWindowOpener()
                 store.openConsole(forHistoryRow: row)
             }
             if row.livePort?.source != .composeService {
@@ -821,14 +794,12 @@ struct MenuBarPopoverView: View {
 
         if stack.services.count == 1, let onlyService = stack.services.first {
             Button("Logs") {
-                ensureWindowOpener()
                 store.openConsole(for: stack, service: onlyService)
             }
         } else if !stack.services.isEmpty {
             Menu("Logs") {
                 ForEach(stack.services) { svc in
                     Button("\(svc.serviceName) (\(svc.state))") {
-                        ensureWindowOpener()
                         store.openConsole(for: stack, service: svc)
                     }
                 }
@@ -859,8 +830,7 @@ struct MenuBarPopoverView: View {
     private var footerBar: some View {
         HStack {
             Button {
-                NSApp.activate(ignoringOtherApps: true)
-                openSettings()
+                onOpenSettings()
             } label: {
                 Label("Settings...", systemImage: "gearshape")
                     .padding(.horizontal, 4)
@@ -874,7 +844,7 @@ struct MenuBarPopoverView: View {
             Spacer()
 
             Button("Quit") {
-                NSApplication.shared.terminate(nil)
+                onQuitAll()
             }
             .buttonStyle(.borderless)
             .controlSize(.mini)

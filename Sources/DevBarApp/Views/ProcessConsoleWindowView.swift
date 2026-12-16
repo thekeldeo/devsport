@@ -10,9 +10,11 @@ private final class ConsoleImportSheetState: ObservableObject {
 
 struct ProcessConsoleWindowView: View {
     @Bindable var store: RuntimeStore
+    var onRegisterWindowOpeners: ((@escaping @MainActor () -> Void, @escaping @MainActor () -> Void) -> Void)? = nil
     @StateObject private var noteSession = NoteEditorSession()
     @StateObject private var importSheetState = ConsoleImportSheetState()
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         NavigationSplitView {
@@ -28,9 +30,20 @@ struct ProcessConsoleWindowView: View {
         }
         .frame(minWidth: 680, minHeight: 460)
         .onAppear {
-            store.onOpenConsoleWindow = { [openWindow] in
-                NSApp.activate(ignoringOtherApps: true)
-                openWindow(id: "console")
+            if let onRegisterWindowOpeners {
+                onRegisterWindowOpeners(
+                    { [openWindow] in
+                        openWindow(id: "console")
+                    },
+                    { [openSettings] in
+                        openSettings()
+                    }
+                )
+            } else if store.onOpenConsoleWindow == nil {
+                store.onOpenConsoleWindow = { [openWindow] in
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "console")
+                }
             }
             store.setConsoleWindowOpen(true)
         }
