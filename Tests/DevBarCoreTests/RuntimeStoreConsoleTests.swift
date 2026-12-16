@@ -1655,3 +1655,216 @@ private final class MockConsoleUnifiedLogStreamer: UnifiedLogStreaming, @uncheck
     #expect(candidate.workingDirectory == "/tmp/relaunch-app")
     #expect(probe.inspectProcessCallCount == callsBefore)
 }
+
+@MainActor
+@Test func runtimeStoreConsoleAIAgentsTabFilteringAndDeepLinkRouting() async throws {
+    let probe = SpyConsolePortProbe()
+    let codexProc = RawProcessInfo(
+        pid: 6101,
+        ppid: 1,
+        pgid: 6101,
+        uid: 501,
+        name: "codex",
+        executablePath: "/opt/homebrew/bin/codex",
+        workingDirectory: "/Users/dev/web",
+        commandLine: "codex --port 4310",
+        memoryBytes: 250_000_000
+    )
+    let claudeHelperProc = RawProcessInfo(
+        pid: 6102,
+        ppid: 1,
+        pgid: 6102,
+        uid: 501,
+        name: "disclaimer",
+        executablePath: "/Applications/Claude.app/Contents/Helpers/disclaimer",
+        workingDirectory: "/Users/dev/web",
+        commandLine: "/Applications/Claude.app/Contents/Helpers/disclaimer --pgroup -- \"/Users/dev/Library/Application Support/Claude/claude-code/2.1.0/claude\"",
+        memoryBytes: 180_000_000
+    )
+    let claudeCloneDevProc = RawProcessInfo(
+        pid: 6103,
+        ppid: 1,
+        pgid: 6103,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/claude-clone",
+        commandLine: "node /Users/dev/claude-clone/server.js",
+        memoryBytes: 140_000_000
+    )
+    let postgresProc = RawProcessInfo(
+        pid: 6104,
+        ppid: 1,
+        pgid: 6104,
+        uid: 501,
+        name: "postgres",
+        executablePath: "/opt/homebrew/bin/postgres",
+        workingDirectory: "/opt/homebrew/var/postgres",
+        memoryBytes: 120_000_000
+    )
+    let figmaProc = RawProcessInfo(
+        pid: 6105,
+        ppid: 1,
+        pgid: 6105,
+        uid: 501,
+        name: "Figma",
+        executablePath: "/Applications/Figma.app/Contents/MacOS/Figma",
+        workingDirectory: "/",
+        memoryBytes: 400_000_000
+    )
+    probe.listenerSamples = [
+        RawPortSample(port: 4310, process: codexProc, cpuPercent: 3.0),
+        RawPortSample(port: 62680, process: claudeHelperProc, cpuPercent: 2.0),
+        RawPortSample(port: 3000, process: claudeCloneDevProc, cpuPercent: 1.5),
+        RawPortSample(port: 5432, process: postgresProc, cpuPercent: 1.0),
+        RawPortSample(port: 44950, process: figmaProc, cpuPercent: 1.0)
+    ]
+    probe.allProcessSamples = probe.listenerSamples.map {
+        RawProcessSample(process: $0.process, cpuPercent: $0.cpuPercent)
+    }
+
+    let store = RuntimeStore(
+        preferencesStore: InMemoryConsolePrefsStore(),
+        portProbe: probe,
+        processLogService: ProcessLogService(portProbe: probe),
+        currentUIDProvider: { 501 }
+    )
+    _ = store.createSavedProject(
+        name: "My SaaS",
+        processes: [SavedProjectProcess(name: "api", command: "npm start", workingDirectory: "/Users/dev/api", port: 4000)]
+    )
+    store.setConsoleWindowOpen(true)
+
+    let ollamaService = ComposeServiceInstance(
+        containerID: "ai-ollama-1",
+        serviceName: "llm",
+        imageName: "ollama/ollama:latest",
+        state: "running",
+        publishedPorts: [11434]
+    )
+    let exitedAIService = ComposeServiceInstance(
+        containerID: "ai-vllm-exited",
+        serviceName: "vllm",
+        imageName: "vllm/vllm-openai:latest",
+        state: "exited",
+        publishedPorts: []
+    )
+    let nginxService = ComposeServiceInstance(
+        containerID: "web-nginx-1",
+        serviceName: "nginx",
+        imageName: "nginx:alpine",
+        state: "running",
+        publishedPorts: [8080]
+    )
+    let aiStack = ComposeStack(
+        projectName: "ai-stack",
+        workingDirectory: "/Users/dev/ai-stack",
+        status: .partial,
+        services: [ollamaService, exitedAIService, nginxService]
+    )
+    let qdrantStandalone = ConsoleSidebarContainerItem(
+        containerID: "db-qdrant-1",
+        projectName: "Standalone",
+        serviceName: "qdrant",
+        imageName: "qdrant/qdrant:latest",
+        state: "running",
+        publishedPorts: [6333],
+        workingDirectory: ""
+    )
+
+    await store.applyComposeSnapshot(
+        stacks: [aiStack],
+        ports: [
+            ListeningPort(
+                id: "compose:11434:ai-ollama-1",
+                port: 11434,
+                pid: 0,
+                processName: "llm (compose)",
+                tier: .unattachedDev,
+                source: .composeService,
+                composeProjectName: "ai-stack",
+                composeServiceName: "llm",
+                containerImageName: "ollama/ollama:latest"
+            )
+        ],
+        standaloneContainers: [qdrantStandalone],
+        daemonOnline: true
+    )
+
+    // 1. AI tab omits Saved Projects, lists host AI agents + running Docker AI containers, excludes Dev/DB/Docker/Other and exited AI containers
+    store.consoleTab = .aiAgents
+    #expect(store.consoleSavedProjects.isEmpty)
+    #expect(Set(store.filteredConsoleProcesses.map(\.pid)) == [6101, 6102])
+    #expect(store.filteredConsoleContainers.map(\.containerID) == ["ai-ollama-1"])
+
+    store.consoleSearchQuery = "ollama"
+    #expect(store.filteredConsoleProcesses.isEmpty)
+    #expect(store.filteredConsoleContainers.map(\.containerID) == ["ai-ollama-1"])
+    store.consoleSearchQuery = ""
+
+    // 2. Docker tab excludes AI containers (running and stopped), keeping nginx only
+    store.consoleTab = .docker
+    #expect(store.filteredConsoleContainers.map(\.containerID) == ["web-nginx-1"])
+
+    // 3. DB tab keeps qdrant
+    store.consoleTab = .databases
+    #expect(store.filteredConsoleContainers.map(\.containerID) == ["db-qdrant-1"])
+
+    // 4. Dev tab keeps node in claude-clone dir and Saved Projects
+    store.consoleTab = .dev
+    #expect(store.consoleSavedProjects.count == 1)
+    #expect(store.filteredConsoleProcesses.map(\.pid) == [6103])
+
+    // 5. Deep-link navigation aligns Console tab to .aiAgents for host AI ports, Docker AI containers, and stopped AI history rows
+    let claudePort = ListeningPort(
+        port: 62680,
+        pid: 6102,
+        processName: "disclaimer",
+        executablePath: "/Applications/Claude.app/Contents/Helpers/disclaimer",
+        workingDirectory: "/Users/dev/web",
+        rootCommand: claudeHelperProc.commandLine,
+        tier: .workspaceOwned
+    )
+    store.openConsole(for: claudePort)
+    #expect(store.consoleTab == .aiAgents)
+    #expect(store.selectedConsoleTarget == .hostProcess(pid: 6102))
+
+    store.consoleTab = .dev
+    store.openConsole(for: aiStack, service: ollamaService)
+    #expect(store.consoleTab == .aiAgents)
+    #expect(store.selectedConsoleTarget == .container(containerID: "ai-ollama-1", projectName: "ai-stack", serviceName: "llm"))
+
+    let stoppedHostAIRow = HistoryRowProjection(
+        id: "stopped-host-ai",
+        port: 4310,
+        processName: "codex",
+        command: "codex --port 4310",
+        workingDirectory: "/Users/dev/web",
+        isDocker: false,
+        isRunning: false,
+        lastSeenAt: Date(),
+        livePort: nil,
+        supervisedProcess: nil,
+        historyItem: nil
+    )
+    store.consoleTab = .dev
+    store.openConsole(forHistoryRow: stoppedHostAIRow)
+    #expect(store.consoleTab == .aiAgents)
+
+    let stoppedDockerAIRow = HistoryRowProjection(
+        id: "stopped-docker-ai",
+        port: 3005,
+        processName: "open-webui (compose)",
+        command: nil,
+        workingDirectory: "/Users/dev/ai-stack",
+        isDocker: true,
+        isRunning: false,
+        lastSeenAt: Date(),
+        livePort: nil,
+        supervisedProcess: nil,
+        historyItem: nil
+    )
+    store.consoleTab = .docker
+    store.openConsole(forHistoryRow: stoppedDockerAIRow)
+    #expect(store.consoleTab == .aiAgents)
+}

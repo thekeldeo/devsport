@@ -1468,3 +1468,206 @@ import Testing
         ) == "./run-local.sh rest-api"
     )
 }
+
+@Test func portClassifierRoutesAIAgentsMCPServersAndLocalLLMsWithDatabasePrecedence() {
+    let webWorktree = WorktreeEntry(path: "/Users/dev/web-app", branch: "main", isMainWorktree: true)
+    let webRepo = WorkspaceRepo(rootPath: "/Users/dev/web-app", worktrees: [webWorktree])
+    let webMatch = WorkspaceMatch(repo: webRepo, worktree: webWorktree)
+
+    let claudeNamedWorktree = WorktreeEntry(path: "/Users/dev/claude-clone", branch: "main", isMainWorktree: true)
+    let claudeNamedRepo = WorkspaceRepo(rootPath: "/Users/dev/claude-clone", worktrees: [claudeNamedWorktree])
+    let claudeNamedMatch = WorkspaceMatch(repo: claudeNamedRepo, worktree: claudeNamedWorktree)
+
+    // 1. Claude disclaimer wrapper in a watched workspace -> .aiAgents (ListeningPort and SystemProcess)
+    let claudeCommand = "/Applications/Claude.app/Contents/Helpers/disclaimer --pgroup -- \"/Users/dev/Library/Application Support/Claude/claude-code/2.1.0/claude\""
+    let claudePort = ListeningPort(
+        port: 62680,
+        pid: 7001,
+        processName: "disclaimer",
+        executablePath: "/Applications/Claude.app/Contents/Helpers/disclaimer",
+        workingDirectory: "/Users/dev/web-app",
+        rootCommand: claudeCommand,
+        rootWorkingDirectory: "/Users/dev/web-app",
+        tier: .workspaceOwned,
+        workspaceID: webWorktree.id,
+        repoID: webRepo.id
+    )
+    #expect(PortClassifier.tab(for: claudePort) == .aiAgents)
+
+    let claudeProc = SystemProcess(
+        pid: 7001,
+        name: "disclaimer",
+        executablePath: "/Applications/Claude.app/Contents/Helpers/disclaimer",
+        commandLine: claudeCommand,
+        workingDirectory: "/Users/dev/web-app",
+        listeningPorts: [62680]
+    )
+    #expect(
+        PortClassifier.tab(
+            for: claudeProc,
+            hostPortsByPID: [7001: [claudePort]],
+            workspaceMatch: webMatch
+        ) == .aiAgents
+    )
+
+    // Non-AI disclaimer helper from an unrelated app stays .other
+    let unrelatedDisclaimer = ListeningPort(
+        port: 62681,
+        pid: 7002,
+        processName: "disclaimer",
+        executablePath: "/Applications/OtherApp.app/Contents/Helpers/disclaimer",
+        rootCommand: "/Applications/OtherApp.app/Contents/Helpers/disclaimer --pgroup -- /Applications/OtherApp.app/Contents/MacOS/helper",
+        tier: .systemNoise
+    )
+    #expect(PortClassifier.tab(for: unrelatedDisclaimer) == .other)
+
+    // 2. CLI/desktop AI agents, MCP servers, and local LLM host runtimes -> .aiAgents
+    let hostAIExamples: [(name: String, execPath: String?, cmd: String?, tier: PortTier)] = [
+        ("codex", "/opt/homebrew/bin/codex", "codex --port 4310", .workspaceOwned),
+        ("gemini", "/opt/homebrew/bin/gemini", "gemini", .unattachedDev),
+        ("opencode", "/Users/dev/.opencode/bin/opencode", "opencode serve", .workspaceOwned),
+        ("aider", "/opt/homebrew/bin/aider", "aider --browser", .workspaceOwned),
+        ("goose", "/opt/homebrew/bin/goose", "goose session", .workspaceOwned),
+        ("cursor-agent", "/Applications/Cursor.app/Contents/Resources/app/bin/cursor-agent", "cursor-agent", .systemNoise),
+        ("copilot-language-server", "/usr/local/bin/copilot-language-server", "copilot-language-server --stdio", .systemNoise),
+        ("language_server_macos_arm", "/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_arm", "language_server_macos_arm", .systemNoise),
+        ("node", "/opt/homebrew/bin/node", "npx -y @modelcontextprotocol/server-filesystem /Users/dev/docs", .workspaceOwned),
+        ("python3", "/opt/homebrew/bin/python3", "uvx mcp-server-fetch", .unattachedDev),
+        ("python3", "/opt/homebrew/bin/python3", "python3 -m mlx_lm.server --port 8080", .systemNoise),
+        ("python3", "/opt/homebrew/bin/python3", "python3 -m vllm.entrypoints.openai.api_server --port 8000", .systemNoise),
+        ("ollama", "/usr/local/bin/ollama", "ollama serve", .systemNoise),
+        ("llama-server", "/opt/homebrew/bin/llama-server", "llama-server -m model.gguf", .systemNoise),
+        ("lmstudio", "/Applications/LM Studio.app/Contents/MacOS/LM Studio", nil, .systemNoise),
+        ("litellm", "/Users/dev/.local/bin/litellm", "litellm --port 4000", .unattachedDev)
+    ]
+
+    for (idx, example) in hostAIExamples.enumerated() {
+        let port = ListeningPort(
+            port: UInt16(11000 + idx),
+            pid: Int32(7100 + idx),
+            processName: example.name,
+            executablePath: example.execPath,
+            rootCommand: example.cmd,
+            tier: example.tier
+        )
+        #expect(PortClassifier.tab(for: port) == .aiAgents)
+
+        let proc = SystemProcess(
+            pid: Int32(7100 + idx),
+            name: example.name,
+            executablePath: example.execPath,
+            commandLine: example.cmd,
+            listeningPorts: [port.port]
+        )
+        #expect(
+            PortClassifier.tab(
+                for: proc,
+                hostPortsByPID: [proc.pid: [port]],
+                workspaceMatch: example.tier == .workspaceOwned ? webMatch : nil
+            ) == .aiAgents
+        )
+    }
+
+    // 3. Docker AI containers -> .aiAgents, while DB containers stay .databases and proxies stay .docker
+    let ollamaDocker = ListeningPort(
+        id: "compose:11434:ai-ollama",
+        port: 11434,
+        pid: 0,
+        processName: "llm (compose)",
+        tier: .unattachedDev,
+        source: .composeService,
+        composeProjectName: "ai-stack",
+        composeServiceName: "llm",
+        containerImageName: "ollama/ollama:latest"
+    )
+    #expect(PortClassifier.tab(for: ollamaDocker) == .aiAgents)
+
+    let openWebUIDocker = ListeningPort(
+        id: "compose:3005:ai-webui",
+        port: 3005,
+        pid: 0,
+        processName: "open-webui (compose)",
+        tier: .unattachedDev,
+        source: .composeService,
+        composeProjectName: "ai-stack",
+        composeServiceName: "open-webui",
+        containerImageName: "ghcr.io/open-webui/open-webui:main"
+    )
+    #expect(PortClassifier.tab(for: openWebUIDocker) == .aiAgents)
+    #expect(PortClassifier.isAIAgentContainer(serviceName: "mcp-proxy-1", imageName: "custom/proxy:1.0", publishedPorts: []))
+    #expect(PortClassifier.isAIAgentContainer(serviceName: "inference", imageName: "vllm/vllm-openai:v0.6", publishedPorts: []))
+
+    // Database precedence over AI
+    let qdrantHostPort = ListeningPort(
+        port: 6333,
+        pid: 7201,
+        processName: "qdrant",
+        executablePath: "/opt/homebrew/bin/qdrant",
+        tier: .unattachedDev
+    )
+    #expect(PortClassifier.tab(for: qdrantHostPort) == .databases)
+    #expect(!PortClassifier.isAIAgentPort(qdrantHostPort))
+
+    let qdrantDockerPort = ListeningPort(
+        id: "compose:6333:ai-vector",
+        port: 6333,
+        pid: 0,
+        processName: "vector-db (compose)",
+        tier: .unattachedDev,
+        source: .composeService,
+        composeProjectName: "ai-stack",
+        composeServiceName: "qdrant",
+        containerImageName: "qdrant/qdrant:latest"
+    )
+    #expect(PortClassifier.tab(for: qdrantDockerPort) == .databases)
+    #expect(!PortClassifier.isAIAgentPort(qdrantDockerPort))
+
+    // Container runtime proxy on 11434 still routes to .docker
+    let dockerProxyOn11434 = ListeningPort(
+        port: 11434,
+        pid: 7202,
+        processName: "com.docker.backend",
+        executablePath: "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
+        tier: .systemNoise
+    )
+    #expect(PortClassifier.tab(for: dockerProxyOn11434) == .docker)
+
+    // 4. Non-AI dev servers in AI-named workspace directories stay in .dev
+    let nodeInClaudeDir = ListeningPort(
+        port: 3000,
+        pid: 7301,
+        processName: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/claude-clone",
+        rootCommand: "node /Users/dev/claude-clone/server.js",
+        rootWorkingDirectory: "/Users/dev/claude-clone",
+        tier: .workspaceOwned,
+        workspaceID: claudeNamedWorktree.id,
+        repoID: claudeNamedRepo.id
+    )
+    #expect(PortClassifier.tab(for: nodeInClaudeDir) == .dev)
+
+    let viteInCodexDir = SystemProcess(
+        pid: 7302,
+        name: "vite",
+        executablePath: "/opt/homebrew/bin/vite",
+        commandLine: "vite --port 5173",
+        workingDirectory: "/Users/dev/codex-api",
+        listeningPorts: [5173]
+    )
+    #expect(PortClassifier.tab(for: viteInCodexDir, hostPortsByPID: [:], workspaceMatch: claudeNamedMatch) == .dev)
+
+    let nodeInClaudeCodeDir = ListeningPort(
+        port: 3002,
+        pid: 7303,
+        processName: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: "/Users/dev/claude-code",
+        rootCommand: "node /Users/dev/claude-code/server.js",
+        rootWorkingDirectory: "/Users/dev/claude-code",
+        tier: .workspaceOwned,
+        workspaceID: claudeNamedWorktree.id,
+        repoID: claudeNamedRepo.id
+    )
+    #expect(PortClassifier.tab(for: nodeInClaudeCodeDir) == .dev)
+}

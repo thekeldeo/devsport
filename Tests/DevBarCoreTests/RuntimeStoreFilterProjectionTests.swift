@@ -176,9 +176,9 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
 
     await store.applyComposeSnapshot(stacks: [composeStack], ports: [composeDBPort, composeWebPort], daemonOnline: true)
 
-    // 1. Default tab is .dev and history feature flag is disabled
+    // 1. Default tab is .dev, history is enabled by default, and menubar only shows active items
     #expect(store.selectedPopoverTab == .dev)
-    #expect(store.featureFlags.isProcessHistoryEnabled == false)
+    #expect(store.featureFlags.isProcessHistoryEnabled == true)
 
     let devProj = store.popoverProjection
     #expect(devProj.savedProjects.count == 1)
@@ -305,27 +305,280 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
     )
     await store.refreshNow()
 
-    // Dev tab includes live :3001 and stopped :4000
-    #expect(store.popoverProjection.historyItems.map(\.port) == [3001, 4000])
-    #expect(store.popoverProjection.historyItems.map(\.isRunning) == [true, false])
-
-    // DB tab includes stopped Docker DB :6379 and stopped host DB :5432
-    store.selectedPopoverTab = .databases
-    #expect(store.popoverProjection.historyItems.map(\.port) == [6379, 5432])
-    #expect(store.popoverProjection.historyItems.map(\.isRunning) == [false, false])
-
-    // Docker tab includes stopped non-DB Docker history :8080
-    store.selectedPopoverTab = .docker
-    #expect(store.popoverProjection.historyItems.map(\.port) == [8080])
-    #expect(store.popoverProjection.historyItems.map(\.isRunning) == [false])
-
-    // Running only hides stopped history rows across tabs while keeping Saved Projects in Dev
-    store.showRunningOnly = true
-    #expect(store.popoverProjection.historyItems.isEmpty)
-    store.selectedPopoverTab = .databases
-    #expect(store.popoverProjection.historyItems.isEmpty)
-
-    store.selectedPopoverTab = .dev
-    #expect(store.popoverProjection.savedProjects.count == 1)
+    // Menubar popover only displays active ports, never stopped history
     #expect(store.popoverProjection.historyItems.map(\.port) == [3001])
+    #expect(store.popoverProjection.historyItems.map(\.isRunning) == [true])
+
+    store.selectedPopoverTab = .databases
+    #expect(store.popoverProjection.historyItems.isEmpty)
+
+    store.selectedPopoverTab = .docker
+    #expect(store.popoverProjection.historyItems.isEmpty)
+
+    // Console app displays stopped history per tab, collapsed by default
+    #expect(store.isConsoleHistoryExpanded(for: .dev, queryActive: false, hasMatches: true) == false)
+    #expect(store.isConsoleHistoryExpanded(for: .dev, queryActive: true, hasMatches: true) == true)
+    store.toggleConsoleHistoryExpanded(for: .dev)
+    #expect(store.isConsoleHistoryExpanded(for: .dev, queryActive: false, hasMatches: true) == true)
+
+    store.consoleTab = .dev
+    #expect(store.consoleHistoryItems.map(\.port) == [4000])
+    #expect(store.consoleHistoryItems.allSatisfy { !$0.isRunning })
+
+    store.consoleTab = .databases
+    #expect(store.consoleHistoryItems.map(\.port) == [6379, 5432])
+    #expect(store.consoleHistoryItems.allSatisfy { !$0.isRunning })
+
+    store.consoleTab = .docker
+    #expect(store.consoleHistoryItems.map(\.port) == [8080])
+    #expect(store.consoleHistoryItems.allSatisfy { !$0.isRunning })
+
+    // Console search filters stopped history
+    store.consoleTab = .databases
+    store.consoleSearchQuery = "redis"
+    #expect(store.consoleHistoryItems.map(\.port) == [6379])
+    store.consoleSearchQuery = ""
+}
+
+@MainActor
+@Test func runtimeStoreKeepsOfflineDockerStacksInConsoleOnlyAndActiveOnlyInPopover() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-offline-docker-\(UUID().uuidString)", isDirectory: true)
+    let repoDir = tempBase.appendingPathComponent("infra-repo", isDirectory: true)
+    try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let gitInit = Process()
+    gitInit.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    gitInit.currentDirectoryURL = repoDir
+    gitInit.arguments = ["init", "-b", "main"]
+    gitInit.standardOutput = Pipe()
+    gitInit.standardError = Pipe()
+    try gitInit.run()
+    gitInit.waitUntilExit()
+    #expect(gitInit.terminationStatus == 0)
+
+    let manifestPath = repoDir.appendingPathComponent("docker-compose.yml").path
+    try "services:\n  web:\n    image: nginx\n".write(toFile: manifestPath, atomically: true, encoding: .utf8)
+
+    let repoIndex = WorkspaceRepoIndex()
+    await repoIndex.configureWatchedRoots([tempBase.path])
+
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let store = RuntimeStore(
+        preferencesStore: prefsStore,
+        repoIndex: repoIndex,
+        portProbe: StubFilterPortProbe(listenerSamples: [])
+    )
+    await store.refreshNow()
+
+    // 1. When Docker daemon is offline, menubar hides offline stacks while console shows them in Offline (collapsed by default)
+    await store.applyComposeSnapshot(stacks: [], ports: [], daemonOnline: false)
+
+    store.selectedPopoverTab = .docker
+    #expect(store.popoverProjection.composeStacks.isEmpty)
+    #expect(store.popoverProjection.isEmpty)
+
+    store.consoleTab = .docker
+    #expect(store.consoleOfflineComposeStacks.map(\.projectName) == ["infra-repo"])
+    #expect(store.consoleOfflineComposeStacks.first?.status == .daemonOffline)
+    #expect(store.isConsoleHistoryExpanded(for: .docker, queryActive: false, hasMatches: true) == false)
+
+    // Non-Docker console tabs do not show offline compose stacks
+    store.consoleTab = .dev
+    #expect(store.consoleOfflineComposeStacks.isEmpty)
+
+    // 2. When Docker daemon is online and stack is stopped, still hidden from menubar and shown in console Offline
+    await store.applyComposeSnapshot(stacks: [], ports: [], daemonOnline: true)
+    store.selectedPopoverTab = .docker
+    #expect(store.popoverProjection.composeStacks.isEmpty)
+    store.consoleTab = .docker
+    #expect(store.consoleOfflineComposeStacks.map(\.projectName) == ["infra-repo"])
+    #expect(store.consoleOfflineComposeStacks.first?.status == .stopped)
+
+    // Search filters offline compose stacks in console
+    store.consoleSearchQuery = "infra"
+    #expect(store.consoleOfflineComposeStacks.map(\.projectName) == ["infra-repo"])
+    store.consoleSearchQuery = "nonexistent"
+    #expect(store.consoleOfflineComposeStacks.isEmpty)
+    store.consoleSearchQuery = ""
+
+    // 3. When stack is running, menubar shows it and console Offline no longer lists it
+    let runningStack = ComposeStack(
+        projectName: "infra-repo",
+        workingDirectory: repoDir.path,
+        manifestPath: manifestPath,
+        status: .running,
+        services: [
+            ComposeServiceInstance(containerID: "c-1", serviceName: "web", state: "running", publishedPorts: [8080])
+        ]
+    )
+    await store.applyComposeSnapshot(stacks: [runningStack], ports: [], daemonOnline: true)
+    store.selectedPopoverTab = .docker
+    #expect(store.popoverProjection.composeStacks.map(\.projectName) == ["infra-repo"])
+    store.consoleTab = .docker
+    #expect(store.consoleOfflineComposeStacks.isEmpty)
+}
+
+@MainActor
+@Test func runtimeStorePopoverAIAgentsTabProjectionSearchScopingAndStoppedHistory() async throws {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("devbar-filter-ai-\(UUID().uuidString)", isDirectory: true)
+    let webDir = tempBase.appendingPathComponent("web", isDirectory: true)
+    let claudeCloneDir = tempBase.appendingPathComponent("claude-clone", isDirectory: true)
+    let otherDir = tempBase.appendingPathComponent("other", isDirectory: true)
+    try FileManager.default.createDirectory(at: webDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: claudeCloneDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let savedWeb = SavedProjectProcess(name: "web", command: "pnpm dev", workingDirectory: webDir.path, port: 5173)
+    let savedProject = SavedProject(name: "My SaaS", processes: [savedWeb])
+
+    let stoppedHostAIHistory = PortHistoryItem(
+        port: 4310,
+        processName: "codex",
+        command: "codex --port 4310",
+        workingDirectory: webDir.path,
+        isDocker: false,
+        firstSeenAt: Date(timeIntervalSince1970: 1_700_000_010),
+        lastSeenAt: Date(timeIntervalSince1970: 1_700_000_060)
+    )
+    let stoppedDockerAIHistory = PortHistoryItem(
+        port: 3009,
+        processName: "open-webui (compose)",
+        command: nil,
+        workingDirectory: otherDir.path,
+        isDocker: true,
+        firstSeenAt: Date(timeIntervalSince1970: 1_700_000_020),
+        lastSeenAt: Date(timeIntervalSince1970: 1_700_000_070)
+    )
+    try prefsStore.save(
+        AppPreferences(
+            savedProjects: [savedProject],
+            portHistory: [stoppedHostAIHistory, stoppedDockerAIHistory]
+        )
+    )
+
+    let claudeHelperProc = RawProcessInfo(
+        pid: 201,
+        ppid: 1,
+        pgid: 201,
+        uid: 501,
+        name: "disclaimer",
+        executablePath: "/Applications/Claude.app/Contents/Helpers/disclaimer",
+        workingDirectory: webDir.path,
+        commandLine: "/Applications/Claude.app/Contents/Helpers/disclaimer --pgroup -- \"/Users/dev/Library/Application Support/Claude/claude-code/2.1.0/claude\""
+    )
+    let ollamaHostProc = RawProcessInfo(
+        pid: 202,
+        ppid: 1,
+        pgid: 202,
+        uid: 501,
+        name: "ollama",
+        executablePath: "/usr/local/bin/ollama",
+        workingDirectory: "/",
+        commandLine: "ollama serve"
+    )
+    let workspaceDevProc = RawProcessInfo(
+        pid: 203,
+        ppid: 1,
+        pgid: 203,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: webDir.path,
+        commandLine: "npm run dev"
+    )
+    let claudeCloneDevProc = RawProcessInfo(
+        pid: 204,
+        ppid: 1,
+        pgid: 204,
+        uid: 501,
+        name: "node",
+        executablePath: "/opt/homebrew/bin/node",
+        workingDirectory: claudeCloneDir.path,
+        commandLine: "node \(claudeCloneDir.path)/server.js"
+    )
+
+    let probe = StubFilterPortProbe(listenerSamples: [
+        RawPortSample(port: 62680, process: claudeHelperProc, cpuPercent: 1.5),
+        RawPortSample(port: 11434, process: ollamaHostProc, cpuPercent: 4.0),
+        RawPortSample(port: 3000, process: workspaceDevProc, cpuPercent: 2.0),
+        RawPortSample(port: 3002, process: claudeCloneDevProc, cpuPercent: 1.0)
+    ])
+
+    let store = RuntimeStore(
+        featureFlags: DevBarFeatureFlags(isProcessHistoryEnabled: true),
+        preferencesStore: prefsStore,
+        portProbe: probe,
+        dateProvider: { Date(timeIntervalSince1970: 1_700_000_200) }
+    )
+
+    let composeAIDockerPort = ListeningPort(
+        id: "compose:3005:c-ai:open-webui",
+        port: 3005,
+        pid: 0,
+        processName: "open-webui (compose)",
+        workingDirectory: otherDir.path,
+        rootWorkingDirectory: otherDir.path,
+        tier: .unattachedDev,
+        source: .composeService,
+        composeProjectName: "ai-stack",
+        composeServiceName: "open-webui",
+        containerImageName: "ghcr.io/open-webui/open-webui:main",
+        isRestartable: false
+    )
+    let composeDBPort = ListeningPort(
+        id: "compose:5432:c-db:postgres",
+        port: 5432,
+        pid: 0,
+        processName: "postgres (compose)",
+        workingDirectory: otherDir.path,
+        rootWorkingDirectory: otherDir.path,
+        tier: .unattachedDev,
+        source: .composeService,
+        composeProjectName: "ai-stack",
+        composeServiceName: "postgres",
+        containerImageName: "postgres:16-alpine",
+        isRestartable: false
+    )
+    let composeStack = ComposeStack(
+        projectName: "ai-stack",
+        workingDirectory: otherDir.path,
+        status: .running,
+        services: [
+            ComposeServiceInstance(containerID: "c-ai", serviceName: "open-webui", imageName: "ghcr.io/open-webui/open-webui:main", state: "running", publishedPorts: [3005]),
+            ComposeServiceInstance(containerID: "c-db", serviceName: "postgres", imageName: "postgres:16-alpine", state: "running", publishedPorts: [5432])
+        ]
+    )
+    await store.applyComposeSnapshot(stacks: [composeStack], ports: [composeAIDockerPort, composeDBPort], daemonOnline: true)
+
+    // Dev tab keeps Saved Projects and non-AI dev ports (:3000, :3002), excluding AI ports
+    #expect(store.selectedPopoverTab == .dev)
+    #expect(store.popoverProjection.savedProjects.count == 1)
+    #expect(Set(store.popoverProjection.historyItems.map(\.port)) == [3000, 3002])
+
+    // AI tab omits Saved Projects and Compose stacks, shows active host AI (:62680, :11434) and Docker AI (:3005) in menubar
+    store.selectedPopoverTab = .aiAgents
+    let aiProj = store.popoverProjection
+    #expect(aiProj.savedProjects.isEmpty)
+    #expect(aiProj.composeStacks.isEmpty)
+    #expect(Set(aiProj.historyItems.map(\.port)) == [3005, 11434, 62680])
+    #expect(aiProj.historyItems.allSatisfy { $0.isRunning })
+
+    // Stopped AI history (:4310, :3009) appears in the Console app AI tab
+    store.consoleTab = .aiAgents
+    #expect(Set(store.consoleHistoryItems.map(\.port)) == [3009, 4310])
+    #expect(store.consoleHistoryItems.allSatisfy { !$0.isRunning })
+
+    // Search scoping inside AI tab does not leak Dev or DB items
+    store.searchQuery = "ollama"
+    #expect(store.popoverProjection.historyItems.map(\.port) == [11434])
+    store.searchQuery = "3000"
+    #expect(store.popoverProjection.historyItems.isEmpty)
+    store.searchQuery = "5432"
+    #expect(store.popoverProjection.historyItems.isEmpty)
+    store.searchQuery = ""
 }

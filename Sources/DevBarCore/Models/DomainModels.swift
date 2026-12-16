@@ -3,6 +3,7 @@ import Foundation
 public enum RuntimeTab: String, CaseIterable, Equatable, Hashable, Sendable {
     case dev
     case databases
+    case aiAgents
     case docker
     case other
 
@@ -10,6 +11,7 @@ public enum RuntimeTab: String, CaseIterable, Equatable, Hashable, Sendable {
         switch self {
         case .dev: return "Dev"
         case .databases: return "DB"
+        case .aiAgents: return "AI"
         case .docker: return "Docker"
         case .other: return "Other"
         }
@@ -19,6 +21,7 @@ public enum RuntimeTab: String, CaseIterable, Equatable, Hashable, Sendable {
         switch self {
         case .dev: return "terminal"
         case .databases: return "cylinder.split.1x2"
+        case .aiAgents: return "sparkles"
         case .docker: return "shippingbox"
         case .other: return "macwindow"
         }
@@ -30,7 +33,7 @@ public struct DevBarFeatureFlags: Equatable, Sendable {
 
     public static let `default` = DevBarFeatureFlags()
 
-    public init(isProcessHistoryEnabled: Bool = false) {
+    public init(isProcessHistoryEnabled: Bool = true) {
         self.isProcessHistoryEnabled = isProcessHistoryEnabled
     }
 }

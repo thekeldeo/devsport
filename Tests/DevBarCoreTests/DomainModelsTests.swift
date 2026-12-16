@@ -220,10 +220,12 @@ import Testing
     #expect(reloaded.savedProcessAttachmentHints == [procAPI.id.uuidString: hint])
 }
 
-@Test func runtimeTabMetadataAndOrderingIncludeDatabases() {
-    #expect(RuntimeTab.allCases == [.dev, .databases, .docker, .other])
+@Test func runtimeTabMetadataAndOrderingIncludeDatabasesAndAIAgents() {
+    #expect(RuntimeTab.allCases == [.dev, .databases, .aiAgents, .docker, .other])
     #expect(RuntimeTab.databases.displayName == "DB")
     #expect(RuntimeTab.databases.systemImage == "cylinder.split.1x2")
+    #expect(RuntimeTab.aiAgents.displayName == "AI")
+    #expect(RuntimeTab.aiAgents.systemImage == "sparkles")
 }
 
 @Test func drawerLineIdentitySurvivesRollover() {

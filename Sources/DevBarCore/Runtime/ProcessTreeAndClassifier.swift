@@ -792,7 +792,7 @@ public enum ProcessTreeResolver {
         return parts.joined(separator: " ")
     }
 
-    private static func isEnvAssignmentToken(_ token: String) -> Bool {
+    static func isEnvAssignmentToken(_ token: String) -> Bool {
         guard let eqIndex = token.firstIndex(of: "="), eqIndex > token.startIndex else {
             return false
         }
@@ -809,7 +809,7 @@ public enum ProcessTreeResolver {
         return base.isEmpty ? nil : base
     }
 
-    private static func tokenize(_ text: String) -> [String] {
+    static func tokenize(_ text: String) -> [String] {
         var result: [String] = []
         var cursor = text.startIndex
         while let tok = nextToken(in: text, from: cursor) {
@@ -1325,6 +1325,130 @@ public enum PortClassifier {
         6333, 6334, 7700, 8086, 2379
     ]
 
+    private static let hostAIAgentNames: Set<String> = [
+        "claude",
+        "claude-code",
+        "codex",
+        "codex-cli",
+        "codex-app-server",
+        "gemini",
+        "gemini-cli",
+        "opencode",
+        "aider",
+        "goose",
+        "goosed",
+        "cursor-agent",
+        "cursor-server",
+        "copilot-agent",
+        "copilot-language-server",
+        "ollama",
+        "llama-server",
+        "llama-cli",
+        "lms",
+        "lmstudio",
+        "litellm",
+        "vllm",
+        "local-ai",
+        "openclaw",
+        "openhands",
+        "fastmcp",
+        "mcp-proxy",
+        "mcp-remote",
+        "supergateway",
+        "kiro",
+        "droid",
+        "amp",
+        "codeium_language_server",
+        "mcp-server",
+        "mlx_lm.server",
+        "open-webui"
+    ]
+
+    private static let hostAIAgentBinaryPrefixes: [String] = [
+        "language_server_macos",
+        "mcp-server-",
+        "mcp_server_"
+    ]
+
+    private static let hostAIAgentBundlePathMarkers: [String] = [
+        "/applications/claude.app/",
+        "/application support/claude/",
+        "/applications/codex.app/",
+        "/applications/cursor.app/",
+        "/applications/windsurf.app/",
+        "/applications/antigravity.app/",
+        "/applications/lm studio.app/",
+        "/applications/jan.app/",
+        "/applications/kiro.app/"
+    ]
+
+    private static let hostAIAgentPackageMarkers: [String] = [
+        "@anthropic-ai/claude-code",
+        "@openai/codex",
+        "@google/gemini-cli",
+        "@github/copilot",
+        "@modelcontextprotocol/",
+        "@sourcegraph/amp",
+        "@opencode-ai/",
+        "@kilocode/",
+        "claude-code",
+        "mcp-server",
+        "fastmcp",
+        "mlx_lm.server",
+        "vllm.entrypoints",
+        "open-webui",
+        "openhands"
+    ]
+
+    private static let aiAgentLauncherNames: Set<String> = [
+        "node",
+        "nodejs",
+        "npx",
+        "bun",
+        "bunx",
+        "pnpm",
+        "pnpx",
+        "yarn",
+        "npm",
+        "uv",
+        "uvx",
+        "python",
+        "python3"
+    ]
+
+    private static let dockerAIAgentServiceTokens: Set<String> = [
+        "ollama",
+        "open-webui",
+        "openwebui",
+        "vllm",
+        "litellm",
+        "localai",
+        "openhands",
+        "anythingllm",
+        "mcp",
+        "mcp-server",
+        "mcp-proxy"
+    ]
+
+    private static let dockerAIAgentImageTokens: Set<String> = [
+        "ollama",
+        "open-webui",
+        "openwebui",
+        "vllm",
+        "litellm",
+        "localai",
+        "openhands",
+        "anythingllm",
+        "librechat",
+        "lobechat",
+        "flowise",
+        "langflow"
+    ]
+
+    private static let unambiguousAIAgentPorts: Set<UInt16> = [
+        11434
+    ]
+
     private static let containerProxyMarkers: [String] = [
         "com.docker.backend",
         "vpnkit-bridge",
@@ -1434,9 +1558,96 @@ public enum PortClassifier {
         )
     }
 
+    public static func isHostAIAgentProcess(
+        name: String?,
+        executablePath: String?,
+        commandLine: String?
+    ) -> Bool {
+        if let execPath = executablePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !execPath.isEmpty {
+            if matchesHostAIAgentPath(execPath) {
+                return true
+            }
+            let base = ProcessTreeResolver.lastPathComponent(of: execPath).lowercased()
+            if matchesHostAIAgentBinaryName(base) {
+                return true
+            }
+        }
+        if let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            if matchesHostAIAgentBinaryName(name.lowercased()) {
+                return true
+            }
+        }
+        if let commandLine = commandLine?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !commandLine.isEmpty {
+            let normalized = ProcessTreeResolver.normalizeRunnerCommand(commandLine)
+            let tokens = ProcessTreeResolver.tokenize(normalized)
+            if matchesHostAIAgentCommandTokens(tokens) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isAIAgentContainer(
+        serviceName: String?,
+        imageName: String?,
+        publishedPorts: [UInt16] = []
+    ) -> Bool {
+        if publishedPorts.contains(where: { unambiguousAIAgentPorts.contains($0) }) {
+            return true
+        }
+        if let serviceName {
+            for token in aiContainerIdentifierTokens(serviceName) where dockerAIAgentServiceTokens.contains(token) {
+                return true
+            }
+        }
+        if let imageName {
+            let strippedImage = stripContainerImageRegistryAndTag(imageName)
+            for token in aiContainerIdentifierTokens(strippedImage) where dockerAIAgentImageTokens.contains(token) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isAIAgentPort(_ port: ListeningPort) -> Bool {
+        if port.source == .composeService {
+            if isDatabasePort(port) {
+                return false
+            }
+            return isAIAgentContainer(
+                serviceName: port.composeServiceName ?? port.processName,
+                imageName: port.containerImageName,
+                publishedPorts: [port.port]
+            )
+        }
+        if isDockerPort(port) {
+            return false
+        }
+        if isHostDatabaseProcess(
+            name: port.processName,
+            executablePath: port.executablePath,
+            commandLine: port.rootCommand
+        ) {
+            return false
+        }
+        return isHostAIAgentProcess(
+            name: port.processName,
+            executablePath: port.executablePath,
+            commandLine: port.rootCommand
+        )
+    }
+
     public static func tab(for port: ListeningPort) -> RuntimeTab {
         if port.source == .composeService {
-            return isDatabasePort(port) ? .databases : .docker
+            if isDatabasePort(port) {
+                return .databases
+            }
+            if isAIAgentPort(port) {
+                return .aiAgents
+            }
+            return .docker
         }
         if isDockerPort(port) {
             return .docker
@@ -1447,6 +1658,13 @@ public enum PortClassifier {
             commandLine: port.rootCommand
         ) {
             return .databases
+        }
+        if isHostAIAgentProcess(
+            name: port.processName,
+            executablePath: port.executablePath,
+            commandLine: port.rootCommand
+        ) {
+            return .aiAgents
         }
         if port.tier == .systemNoise {
             return .other
@@ -1475,6 +1693,14 @@ public enum PortClassifier {
                 commandLine: process.commandLine
             ) {
             return .databases
+        }
+        if pidPorts.contains(where: { tab(for: $0) == .aiAgents }) ||
+            isHostAIAgentProcess(
+                name: process.name,
+                executablePath: process.executablePath,
+                commandLine: process.commandLine
+            ) {
+            return .aiAgents
         }
         if process.isSupervised || pidPorts.contains(where: { tab(for: $0) == .dev }) {
             return .dev
@@ -1707,5 +1933,165 @@ public enum PortClassifier {
                 }
                 return trimmed
             }
+    }
+
+    private static func matchesHostAIAgentBinaryName(_ lowerName: String) -> Bool {
+        if hostAIAgentNames.contains(lowerName) {
+            return true
+        }
+        return hostAIAgentBinaryPrefixes.contains { lowerName.hasPrefix($0) }
+    }
+
+    private static func matchesHostAIAgentPath(_ path: String) -> Bool {
+        let lowerPath = path.lowercased()
+        return hostAIAgentBundlePathMarkers.contains { lowerPath.contains($0) }
+    }
+
+    private static func isAIAgentLauncher(_ lowerBase: String) -> Bool {
+        if aiAgentLauncherNames.contains(lowerBase) {
+            return true
+        }
+        for prefix in ["python3.", "python2.", "node"] {
+            if lowerBase.hasPrefix(prefix) {
+                let suffix = lowerBase.dropFirst(prefix.count)
+                if !suffix.isEmpty && suffix.allSatisfy({ $0.isNumber || $0 == "." || $0 == "-" }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func matchesHostAIAgentPackageToken(_ token: String) -> Bool {
+        let lower = token.lowercased()
+        guard !lower.isEmpty else { return false }
+        if lower.hasPrefix("@") {
+            return hostAIAgentPackageMarkers.contains { lower.contains($0) }
+        }
+        if lower.contains("/node_modules/")
+            || lower.contains("/site-packages/")
+            || lower.contains("/.venv/")
+            || lower.contains("/.npm/")
+            || lower.contains("/.cache/uv/") {
+            return hostAIAgentPackageMarkers.contains { lower.contains($0) }
+        }
+        if !lower.contains("/") {
+            return hostAIAgentPackageMarkers.contains { marker in
+                lower == marker
+                    || lower.hasPrefix(marker + "@")
+                    || lower.hasPrefix(marker + ".")
+                    || lower.hasPrefix(marker + "-")
+                    || lower.hasPrefix(marker + "_")
+            }
+        }
+        return false
+    }
+
+    private static func matchesHostAIAgentCommandTokens(_ tokens: [String]) -> Bool {
+        var idx = 0
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            let base = ProcessTreeResolver.lastPathComponent(of: tok).lowercased()
+            if ProcessTreeResolver.isEnvAssignmentToken(tok) || ["env", "exec", "command", "nohup"].contains(base) {
+                idx += 1
+                continue
+            }
+            if tok.hasPrefix("-") {
+                idx += 1
+                continue
+            }
+            break
+        }
+        guard idx < tokens.count else { return false }
+
+        let leading = tokens[idx]
+        let leadingBase = ProcessTreeResolver.lastPathComponent(of: leading).lowercased()
+
+        if matchesHostAIAgentPath(leading) || matchesHostAIAgentBinaryName(leadingBase) {
+            return true
+        }
+
+        // Unwrap `disclaimer ... -- <target> ...`
+        if leadingBase == "disclaimer",
+           let dashIndex = tokens[(idx + 1)...].firstIndex(of: "--"),
+           dashIndex + 1 < tokens.count {
+            return matchesHostAIAgentCommandTokens(Array(tokens[(dashIndex + 1)...]))
+        }
+
+        // Unwrap runtime / package launchers (`node`, `npx`, `bunx`, `uvx`, `python3`, ...)
+        if isAIAgentLauncher(leadingBase) {
+            let valueFlags: Set<String> = [
+                "-m", "-p", "--package", "--from", "--with",
+                "-c", "-C", "--prefix", "--directory", "--cwd", "--filter",
+                "--python", "-r", "--require", "--loader", "--import", "--user-agent"
+            ]
+            let inspectValueFlags: Set<String> = ["-m", "-p", "--package", "--from", "--with"]
+            let launcherSubcommands: Set<String> = ["exec", "dlx", "x", "run"]
+
+            var argIdx = idx + 1
+            while argIdx < tokens.count {
+                let arg = tokens[argIdx]
+                if arg == "--" {
+                    argIdx += 1
+                    continue
+                }
+                if arg.hasPrefix("-") {
+                    let flagName = arg.split(separator: "=", maxSplits: 1).first.map(String.init) ?? arg
+                    if arg.contains("="), inspectValueFlags.contains(flagName),
+                       let value = arg.split(separator: "=", maxSplits: 1).last.map(String.init),
+                       matchesHostAIAgentPackageToken(value) {
+                        return true
+                    }
+                    if !arg.contains("="), valueFlags.contains(arg), argIdx + 1 < tokens.count {
+                        let flagVal = tokens[argIdx + 1]
+                        if inspectValueFlags.contains(arg) && (
+                            matchesHostAIAgentPath(flagVal)
+                                || matchesHostAIAgentBinaryName(ProcessTreeResolver.lastPathComponent(of: flagVal).lowercased())
+                                || matchesHostAIAgentPackageToken(flagVal)
+                        ) {
+                            return true
+                        }
+                        argIdx += 2
+                        continue
+                    }
+                    argIdx += 1
+                    continue
+                }
+
+                let argBase = ProcessTreeResolver.lastPathComponent(of: arg).lowercased()
+                if launcherSubcommands.contains(argBase) && arg == argBase {
+                    argIdx += 1
+                    continue
+                }
+
+                if matchesHostAIAgentPath(arg)
+                    || matchesHostAIAgentBinaryName(argBase)
+                    || matchesHostAIAgentPackageToken(arg) {
+                    return true
+                }
+                break
+            }
+        }
+
+        return false
+    }
+
+    private static func aiContainerIdentifierTokens(_ raw: String) -> [String] {
+        let hyphenAndAlnum = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-"))
+        let hyphenSegments = raw.lowercased()
+            .components(separatedBy: hyphenAndAlnum.inverted)
+            .filter { !$0.isEmpty }
+        var result: [String] = []
+        for segment in hyphenSegments {
+            result.append(segment)
+            if let lastHyphen = segment.lastIndex(of: "-") {
+                let suffix = segment[segment.index(after: lastHyphen)...]
+                if !suffix.isEmpty && suffix.allSatisfy(\.isNumber) {
+                    result.append(String(segment[..<lastHyphen]))
+                }
+            }
+            result.append(contentsOf: databaseIdentifierTokens(segment))
+        }
+        return result
     }
 }

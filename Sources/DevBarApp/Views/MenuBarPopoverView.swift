@@ -123,25 +123,16 @@ struct MenuBarPopoverView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .pointingHandOnHover()
-
-            if store.featureFlags.isProcessHistoryEnabled {
-                Toggle("Running only", isOn: $store.showRunningOnly)
-                    .toggleStyle(.checkbox)
-                    .pointingHandOnHover()
-                    .help("Hide stopped history entries")
-            }
         }
     }
 
     // MARK: - Main Scrollable Content
 
     private var historyOrPortsSectionTitle: String {
-        if store.featureFlags.isProcessHistoryEnabled {
-            return "History"
-        }
         switch store.selectedPopoverTab {
         case .dev: return "Active Ports"
         case .databases: return "Database Ports"
+        case .aiAgents: return "AI Agent Ports"
         case .docker: return "Docker Ports"
         case .other: return "Other App Ports"
         }
@@ -181,21 +172,10 @@ struct MenuBarPopoverView: View {
                     }
                 }
 
-                // 3. Active ports (or unified History when feature flag is enabled)
+                // 3. Active ports only
                 if !projection.historyItems.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        RuntimeSectionHeader(historyOrPortsSectionTitle, count: projection.historyItems.count) {
-                            if store.featureFlags.isProcessHistoryEnabled,
-                               projection.historyItems.contains(where: { !$0.isRunning }) {
-                                Button("Clear Stopped") {
-                                    store.clearStoppedHistory()
-                                }
-                                .buttonStyle(.borderless)
-                                .controlSize(.mini)
-                                .runtimeHoverHighlight(cornerRadius: 4)
-                                .pointingHandOnHover()
-                            }
-                        }
+                        RuntimeSectionHeader(historyOrPortsSectionTitle, count: projection.historyItems.count)
 
                         VStack(alignment: .leading, spacing: 6) {
                             ForEach(projection.historyItems) { row in
@@ -222,19 +202,15 @@ struct MenuBarPopoverView: View {
 
     private var emptyTabState: some View {
         let queryActive = !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let runningFilterActive = store.featureFlags.isProcessHistoryEnabled && store.showRunningOnly
-        let hasFilter = queryActive || runningFilterActive
 
         let symbol: String
         let title: String
         let subtitle: String
 
-        if hasFilter {
+        if queryActive {
             symbol = "line.3.horizontal.decrease.circle"
             title = "No matching items in \(store.selectedPopoverTab.displayName)"
-            subtitle = store.featureFlags.isProcessHistoryEnabled
-                ? "Try clearing the search query or turning off Running only."
-                : "Try clearing the search query or switching tabs."
+            subtitle = "Try clearing the search query or switching tabs."
         } else {
             switch store.selectedPopoverTab {
             case .dev:
@@ -245,9 +221,13 @@ struct MenuBarPopoverView: View {
                 symbol = "cylinder.split.1x2"
                 title = "No active database ports"
                 subtitle = "Local and containerized database servers appear here."
+            case .aiAgents:
+                symbol = "sparkles"
+                title = "No active AI agent ports"
+                subtitle = "AI coding agents, MCP servers, and local LLM runtimes appear here."
             case .docker:
                 symbol = "shippingbox"
-                title = "No Docker stacks or container ports"
+                title = "No active Docker stacks or container ports"
                 subtitle = "Start a Docker Compose stack or container with published ports to see it here."
             case .other:
                 symbol = "macwindow"

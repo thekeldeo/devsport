@@ -1551,3 +1551,37 @@ private final class SavedProjectsTestPortProbe: PortProbing, @unchecked Sendable
     #expect(store.runningSupervisedProcesses().isEmpty)
     #expect(store.isRunning == false)
 }
+
+@MainActor
+@Test func runtimeStoreSavedProjectsAppearOnlyInDevAndAreOmittedFromAIAgentsTab() {
+    let store = RuntimeStore(
+        preferencesStore: PreferencesStore(
+            jsonFileURL: FileManager.default.temporaryDirectory
+                .appendingPathComponent("devbar-saved-ai-omission-\(UUID().uuidString).json")
+        )
+    )
+    let proc = SavedProjectProcess(
+        name: "api",
+        command: "npm run dev",
+        workingDirectory: "/Users/dev/claude-clone",
+        port: 3000
+    )
+    _ = store.createSavedProject(name: "Claude Clone", processes: [proc])
+
+    store.selectedPopoverTab = .dev
+    #expect(store.popoverProjection.savedProjects.count == 1)
+    store.consoleTab = .dev
+    #expect(store.consoleSavedProjects.count == 1)
+
+    for tab in RuntimeTab.allCases where tab != .dev {
+        store.selectedPopoverTab = tab
+        #expect(store.popoverProjection.savedProjects.isEmpty)
+        store.consoleTab = tab
+        #expect(store.consoleSavedProjects.isEmpty)
+    }
+
+    store.selectedPopoverTab = .aiAgents
+    #expect(store.popoverProjection.savedProjects.isEmpty)
+    store.consoleTab = .aiAgents
+    #expect(store.consoleSavedProjects.isEmpty)
+}

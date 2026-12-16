@@ -290,6 +290,7 @@ public final class RuntimeStore {
     public var consoleSearchQuery: String = "" { didSet { consoleSidebarVersion &+= 1 } }
     public var consoleSortOrder: ConsoleSortOrder = .firstSeen { didSet { consoleSidebarVersion &+= 1 } }
     public var showIgnoredConsoleItems: Bool = false { didSet { consoleSidebarVersion &+= 1 } }
+    public private(set) var expandedConsoleHistoryTabs: Set<RuntimeTab> = []
     public var consoleDropTargetedProjectID: UUID? = nil
     public var consoleDropTargetedProcessID: UUID? = nil
 
@@ -3077,17 +3078,25 @@ public final class RuntimeStore {
             if let item = row.historyItem {
                 consoleTab = historyItemTab(for: item)
             } else if row.isDocker {
-                consoleTab = PortClassifier.isDatabaseContainer(
+                consoleTab = containerTab(
                     serviceName: row.processName,
                     imageName: nil,
                     publishedPorts: [row.port]
-                ) ? .databases : .docker
+                )
+            } else if PortClassifier.isHostDatabaseProcess(
+                name: row.processName,
+                executablePath: nil,
+                commandLine: row.command
+            ) {
+                consoleTab = .databases
+            } else if PortClassifier.isHostAIAgentProcess(
+                name: row.processName,
+                executablePath: nil,
+                commandLine: row.command
+            ) {
+                consoleTab = .aiAgents
             } else {
-                consoleTab = PortClassifier.isHostDatabaseProcess(
-                    name: row.processName,
-                    executablePath: nil,
-                    commandLine: row.command
-                ) ? .databases : .dev
+                consoleTab = .dev
             }
             showConsoleWindow()
         }
@@ -3256,12 +3265,8 @@ public final class RuntimeStore {
 
     public var popoverProjection: PopoverRuntimeProjection {
         let tab = selectedPopoverTab
-        let historyEnabled = featureFlags.isProcessHistoryEnabled
-        let runningOnly = historyEnabled && preferences.showRunningOnly
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let now = dateProvider()
-
-        let allSavedProcesses = preferences.savedProjects.flatMap(\.processes)
 
         // 1. Saved Projects first (Dev tab only)
         let projectedProjects: [SavedProjectProjection]
@@ -3292,11 +3297,7 @@ public final class RuntimeStore {
             projectedProjects = []
         }
 
-        // 2. Active ports for the selected tab (+ stopped history rows when feature flag is enabled)
-        let historyByID = historyEnabled
-            ? Dictionary(uniqueKeysWithValues: preferences.portHistory.map { ($0.id, $0) })
-            : [:]
-        var matchedHistoryIDs = Set<String>()
+        // 2. Active ports only for the selected tab (history and offline items live in the main app)
         var historyRows: [HistoryRowProjection] = []
 
         let ownedPortIDs = savedProjectOwnedPortIDs()
@@ -3310,8 +3311,6 @@ public final class RuntimeStore {
             let isDocker = PortClassifier.isDockerPort(port)
 
             let key = Self.historyKey(for: port)
-            matchedHistoryIDs.insert(key)
-            let historyEntry = historyByID[key]
             let workingDir = PortHistoryItem.normalizeWorkingDirectory(
                 port.rootWorkingDirectory ?? port.workingDirectory ?? port.workspaceID
             )
@@ -3326,49 +3325,12 @@ public final class RuntimeStore {
                     workingDirectory: workingDir,
                     isDocker: isDocker,
                     isRunning: true,
-                    lastSeenAt: historyEntry?.lastSeenAt ?? now,
+                    lastSeenAt: now,
                     livePort: port,
                     supervisedProcess: supervisedLog(for: port),
-                    historyItem: historyEntry
+                    historyItem: nil
                 )
             )
-        }
-
-        if historyEnabled {
-            let activeSupervised = supervisedProcesses.filter { $0.state == .running || $0.state == .starting }
-            for item in preferences.portHistory where !matchedHistoryIDs.contains(item.id) {
-                if allSavedProcesses.contains(where: { Self.savedProcess($0, matchesHistoryItem: item) }) {
-                    continue
-                }
-                let itemTab = historyItemTab(for: item)
-                guard itemTab == tab else {
-                    continue
-                }
-
-                let matchingSup = activeSupervised.first { proc in
-                    matchesSupervisedProcess(proc, historyItem: item)
-                }
-                let isRunning = (matchingSup != nil)
-                if runningOnly && !isRunning {
-                    continue
-                }
-
-                historyRows.append(
-                    HistoryRowProjection(
-                        id: item.id,
-                        port: item.port,
-                        processName: item.processName,
-                        command: item.command,
-                        workingDirectory: item.workingDirectory,
-                        isDocker: item.isDocker,
-                        isRunning: isRunning,
-                        lastSeenAt: item.lastSeenAt,
-                        livePort: nil,
-                        supervisedProcess: matchingSup,
-                        historyItem: item
-                    )
-                )
-            }
         }
 
         if !trimmed.isEmpty {
@@ -3376,9 +3338,6 @@ public final class RuntimeStore {
         }
 
         historyRows.sort { lhs, rhs in
-            if lhs.isRunning != rhs.isRunning {
-                return lhs.isRunning && !rhs.isRunning
-            }
             if lhs.lastSeenAt != rhs.lastSeenAt {
                 return lhs.lastSeenAt > rhs.lastSeenAt
             }
@@ -3388,14 +3347,12 @@ public final class RuntimeStore {
             return lhs.id < rhs.id
         }
 
-        // 3. Compose stacks (Docker tab only)
+        // 3. Active Compose stacks only (Docker tab only; offline/stopped stacks live in the main app)
         var visibleStacks: [ComposeStack] = []
         if tab == .docker {
             visibleStacks = mergedComposeStacks().filter { stack in
-                if runningOnly {
-                    let stackRunning = stack.status == .running || stack.status == .partial || stack.status == .transitioning
-                    guard stackRunning else { return false }
-                }
+                let stackActive = stack.status == .running || stack.status == .partial || stack.status == .transitioning
+                guard stackActive else { return false }
                 if !trimmed.isEmpty {
                     let matchesStack = stack.projectName.lowercased().contains(trimmed)
                         || stack.workingDirectory.lowercased().contains(trimmed)
@@ -3414,6 +3371,102 @@ public final class RuntimeStore {
             historyItems: historyRows,
             composeStacks: visibleStacks
         )
+    }
+
+    public var consoleHistoryItems: [HistoryRowProjection] {
+        guard featureFlags.isProcessHistoryEnabled else { return [] }
+        let tab = consoleTab
+        let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let allSavedProcesses = preferences.savedProjects.flatMap(\.processes)
+        let activeSupervised = supervisedProcesses.filter { $0.state == .running || $0.state == .starting }
+        let matchedHistoryIDs = Set(allCombinedPorts.map { Self.historyKey(for: $0) })
+
+        var rows: [HistoryRowProjection] = []
+        for item in preferences.portHistory where !matchedHistoryIDs.contains(item.id) {
+            if allSavedProcesses.contains(where: { Self.savedProcess($0, matchesHistoryItem: item) }) {
+                continue
+            }
+            guard historyItemTab(for: item) == tab else {
+                continue
+            }
+            if activeSupervised.contains(where: { matchesSupervisedProcess($0, historyItem: item) }) {
+                continue
+            }
+
+            rows.append(
+                HistoryRowProjection(
+                    id: item.id,
+                    port: item.port,
+                    processName: item.processName,
+                    command: item.command,
+                    workingDirectory: item.workingDirectory,
+                    isDocker: item.isDocker,
+                    isRunning: false,
+                    lastSeenAt: item.lastSeenAt,
+                    livePort: nil,
+                    supervisedProcess: nil,
+                    historyItem: item
+                )
+            )
+        }
+
+        if !trimmed.isEmpty {
+            rows = rows.filter { Self.historyRow($0, matchesQuery: trimmed) }
+        }
+
+        rows.sort { lhs, rhs in
+            if lhs.lastSeenAt != rhs.lastSeenAt {
+                return lhs.lastSeenAt > rhs.lastSeenAt
+            }
+            if lhs.port != rhs.port {
+                return lhs.port < rhs.port
+            }
+            return lhs.id < rhs.id
+        }
+
+        return rows
+    }
+
+    public var consoleOfflineComposeStacks: [ComposeStack] {
+        guard consoleTab == .docker else { return [] }
+        let trimmed = consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return mergedComposeStacks().filter { stack in
+            guard stack.status == .stopped || stack.status == .daemonOffline else { return false }
+            if !trimmed.isEmpty {
+                let matchesStack = stack.projectName.lowercased().contains(trimmed)
+                    || stack.workingDirectory.lowercased().contains(trimmed)
+                    || (stack.manifestPath?.lowercased().contains(trimmed) ?? false)
+                    || stack.services.contains { svc in
+                        svc.serviceName.lowercased().contains(trimmed)
+                            || svc.publishedPorts.contains { String($0).contains(trimmed) || ":\($0)".contains(trimmed) }
+                    }
+                guard matchesStack else { return false }
+            }
+            return true
+        }
+    }
+
+    public func isConsoleHistoryExpanded(for tab: RuntimeTab, queryActive: Bool, hasMatches: Bool) -> Bool {
+        if queryActive && hasMatches {
+            return true
+        }
+        return expandedConsoleHistoryTabs.contains(tab)
+    }
+
+    public func setConsoleHistoryExpanded(_ expanded: Bool, for tab: RuntimeTab) {
+        if expanded {
+            expandedConsoleHistoryTabs.insert(tab)
+        } else {
+            expandedConsoleHistoryTabs.remove(tab)
+        }
+    }
+
+    public func toggleConsoleHistoryExpanded(for tab: RuntimeTab) {
+        if expandedConsoleHistoryTabs.contains(tab) {
+            expandedConsoleHistoryTabs.remove(tab)
+        } else {
+            expandedConsoleHistoryTabs.insert(tab)
+        }
     }
 
     private nonisolated static func savedProcessState(
@@ -4143,43 +4196,85 @@ public final class RuntimeStore {
         return index
     }
 
+    private func containerTab(
+        serviceName: String?,
+        imageName: String?,
+        publishedPorts: [UInt16]
+    ) -> RuntimeTab {
+        if PortClassifier.isDatabaseContainer(
+            serviceName: serviceName,
+            imageName: imageName,
+            publishedPorts: publishedPorts
+        ) {
+            return .databases
+        }
+        if PortClassifier.isAIAgentContainer(
+            serviceName: serviceName,
+            imageName: imageName,
+            publishedPorts: publishedPorts
+        ) {
+            return .aiAgents
+        }
+        return .docker
+    }
+
     private func historyItemTab(for item: PortHistoryItem) -> RuntimeTab {
         if item.isDocker {
             let matchedImage = allConsoleContainers.first(where: {
                 $0.serviceName == item.processName || $0.publishedPorts.contains(item.port)
             })?.imageName
-            return PortClassifier.isDatabaseContainer(
+            return containerTab(
                 serviceName: item.processName,
                 imageName: matchedImage,
                 publishedPorts: [item.port]
-            ) ? .databases : .docker
+            )
         }
-        return PortClassifier.isHostDatabaseProcess(
+        if PortClassifier.isHostDatabaseProcess(
             name: item.processName,
             executablePath: nil,
             commandLine: item.command
-        ) ? .databases : .dev
+        ) {
+            return .databases
+        }
+        if PortClassifier.isHostAIAgentProcess(
+            name: item.processName,
+            executablePath: nil,
+            commandLine: item.command
+        ) {
+            return .aiAgents
+        }
+        return .dev
     }
 
     private func scopedConsoleContainers() -> [ConsoleSidebarContainerItem] {
         switch consoleTab {
         case .docker:
-            return allConsoleContainers.filter {
-                !PortClassifier.isDatabaseContainer(
-                    serviceName: $0.serviceName,
-                    imageName: $0.imageName,
-                    publishedPorts: $0.publishedPorts
-                )
+            return allConsoleContainers.filter { container in
+                containerTab(
+                    serviceName: container.serviceName,
+                    imageName: container.imageName,
+                    publishedPorts: container.publishedPorts
+                ) == .docker
             }
         case .databases:
             return allConsoleContainers.filter { container in
                 let state = container.state.lowercased()
                 guard state == "running" || state == "restarting" else { return false }
-                return PortClassifier.isDatabaseContainer(
+                return containerTab(
                     serviceName: container.serviceName,
                     imageName: container.imageName,
                     publishedPorts: container.publishedPorts
-                )
+                ) == .databases
+            }
+        case .aiAgents:
+            return allConsoleContainers.filter { container in
+                let state = container.state.lowercased()
+                guard state == "running" || state == "restarting" else { return false }
+                return containerTab(
+                    serviceName: container.serviceName,
+                    imageName: container.imageName,
+                    publishedPorts: container.publishedPorts
+                ) == .aiAgents
             }
         case .dev, .other:
             return []
@@ -4198,11 +4293,11 @@ public final class RuntimeStore {
             }
             let effectiveImage = matchedContainer?.imageName ?? matchingPort?.containerImageName
             let effectivePorts = matchedContainer?.publishedPorts ?? matchingPort.map { [$0.port] } ?? []
-            return PortClassifier.isDatabaseContainer(
+            return containerTab(
                 serviceName: effectiveService,
                 imageName: effectiveImage,
                 publishedPorts: effectivePorts
-            ) ? .databases : .docker
+            )
         case let .hostProcess(pid):
             let ownedPIDs = savedProjectOwnedPIDs()
             if ownedPIDs.contains(pid) {
@@ -4286,11 +4381,11 @@ public final class RuntimeStore {
     public func openConsole(for stack: ComposeStack, service: ComposeServiceInstance? = nil) {
         consoleDetailTab = .logs
         if let targetService = service ?? stack.services.first {
-            consoleTab = PortClassifier.isDatabaseContainer(
+            consoleTab = containerTab(
                 serviceName: targetService.serviceName,
                 imageName: targetService.imageName,
                 publishedPorts: targetService.publishedPorts
-            ) ? .databases : .docker
+            )
             openConsole(
                 for: .container(
                     containerID: targetService.containerID,

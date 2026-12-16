@@ -265,11 +265,13 @@ private final class HistoryClock: @unchecked Sendable {
 }
 
 @MainActor
-@Test func runtimeStoreSkipsHistoryRecordingWhenFeatureFlagIsDisabledByDefault() async throws {
+@Test func runtimeStoreSkipsHistoryRecordingWhenFeatureFlagIsDisabled() async throws {
     let tempBase = FileManager.default.temporaryDirectory
         .appendingPathComponent("devbar-history-disabled-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    #expect(DevBarFeatureFlags.default.isProcessHistoryEnabled == true)
 
     let existingDate = Date(timeIntervalSince1970: 1_699_000_000)
     let existingItem = PortHistoryItem(
@@ -303,6 +305,7 @@ private final class HistoryClock: @unchecked Sendable {
     ])
 
     let store = RuntimeStore(
+        featureFlags: DevBarFeatureFlags(isProcessHistoryEnabled: false),
         preferencesStore: prefsStore,
         portProbe: probe,
         dateProvider: { Date(timeIntervalSince1970: 1_700_000_000) }

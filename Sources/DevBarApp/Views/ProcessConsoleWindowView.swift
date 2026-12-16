@@ -1134,9 +1134,11 @@ private struct ConsoleSidebarView: View {
             // Avoid constructing an AppKit table just to display an empty state.
             let savedProjects = store.consoleSavedProjects
             let layout = store.consoleRuntimeLayout
+            let offlineStacks = store.consoleOfflineComposeStacks
+            let historyItems = store.consoleHistoryItems
             let queryActive = !store.consoleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let expandMatches = queryActive && (searchExpansion.active || !store.hasLogEntries)
-            if savedProjects.isEmpty && layout.projects.isEmpty && layout.other.isEmpty {
+            if savedProjects.isEmpty && layout.projects.isEmpty && layout.other.isEmpty && offlineStacks.isEmpty && historyItems.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: queryActive ? "line.3.horizontal.decrease.circle" : store.consoleTab.systemImage)
                         .font(.system(size: 20))
@@ -1206,6 +1208,14 @@ private struct ConsoleSidebarView: View {
                                 .foregroundStyle(.secondary)
                                 .fontWeight(.semibold)
                         }
+                    }
+
+                    if !offlineStacks.isEmpty || !historyItems.isEmpty {
+                        consoleHistorySection(
+                            offlineStacks: offlineStacks,
+                            historyItems: historyItems,
+                            queryActive: expandMatches
+                        )
                     }
                 }
                 .listStyle(.sidebar)
@@ -2207,6 +2217,271 @@ private struct ConsoleSidebarView: View {
             Button("Open in Terminal") {
                 store.openInTerminal(workspacePath: firstDir, command: nil)
             }
+        }
+    }
+
+    // MARK: - Collapsible History / Offline Section
+
+    @ViewBuilder
+    private func consoleHistorySection(
+        offlineStacks: [ComposeStack],
+        historyItems: [HistoryRowProjection],
+        queryActive: Bool
+    ) -> some View {
+        let tab = store.consoleTab
+        let totalCount = offlineStacks.count + historyItems.count
+        let title = tab == .docker ? "Offline" : "History"
+        let isExpanded = store.isConsoleHistoryExpanded(
+            for: tab,
+            queryActive: queryActive,
+            hasMatches: totalCount > 0
+        )
+
+        Section {
+            if isExpanded {
+                ForEach(offlineStacks) { stack in
+                    offlineComposeStackSidebarRow(stack)
+                        .contextMenu {
+                            offlineComposeStackContextMenu(stack)
+                        }
+                }
+
+                ForEach(historyItems) { row in
+                    historySidebarRow(row)
+                        .contextMenu {
+                            historySidebarContextMenu(row)
+                        }
+                }
+            }
+        } header: {
+            HStack(spacing: 4) {
+                Button {
+                    store.toggleConsoleHistoryExpanded(for: tab)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .frame(width: 10)
+                        Text(title)
+                            .font(.caption)
+                            .fontWeight(.semibold)
+                        Text("(\(totalCount))")
+                            .font(.caption.monospaced())
+                    }
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .pointingHandOnHover()
+                .accessibilityLabel(isExpanded ? "Collapse \(title)" : "Expand \(title)")
+                .help(isExpanded ? "Collapse \(title)" : "Expand \(title)")
+
+                Spacer(minLength: 4)
+
+                if isExpanded && !historyItems.isEmpty {
+                    Button("Clear") {
+                        store.clearStoppedHistory()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .runtimeHoverHighlight(cornerRadius: 4)
+                    .pointingHandOnHover()
+                    .help("Clear stopped history entries")
+                }
+            }
+        }
+    }
+
+    private func offlineComposeStackSidebarRow(_ stack: ComposeStack) -> some View {
+        let displayState = store.displayState(forComposeStack: stack)
+        let isBusy = store.busyStackIDs.contains(stack.id)
+        let manifestLabel = stack.manifestPath
+            .map { URL(fileURLWithPath: $0).lastPathComponent } ?? "compose.yaml"
+        let statusText: String = switch stack.status {
+        case .stopped: "Stopped"
+        case .daemonOffline: "Daemon offline"
+        case .transitioning: "Updating"
+        case .running: "Running"
+        case .partial: "Partial"
+        }
+
+        return HStack(spacing: 6) {
+            RuntimeStatus(state: displayState)
+
+            ProcessIconView(
+                isDocker: true,
+                size: 14,
+                isDimmed: true
+            )
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(stack.projectName)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text("\(manifestLabel) • \(statusText)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 4)
+
+            if displayState == .updating || isBusy || stack.status == .transitioning {
+                RuntimeStatus(state: .updating, showTransitionLabel: true)
+            } else if stack.status == .stopped {
+                Button {
+                    Task { await store.performComposeAction(.start, on: stack) }
+                } label: {
+                    Image(systemName: "play.fill")
+                        .font(.caption2)
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.mini)
+                .runtimeHoverHighlight(cornerRadius: 4)
+                .pointingHandOnHover()
+                .accessibilityLabel("Start \(stack.projectName)")
+                .help("Start \(stack.projectName)")
+            } else if stack.status == .daemonOffline {
+                Text("Offline")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func offlineComposeStackContextMenu(_ stack: ComposeStack) -> some View {
+        if stack.status == .stopped {
+            Button("Start") {
+                Task { await store.performComposeAction(.start, on: stack) }
+            }
+            Divider()
+        }
+
+        let dir = stack.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dir.isEmpty {
+            Button("Reveal in Finder") {
+                store.openInFinder(folderPath: dir)
+            }
+            Button("Open in Editor") {
+                store.openInIDE(workspacePath: dir)
+            }
+            Button("Open in Terminal") {
+                store.openInTerminal(workspacePath: dir, command: nil)
+            }
+        }
+    }
+
+    private func historySidebarRow(_ row: HistoryRowProjection) -> some View {
+        let displayState = store.displayState(forHistoryRow: row)
+        let isBusy = store.busyHistoryIDs.contains(row.id)
+        let abbreviatedDir = row.workingDirectory.map { ($0 as NSString).abbreviatingWithTildeInPath }
+        let subtitleParts = [row.command, abbreviatedDir].compactMap { value -> String? in
+            guard let value, !value.isEmpty else { return nil }
+            return value
+        }
+
+        return HStack(spacing: 6) {
+            RuntimeStatus(state: displayState)
+
+            ProcessIconView(
+                command: row.command,
+                processName: row.processName,
+                isDocker: row.isDocker,
+                size: 14,
+                isDimmed: !displayState.isTransitioning
+            )
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(row.processName)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(":\(String(row.port))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.tertiary)
+                }
+                if !subtitleParts.isEmpty {
+                    Text(subtitleParts.joined(separator: " • "))
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if displayState.isTransitioning || isBusy {
+                RuntimeStatus(
+                    state: displayState.isTransitioning ? displayState : .starting,
+                    showTransitionLabel: true
+                )
+            } else {
+                if row.canRelaunch {
+                    Button {
+                        Task { await store.runHistoryRow(row) }
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.mini)
+                    .runtimeHoverHighlight(cornerRadius: 4)
+                    .pointingHandOnHover()
+                    .accessibilityLabel("Run \(row.processName)")
+                    .help("Run \(row.processName)")
+                }
+
+                Button {
+                    store.removeHistoryItem(id: row.id)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.mini)
+                .runtimeHoverHighlight(cornerRadius: 4)
+                .pointingHandOnHover()
+                .accessibilityLabel("Remove from history")
+                .help("Remove from history")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func historySidebarContextMenu(_ row: HistoryRowProjection) -> some View {
+        if row.canRelaunch {
+            Button("Run") {
+                Task { await store.runHistoryRow(row) }
+            }
+        }
+
+        if let dir = row.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty {
+            Divider()
+            Button("Reveal in Finder") {
+                store.openInFinder(folderPath: dir)
+            }
+            Button("Open in Editor") {
+                store.openInIDE(workspacePath: dir)
+            }
+            Button("Open in Terminal") {
+                store.openInTerminal(workspacePath: dir, command: nil)
+            }
+        }
+
+        Divider()
+        Button("Remove from History", role: .destructive) {
+            store.removeHistoryItem(id: row.id)
         }
     }
 }
