@@ -1,5 +1,5 @@
 cask "devsport" do
-  version "0.2.0"
+  version "0.3.0"
   sha256 :no_check # Updated by .github/workflows/release.yml with SHA-256 from build/SHA256SUMS.txt
 
   url "https://github.com/thekeldeo/devsport/releases/download/v#{version}/Devsport-v#{version}.dmg"
