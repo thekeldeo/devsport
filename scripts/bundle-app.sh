@@ -18,6 +18,9 @@ cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp "$ROOT_DIR/Resources/MenuBarIconTemplate.png" "$APP_DIR/Contents/Resources/MenuBarIconTemplate.png"
 cp "$ROOT_DIR/Resources/MenuBarIconTemplate@2x.png" "$APP_DIR/Contents/Resources/MenuBarIconTemplate@2x.png"
 
+# Clear FinderInfo / provenance extended attributes that cause codesign detritus failures.
+xattr -cr "$APP_DIR"
+
 SIGNING_IDENTITY="${APPLE_DEVELOPER_IDENTITY:-}"
 
 if [[ -z "$SIGNING_IDENTITY" && "${DEVSPORT_USE_DEVELOPER_ID:-0}" == "1" ]]; then
