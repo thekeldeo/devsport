@@ -65,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-#if !CONSOLE_BENCHMARK
+#if !CONSOLE_BENCHMARK && !LAUNCH_SCREENSHOTS
 @main
 #endif
 struct DevBarApp: App {
