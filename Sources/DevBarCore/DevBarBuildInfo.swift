@@ -3,7 +3,7 @@ import Foundation
 public enum DevBarBuildInfo {
     public static let appName = "Devsport"
     public static let bundleIdentifier = "com.thekeldeo.devbar"
-    public static let version = "0.3.1"
+    public static let version = "0.3.2"
 
     /// Resolves the configured log viewport mode, preferring `DEVSPORT_LOG_VIEW`,
     /// then `PORTHOLE_LOG_VIEW`, and falling back to `DEVBAR_LOG_VIEW`.
