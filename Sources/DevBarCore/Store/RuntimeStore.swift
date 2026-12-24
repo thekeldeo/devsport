@@ -3424,7 +3424,23 @@ public final class RuntimeStore {
             return lhs.id < rhs.id
         }
 
-        return rows
+        // Group after search and sorting so any recorded port can be the visible match.
+        struct HistoryProcessKey: Hashable {
+            let command: String
+            let workingDirectory: String?
+            let processName: String
+            let isDocker: Bool
+        }
+        var seen = Set<HistoryProcessKey>()
+        return rows.filter { row in
+            guard let command = PortHistoryItem.normalizeCommand(row.command) else { return true }
+            return seen.insert(HistoryProcessKey(
+                command: command,
+                workingDirectory: row.workingDirectory,
+                processName: row.processName,
+                isDocker: row.isDocker
+            )).inserted
+        }
     }
 
     public var consoleOfflineComposeStacks: [ComposeStack] {

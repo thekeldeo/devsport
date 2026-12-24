@@ -341,6 +341,44 @@ private final class StubFilterPortProbe: PortProbing, @unchecked Sendable {
 }
 
 @MainActor
+@Test func runtimeStoreConsoleHistoryGroupsMultiPortProcessesAfterSearch() throws {
+    let tempBase = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+    let prefsStore = PreferencesStore(jsonFileURL: tempBase.appendingPathComponent("prefs.json"))
+    let now = Date(timeIntervalSince1970: 1_700_000_000)
+    let history = [
+        PortHistoryItem(port: 9001, processName: "minio", command: "minio server", workingDirectory: "/tmp/a", lastSeenAt: now),
+        PortHistoryItem(port: 9000, processName: "minio", command: "minio  server", workingDirectory: "/tmp/a", lastSeenAt: now),
+        PortHistoryItem(port: 9002, processName: "minio", command: "minio server", workingDirectory: "/tmp/b", lastSeenAt: now),
+        PortHistoryItem(port: 3000, processName: "node", command: "node app.js", lastSeenAt: now.addingTimeInterval(-1)),
+        PortHistoryItem(port: 3001, processName: "node", command: "node app.js", lastSeenAt: now),
+        PortHistoryItem(port: 11434, processName: "ollama", command: "ollama serve", lastSeenAt: now),
+        PortHistoryItem(port: 11435, processName: "ollama", command: "ollama serve", lastSeenAt: now),
+        PortHistoryItem(port: 8080, processName: "nginx", command: "nginx", isDocker: true, lastSeenAt: now),
+        PortHistoryItem(port: 8081, processName: "nginx", command: "nginx", isDocker: true, lastSeenAt: now)
+    ]
+    try prefsStore.save(AppPreferences(portHistory: history))
+    let store = RuntimeStore(
+        featureFlags: DevBarFeatureFlags(isProcessHistoryEnabled: true),
+        preferencesStore: prefsStore,
+        portProbe: StubFilterPortProbe()
+    )
+
+    store.consoleTab = .dev
+    #expect(store.consoleHistoryItems.map(\.port) == [3001])
+    store.consoleTab = .aiAgents
+    #expect(store.consoleHistoryItems.map(\.port) == [11434])
+    store.consoleTab = .docker
+    #expect(store.consoleHistoryItems.map(\.port) == [8080])
+    store.consoleTab = .databases
+    #expect(store.consoleHistoryItems.map(\.port) == [9000, 9002])
+    store.consoleSearchQuery = "9001"
+    #expect(store.consoleHistoryItems.map(\.port) == [9001])
+    #expect(store.preferences.portHistory == history)
+}
+
+@MainActor
 @Test func runtimeStoreKeepsOfflineDockerStacksInConsoleOnlyAndActiveOnlyInPopover() async throws {
     let tempBase = FileManager.default.temporaryDirectory
         .appendingPathComponent("devbar-offline-docker-\(UUID().uuidString)", isDirectory: true)
